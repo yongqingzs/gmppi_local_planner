@@ -6,6 +6,8 @@ mppi_local_planner_node:
     cmd_deadzone_x: 0.05
     cmd_deadzone_y: 0.05
     cmd_smoothing_alpha: 0.5
+    # The D1M-B gait needs an effective speed above 0.15 m/s.
+    cmd_min_effective_speed: 0.17
     odom_timeout: 0.5
     terrain_timeout: 0.4
     localization_health_required: true

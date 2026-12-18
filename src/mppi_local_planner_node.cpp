@@ -153,6 +153,7 @@ public:
     if (cmd_smoothing_alpha_ > 1.0) {
       throw std::invalid_argument("invalid parameter cmd_smoothing_alpha");
     }
+    cmd_min_effective_speed_ = positive("cmd_min_effective_speed", 0.0, true, true);
     goal_checker_.xy = positive("terminal_xy_tolerance", 0.1);
     goal_checker_.yaw = positive("terminal_yaw_tolerance", 0.08726646);
     stop_range_ = positive("obstacle_stop_detection_range", 2.5);
@@ -204,9 +205,12 @@ private:
   template<typename Message>
   using Publisher = typename rclcpp_lifecycle::LifecyclePublisher<Message>::SharedPtr;
 
-  double positive(const std::string & name, double fallback, bool zero_ok = false)
+  double positive(
+    const std::string & name, double fallback, bool zero_ok = false, bool read_only = false)
   {
-    const double value = declare_parameter(name, fallback);
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.read_only = read_only;
+    const double value = declare_parameter(name, fallback, descriptor);
     if (!std::isfinite(value) || value < 0 || (!zero_ok && value == 0)) {
       throw std::invalid_argument("invalid parameter " + name);
     }
@@ -497,6 +501,7 @@ private:
   double frequency_, odom_timeout_, terrain_timeout_, plan_timeout_, health_timeout_,
     guard_timeout_;
   double deadzone_x_, deadzone_y_, cmd_smoothing_alpha_;
+  double cmd_min_effective_speed_;
   Twist smoothed_cmd_;
   bool has_smoothed_cmd_{false};
   double stop_range_, stop_clearance_, stop_clear_time_, stop_abort_timeout_;
@@ -1644,6 +1649,16 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
   }
   if (std::abs(twist.linear.y) < deadzone_y_) {
     twist.linear.y = 0.0;
+  }
+  if (cmd_min_effective_speed_ > 0.0 && cmd_min_effective_speed_ <= cap &&
+    goal_distance > goal_checker_.xy && std::abs(twist.angular.z) < 0.25)
+  {
+    const double v_norm = std::hypot(twist.linear.x, twist.linear.y);
+    if (v_norm > 1e-4 && v_norm < cmd_min_effective_speed_) {
+      const double scale = cmd_min_effective_speed_ / v_norm;
+      twist.linear.x *= scale;
+      twist.linear.y *= scale;
+    }
   }
   monitorMotion(pose, route, true, time);
   if (state_ != RUNNING || (event_ && event_->waiting)) {

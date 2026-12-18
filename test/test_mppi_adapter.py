@@ -322,6 +322,39 @@ class TestMppiAdapter(unittest.TestCase):
                 )
                 self.assertEqual(result.values[0].double_value, 0.5)
 
+    def test_cmd_min_effective_speed_d1m(self):
+        """Observe a low-speed command raised to the configured D1M speed floor."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                result = adapter.call(
+                    GetParameters, '/mppi_local_planner_node/get_parameters',
+                    GetParameters.Request(names=['cmd_min_effective_speed']),
+                )
+                floor = result.values[0].double_value
+                self.assertEqual(floor, 0.17)
+                adapter.configure(1)
+                adapter.active_plan = adapter.make_plan()
+
+                def at_speed_floor():
+                    cmd = adapter.cmd
+                    return (cmd is not None and cmd.linear.x > 0.0 and
+                            abs(cmd.angular.z) < 0.25 and math.isclose(
+                                math.hypot(cmd.linear.x, cmd.linear.y), floor, abs_tol=1e-9))
+
+                self.assertTrue(adapter.wait(at_speed_floor))
+
+    def test_cmd_min_effective_speed_rejects_negative(self):
+        """Reject a negative speed floor during node startup."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            result = subprocess.run(
+                [os.environ['MPPI_ADAPTER_EXECUTABLE'], '--ros-args',
+                 '-p', 'cmd_min_effective_speed:=-0.01'],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5,
+                env={**os.environ, 'ROS_LOG_DIR': directory},
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid parameter cmd_min_effective_speed', result.stdout)
+
     def test_gait_handoff_and_motion_block(self):
         """Confirm final gait, restore cruise gait and diagnose a stationary robot."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
