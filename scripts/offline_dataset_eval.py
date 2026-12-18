@@ -22,6 +22,7 @@ from geometry_msgs.msg import PolygonStamped, PoseStamped, Twist
 from inspection_interfaces.srv import LocalPlannerConfigure
 from nav2_msgs.msg import Costmap
 from nav_msgs.msg import OccupancyGrid, Path as NavPath
+import numpy as np
 from rcl_interfaces.srv import SetParametersAtomically
 import rclpy
 from rclpy.parameter import Parameter
@@ -38,7 +39,9 @@ from tf2_ros import Buffer, TransformException
 import yaml
 
 NS = 10**9
+SYNC_TOLERANCE_NS = NS // 4
 COSTMAP = '/mppi_local_planner_node/costmap'
+RECORDED_CMD_TOPICS = ('/cmd_vel_nav', '/cmd_vel')
 REQUIRED = {'/terrain_map', '/odometry_horizon'}
 INPUTS = REQUIRED | {
     '/tf', '/tf_static', '/plan', '/localization_health', '/localization_reset',
@@ -121,6 +124,61 @@ def xy(position):
     return position.x, position.y
 
 
+def yaw(orientation):
+    """Return the planar yaw of a pose quaternion."""
+    x, y, z, w = orientation.x, orientation.y, orientation.z, orientation.w
+    return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+
+def synchronized(first, second):
+    """Check whether two message headers are within the replay tolerance."""
+    return abs(stamp_ns(first) - stamp_ns(second)) <= SYNC_TOLERANCE_NS
+
+
+def footprint_samples(corners):
+    """Sample the configured rectangle every 0.1 m, including its edges."""
+    edges = []
+    for edge in (corners[1] - corners[0], corners[-1] - corners[0]):
+        length = np.linalg.norm(edge)
+        midpoint = length / 2
+        steps = np.arange(-int(midpoint / 0.1), int(midpoint / 0.1) + 1)
+        offsets = np.unique(np.r_[0, midpoint + 0.1 * steps, length])
+        edges.append(offsets[:, None] * (edge / length))
+    return (corners[0] + edges[0][:, None] + edges[1]).reshape(-1, 2)
+
+
+def nearest_squared(points, reference):
+    """Return the squared distance from each query to the closest reference point."""
+    distances = np.square(points[:, None, 0] - reference[:, 0])
+    distances += np.square(points[:, None, 1] - reference[:, 1])
+    return distances.min(axis=1)
+
+
+class RawCostmap:
+    """Index a raw grid and cache the coordinates of its lethal cell centers."""
+
+    def __init__(self, msg):
+        self.header = msg.header
+        self.origin = np.asarray(xy(msg.metadata.origin.position))
+        self.resolution = msg.metadata.resolution
+        angle = yaw(msg.metadata.origin.orientation)
+        cosine, sine = math.cos(angle), math.sin(angle)
+        self.rotation = np.array([[cosine, -sine], [sine, cosine]])
+        self.cells = np.asarray(msg.data, dtype=np.uint8).reshape(
+            msg.metadata.size_y, msg.metadata.size_x)
+        rows, columns = np.nonzero(self.cells == 254)
+        centers = (np.column_stack((columns, rows)) + 0.5) * self.resolution
+        self.lethal = centers @ self.rotation.T + self.origin
+
+    def costs_at(self, points):
+        """Return costs for the query points covered by the grid."""
+        indices = np.floor((points - self.origin) @ self.rotation / self.resolution)
+        height, width = self.cells.shape
+        valid = ((indices >= 0) & (indices < (width, height))).all(axis=1)
+        columns, rows = indices[valid].astype(np.intp).T
+        return self.cells[rows, columns]
+
+
 def trajectory_path(samples):
     """Build a forward path with waypoint spacing of at least 0.1 metres."""
     path = NavPath(header=samples[0].header)
@@ -137,7 +195,14 @@ def trajectory_path(samples):
 
 def route_distance(robot, points, obstacle, radius, detection_range):
     """Return the first sampled distance where a lethal cell intersects the route."""
-    nearest = min(range(len(points)), key=lambda i: math.dist(robot, points[i]))
+    robot = np.asarray(robot)
+    points = np.asarray(points)
+    obstacle = np.asarray(obstacle, dtype=float).reshape(-1, 2)
+    nearby = np.abs(obstacle - robot).max(axis=1) <= detection_range + radius
+    obstacle = obstacle[nearby]
+    if not len(obstacle):
+        return None
+    nearest = int(np.argmin(np.square(points - robot).sum(axis=1)))
     # Search the segments adjoining the nearest waypoint for the route projection.
     projection, next_index = points[nearest], nearest + 1
     for i in range(max(0, nearest - 1), min(len(points) - 1, nearest + 1)):
@@ -152,21 +217,51 @@ def route_distance(robot, points, obstacle, radius, detection_range):
                 projection, next_index = candidate, i + 1
 
     along = 0.0
-    for a, b in pairwise([robot, projection] + points[next_index:]):
+    for a, b in pairwise(np.vstack((robot, projection, points[next_index:]))):
         length = math.dist(a, b)
         limit = min(length, detection_range - along)
         steps = max(1, math.ceil(limit / 0.05))
-        for i in range(steps + 1):
-            offset = limit * i / steps
-            ratio = offset / length if length else 0.0
-            u = a[0] + (b[0] - a[0]) * ratio
-            v = a[1] + (b[1] - a[1]) * ratio
-            if any(math.hypot(u - x, v - y) <= radius for x, y in obstacle):
-                return along + offset
+        offsets = np.linspace(0, limit, steps + 1)
+        samples = a + offsets[:, None] * ((b - a) / length if length else 0.0)
+        collisions = np.flatnonzero(nearest_squared(samples, obstacle) <= radius ** 2)
+        if len(collisions):
+            return along + float(offsets[collisions[0]])
         along += length
         if along >= detection_range:
             break
     return None
+
+
+def compare_commands(recorded, replayed):
+    """Compare each recorded command to the nearest replayed command within 0.25 s."""
+    result = {
+        'recorded_cmd_count': len(recorded),
+        'mean_abs_vx_diff': None,
+        'mean_abs_wz_diff': None,
+        'wz_sign_agreement_rate': None,
+    }
+    if not recorded or not replayed:
+        return result
+    recorded_times = np.array([ns for ns, _ in recorded], dtype=np.int64)
+    replayed_times = np.array([ns for ns, _ in replayed], dtype=np.int64)
+    successors = np.searchsorted(replayed_times, recorded_times)
+    before = (successors - 1).clip(0, len(replayed) - 1)
+    after = successors.clip(0, len(replayed) - 1)
+    closest = np.where(np.abs(recorded_times - replayed_times[before]) <=
+                       np.abs(replayed_times[after] - recorded_times), before, after)
+    original = np.asarray([values for _, values in recorded])
+    simulated = np.asarray([(values[0], values[5]) for _, values in replayed])[closest]
+    valid = ((np.abs(recorded_times - replayed_times[closest]) <= SYNC_TOLERANCE_NS) &
+             np.isfinite(original).all(axis=1) & np.isfinite(simulated).all(axis=1))
+    if valid.any():
+        vx_diff, wz_diff = np.abs(original[valid] - simulated[valid]).mean(axis=0)
+        result.update(mean_abs_vx_diff=float(vx_diff), mean_abs_wz_diff=float(wz_diff))
+    original_yaw, simulated_yaw = original[:, 1], simulated[:, 1]
+    turning = valid & (np.abs(original_yaw) > 0.1) & (np.abs(simulated_yaw) > 0.1)
+    if turning.any():
+        result['wz_sign_agreement_rate'] = float(
+            ((original_yaw[turning] > 0) == (simulated_yaw[turning] > 0)).mean())
+    return result
 
 
 class Evaluation:
@@ -187,6 +282,12 @@ class Evaluation:
             self.publishers[topic] = self.node.create_publisher(message_type, topic, qos)
         self.clock = self.node.create_publisher(Clock, '/clock', qos_profile_sensor_data)
         self.commands = []
+        recorded_types = self.recorded_cmd_types(info)
+        self.recorded_cmd_topic = next((topic for topic in RECORDED_CMD_TOPICS
+                                        if topic in recorded_types), None)
+        self.recorded_cmd_type = (get_message(recorded_types[self.recorded_cmd_topic])
+                                  if self.recorded_cmd_topic else None)
+        self.recorded_commands = []
         self.path_count = 0
         self.grid_count = 0
         self.lethal_peak = 0
@@ -194,7 +295,20 @@ class Evaluation:
         self.costmap_frame = ''
         self.footprint = None
         self.plan = None
-        self.tf = Buffer() if args.policy == 'stop' else None
+        self.plan_points = None
+        self.tf = Buffer()
+        self.raw_grid = None
+        local_costmap = params.get('local_costmap', {})
+        corners = local_costmap.get(
+            'footprint', '[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]')
+        corners = np.asarray(yaml.safe_load(corners) if isinstance(corners, str) else corners,
+                             dtype=float)
+        self.footprint_samples = footprint_samples(corners)
+        self.footprint_radius = float(np.linalg.norm(corners, axis=1).max())
+        self.robot_frame = local_costmap.get('robot_base_frame', 'horizon')
+        self.avoidance_counts = Counter()
+        self.path_clearances = []
+        self.blocked_plan_offsets = []
         self.blocked = []
         self.sent = Counter()
         self.record = False
@@ -211,6 +325,17 @@ class Evaluation:
         self.node.create_subscription(
             UInt8, '/local_planner/navigation_state', self.on_state, self.qos_latched)
 
+    @staticmethod
+    def recorded_cmd_types(info):
+        """Read supported command topic types from the bag metadata."""
+        return {
+            topic['name']: topic['type']
+            for entry in info['topics_with_message_count'] if entry['message_count']
+            for topic in [entry['topic_metadata']]
+            if topic['name'] in RECORDED_CMD_TOPICS and topic['type'] in {
+                'geometry_msgs/msg/Twist', 'geometry_msgs/msg/TwistStamped'}
+        }
+
     def on_state(self, _msg):
         """Mark activation after the lifecycle publisher sends its initial state."""
         self.active = True
@@ -223,9 +348,11 @@ class Evaluation:
                                    msg.angular.x, msg.angular.y, msg.angular.z)))
 
     def on_path(self, msg):
-        """Count non-empty planner rollouts during the measured interval."""
+        """Count and evaluate non-empty planner rollouts during the measured interval."""
         if self.record and msg.poses:
             self.path_count += 1
+            if self.raw_grid is not None and synchronized(msg.header, self.raw_grid.header):
+                self.observe_path(msg, self.raw_grid)
 
     def on_grid(self, msg):
         """Count full occupancy grids received from the planner's costmap."""
@@ -235,44 +362,115 @@ class Evaluation:
 
     def on_raw_grid(self, msg):
         """Read exact lethal counts and Nav2's inscribed inflation band."""
+        grid = self.raw_grid = RawCostmap(msg)
         if self.record:
-            cells = Counter(msg.data)
-            self.lethal_peak = max(self.lethal_peak, cells[254])
-            self.inflated_peak = max(self.inflated_peak, cells[253])
-            self.observe_stop(msg)
+            self.lethal_peak = max(self.lethal_peak, len(grid.lethal))
+            self.inflated_peak = max(self.inflated_peak, int(np.count_nonzero(grid.cells == 253)))
+            self.observe_stop(grid)
 
     def on_footprint(self, msg):
         """Track robot pose in the costmap frame while planner inputs are valid."""
         self.footprint = msg
+
+    def poses_in_frame(self, path, frame, at):
+        """Express path poses in the grid frame using the TF at the evaluation time."""
+        if path.header.frame_id == frame:
+            return [pose.pose for pose in path.poses]
+        try:
+            transform = self.tf.lookup_transform(frame, path.header.frame_id, RosTime.from_msg(at))
+        except TransformException:
+            return None
+        return [do_transform_pose(pose.pose, transform) for pose in path.poses]
+
+    def robot_position(self, header, frame):
+        """Get the robot position and its timestamp in the grid frame."""
+        footprint = self.footprint
+        if (footprint and footprint.header.frame_id == frame and
+                synchronized(footprint.header, header) and footprint.polygon.points):
+            center = np.mean([xy(point) for point in footprint.polygon.points], axis=0)
+            return center, footprint.header.stamp
+        try:
+            transform = self.tf.lookup_transform(
+                frame, self.robot_frame, RosTime.from_msg(header.stamp))
+        except TransformException:
+            return None
+        return np.asarray(xy(transform.transform.translation)), header.stamp
+
+    def observe_path(self, path, grid):
+        """Measure rollout collisions, clearance and detours around a blocked plan."""
+        frame = grid.header.frame_id
+        poses = self.poses_in_frame(path, frame, path.header.stamp)
+        if poses is None:
+            return
+        positions = np.asarray([xy(pose.position) for pose in poses])
+        angles = np.asarray([yaw(pose.orientation) for pose in poses])[:, None]
+        cosine, sine = np.cos(angles), np.sin(angles)
+        x, y = self.footprint_samples.T
+        covered = positions[:, None, :] + np.stack(
+            (cosine * x - sine * y, sine * x + cosine * y), axis=-1)
+        costs = grid.costs_at(positions)
+        footprint_lethal = (grid.costs_at(covered.reshape(-1, 2)) == 254).any()
+        counts = self.avoidance_counts
+        counts['checked_path_frames'] += 1
+        counts['point_lethal_collision_frames'] += int((costs == 254).any())
+        counts['point_inscribed_collision_frames'] += int((costs >= 253).any())
+        counts['footprint_lethal_collision_frames'] += int(footprint_lethal)
+
+        if not len(grid.lethal):
+            return
+        robot_pose = self.robot_position(path.header, frame)
+        if robot_pose is None:
+            return
+        robot, robot_stamp = robot_pose
+        along = np.linalg.norm(np.diff(np.vstack((robot, positions)), axis=0), axis=1).cumsum()
+        ahead = positions[along <= 3.0]
+        if len(ahead):
+            self.path_clearances.append(math.sqrt(nearest_squared(ahead, grid.lethal).min()))
+
+        if self.plan is None:
+            return
+        route = self.route_in_frame(frame, robot_stamp)
+        if route is None:
+            return
+        distance = route_distance(robot, route, grid.lethal, self.footprint_radius,
+                                  self.params['obstacle_stop_detection_range'])
+        if distance is not None:
+            counts['blocked_plan_frames'] += 1
+            counts['blocked_plan_avoidance_collision_free_frames'] += int(not footprint_lethal)
+            self.blocked_plan_offsets.append(
+                math.sqrt(nearest_squared(positions, route).max()))
+
+    def route_in_frame(self, frame, at):
+        """Return the current plan waypoints in the requested frame."""
+        if self.plan.header.frame_id == frame:
+            return self.plan_points[:, :2]
+        try:
+            transform = self.tf.lookup_transform(
+                frame, self.plan.header.frame_id, RosTime.from_msg(at)).transform
+        except TransformException:
+            return None
+        rotation = transform.rotation
+        axis = np.array((rotation.x, rotation.y, rotation.z))
+        points = self.plan_points
+        # Apply the quaternion to all waypoints in one operation.
+        rotated = points + 2 * np.cross(axis, np.cross(axis, points) + rotation.w * points)
+        return rotated[:, :2] + xy(transform.translation)
 
     def observe_stop(self, grid):
         """Independently check for a lethal cell in the commanded route corridor."""
         if self.args.policy != 'stop' or not self.plan or not self.footprint:
             return
         if (self.footprint.header.frame_id != grid.header.frame_id or
-                abs(stamp_ns(grid.header) - stamp_ns(self.footprint.header)) > 0.25 * NS):
+                not synchronized(grid.header, self.footprint.header)):
             return
-        if grid.header.frame_id == self.plan.header.frame_id:
-            route = [xy(pose.pose.position) for pose in self.plan.poses]
-        else:
-            try:
-                transform = self.tf.lookup_transform(
-                    grid.header.frame_id, self.plan.header.frame_id,
-                    RosTime.from_msg(self.footprint.header.stamp))
-            except TransformException:
-                return
-            route = [xy(do_transform_pose(pose.pose, transform).position)
-                     for pose in self.plan.poses]
+        route = self.route_in_frame(grid.header.frame_id, self.footprint.header.stamp)
         points = self.footprint.polygon.points
+        if route is None or not points:
+            return
         robot = (sum(p.x for p in points) / len(points), sum(p.y for p in points) / len(points))
         radius = max(math.dist(robot, xy(point)) for point in points)
         radius += self.params['obstacle_stop_clearance']
-        meta = grid.metadata
-        ox, oy = xy(meta.origin.position)
-        lethal = [(ox + (i % meta.size_x + 0.5) * meta.resolution,
-                   oy + (i // meta.size_x + 0.5) * meta.resolution)
-                  for i, cost in enumerate(grid.data) if cost == 254]
-        distance = route_distance(robot, route, lethal, radius,
+        distance = route_distance(robot, route, grid.lethal, radius,
                                   self.params['obstacle_stop_detection_range'])
         if distance is not None:
             self.blocked.append((self.sim_now, distance))
@@ -330,13 +528,16 @@ class Evaluation:
         self.clock.publish(Clock(clock=stamp(ns)))
 
     def publish(self, topic, msg):
-        """Publish one replay input and track the current plan for stop verification."""
+        """Publish one replay input and track the current plan and TF."""
         self.publishers[topic].publish(msg)
         if self.record:
             self.sent[topic] += 1
-        if topic == '/plan' and msg.poses:
+        if topic == '/plan' and msg.poses and msg is not self.plan:
             self.plan = msg
-        if self.tf is not None and topic in {'/tf', '/tf_static'}:
+            self.plan_points = np.asarray([
+                (position.x, position.y, position.z)
+                for position in (pose.pose.position for pose in msg.poses)])
+        if topic in {'/tf', '/tf_static'}:
             insert = (
                 self.tf.set_transform_static if topic == '/tf_static' else self.tf.set_transform)
             for transform in msg.transforms:
@@ -411,6 +612,8 @@ class Evaluation:
 
         storage = self.info['storage_identifier']
         topics = self.types.keys() - {'/tf_static'}
+        if self.recorded_cmd_topic:
+            topics.add(self.recorded_cmd_topic)
         wall_start = time.monotonic()
         refresh_at = start
         for topic, data, ns in bag_messages(self.args.bag, storage, topics):
@@ -418,6 +621,12 @@ class Evaluation:
                 continue
             if ns >= end:
                 break
+            if topic == self.recorded_cmd_topic:
+                if ns >= start:
+                    msg = deserialize_message(data, self.recorded_cmd_type)
+                    command = msg if isinstance(msg, Twist) else msg.twist
+                    self.recorded_commands.append((ns, (command.linear.x, command.angular.z)))
+                continue
             self.advance_clock(ns, warmup, wall_start)
             if not self.record and ns >= start:
                 self.record = True
@@ -440,6 +649,35 @@ class Evaluation:
             wall_target = wall_start + (next_ns - warmup) / NS
             self.spin_until(lambda: False, wall_target - time.monotonic())
             self.publish_clock(next_ns)
+
+    def avoidance_report(self):
+        """Summarize rollout metrics over synchronized frames."""
+        counts = self.avoidance_counts
+        checked = counts['checked_path_frames']
+        blocked = counts['blocked_plan_frames']
+        collision_free = counts['blocked_plan_avoidance_collision_free_frames']
+        clearance = self.path_clearances
+        offsets = self.blocked_plan_offsets
+        result = {
+            'checked_path_frames': checked,
+            'min_path_clearance_m': min(clearance, default=None),
+            'p10_path_clearance_m': float(np.percentile(clearance, 10)) if clearance else None,
+            'median_path_clearance_m': float(np.median(clearance)) if clearance else None,
+            'blocked_plan_frames': blocked,
+            'blocked_plan_avoidance_collision_free_frames': collision_free,
+            'blocked_plan_avoidance_collision_free_rate': (
+                collision_free / blocked if blocked else None),
+            'blocked_plan_median_max_lateral_offset_m': (
+                float(np.median(offsets)) if offsets else None),
+            'blocked_plan_max_lateral_offset_m': max(offsets, default=None),
+            'recorded_cmd_comparison': (compare_commands(self.recorded_commands, self.commands)
+                                        if self.recorded_cmd_topic else None),
+        }
+        for metric in ('point_lethal', 'point_inscribed', 'footprint_lethal'):
+            collisions = counts[f'{metric}_collision_frames']
+            result[f'{metric}_collision_frames'] = collisions
+            result[f'{metric}_collision_rate'] = collisions / checked if checked else None
+        return result
 
     def report(self, duration):
         """Summarize commands, rollouts, terrain and the stop-policy assertion."""
@@ -469,6 +707,7 @@ class Evaluation:
             'costmap_frame': self.costmap_frame, 'costmap_count': self.grid_count,
             'peak_lethal_cells': self.lethal_peak,
             'peak_inscribed_inflation_cells': self.inflated_peak,
+            'avoidance_metrics': self.avoidance_report(),
         }
         passed = bool(count and compliant == count and self.grid_count and self.lethal_peak
                       and self.inflated_peak)
