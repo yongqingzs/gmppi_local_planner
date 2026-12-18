@@ -1,0 +1,8 @@
+/build/
+/install/
+/log/
+/compile_commands.json
+/.cache/
+/.clangd/
+/.idea/
+/.vscode/
