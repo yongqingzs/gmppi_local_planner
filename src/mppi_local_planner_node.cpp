@@ -54,6 +54,7 @@ enum State : uint8_t {IDLE = 0, RUNNING = 1, FINISHED = 2};
 
 constexpr auto stair_parameter = "FollowPath.D1MTurnFeasible.stair_mode_enabled";
 constexpr std::string_view prefix = "local_costmap.";
+constexpr double max_tf_fallback_age = 0.25;
 
 bool validPose(const geometry_msgs::msg::Pose & pose)
 {
@@ -966,8 +967,20 @@ bool AdapterNode::transformPose(Pose & pose, const std::string & frame)
   if (pose.header.frame_id == frame) {
     return true;
   }
+  const auto orig_stamp = pose.header.stamp;
   try {
-    pose = tf_->transform(pose, frame);
+    try {
+      pose = tf_->transform(pose, frame);
+    } catch (const tf2::ExtrapolationException &) {
+      const auto transform = tf_->lookupTransform(frame, pose.header.frame_id, tf2::TimePointZero);
+      const double age = (rclcpp::Time(orig_stamp) -
+        rclcpp::Time(transform.header.stamp)).seconds();
+      if (std::abs(age) > max_tf_fallback_age) {
+        throw;
+      }
+      tf2::doTransform(pose, pose, transform);
+      pose.header.stamp = orig_stamp;
+    }
     return true;
   } catch (const tf2::TransformException & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
@@ -980,9 +993,18 @@ bool AdapterNode::transformPlan(const Pose & pose, Path & result)
   result = plan_;
   result.header = pose.header;
   if (frame_ != plan_.header.frame_id) {
+    const rclcpp::Time stamp(pose.header.stamp);
     try {
-      const auto transform = tf_->lookupTransform(
-        frame_, plan_.header.frame_id, rclcpp::Time(pose.header.stamp));
+      geometry_msgs::msg::TransformStamped transform;
+      try {
+        transform = tf_->lookupTransform(frame_, plan_.header.frame_id, stamp);
+      } catch (const tf2::ExtrapolationException &) {
+        transform = tf_->lookupTransform(frame_, plan_.header.frame_id, tf2::TimePointZero);
+        const double age = (stamp - rclcpp::Time(transform.header.stamp)).seconds();
+        if (std::abs(age) > max_tf_fallback_age) {
+          throw;
+        }
+      }
       for (auto & point : result.poses) {
         tf2::doTransform(point, point, transform);
       }
@@ -1651,7 +1673,8 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     twist.linear.y = 0.0;
   }
   if (cmd_min_effective_speed_ > 0.0 && cmd_min_effective_speed_ <= cap &&
-    goal_distance > goal_checker_.xy && std::abs(twist.angular.z) < 0.25)
+    goal_distance > goal_checker_.xy && std::abs(twist.angular.z) < 0.25 &&
+    std::abs(twist.linear.x) >= deadzone_x_)
   {
     const double v_norm = std::hypot(twist.linear.x, twist.linear.y);
     if (v_norm > 1e-4 && v_norm < cmd_min_effective_speed_) {
