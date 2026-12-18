@@ -327,6 +327,7 @@ private:
     const auto sensor = rclcpp::SensorDataQoS().keep_last(1);
     if (path_output_) {
       turn_preview_ = create_publisher<Header>("/local_planner/turn_path_preview", 5);
+      clear_preview_ = create_publisher<Header>("/local_planner/clear_path_preview", 5);
     } else {
       cmd_ = create_publisher<Twist>("/cmd_vel_nav", 1);
       speed_state_ = create_publisher<std_msgs::msg::String>(
@@ -585,6 +586,7 @@ private:
   Publisher<Twist> cmd_;
   Publisher<Path> local_path_;
   Publisher<Header> turn_preview_;
+  rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr clear_preview_;
   Publisher<std_msgs::msg::UInt8> nav_state_;
   Publisher<std_msgs::msg::String> goal_state_, obstacle_state_, speed_state_;
   Publisher<Status> motion_block_, replan_;
@@ -1700,20 +1702,23 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     suspend("motion_monitor");
     return;
   }
-  // Use the control cycle time for the guard's path stream. Odometry and
-  // terrain already passed their independent acquisition-age checks.
   auto stamp = now();
   if (path_output_) {
     // The follower uses the first pose stamp as the preview token.
     last_path_stamp_ = std::max(stamp.nanoseconds(), last_path_stamp_ + 1);
     stamp = rclcpp::Time(last_path_stamp_, stamp.get_clock_type());
   }
-  optimal.header.stamp = stamp;
+  optimal.header.stamp = path_output_ ? odom_->header.stamp :
+    static_cast<builtin_interfaces::msg::Time>(stamp);
   for (auto & point : optimal.poses) {
-    point.header = optimal.header;
+    point.header.frame_id = optimal.header.frame_id;
+    point.header.stamp = stamp;
   }
   if (turn_preview_) {
-    turn_preview_->publish(optimal.header);
+    turn_preview_->publish(optimal.poses.front().header);
+  }
+  if (clear_preview_ && policy_ != "stop") {
+    clear_preview_->publish(optimal.poses.front().header);
   }
   local_path_->publish(optimal);
   if (cmd_) {

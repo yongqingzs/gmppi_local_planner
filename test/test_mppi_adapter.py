@@ -51,7 +51,7 @@ class Adapter:
         self.gait = self.node.create_publisher(Int32, '/robot_gait_state', 1)
         self.guard = self.node.create_publisher(Bool, '/intent_safety_guard/stop_request', 1)
         self.cmd = self.path = self.state = self.speed = self.policy = self.goal = None
-        self.block = self.replan = self.preview = None
+        self.block = self.replan = self.preview = self.clear_preview = None
         self.sequence = 0
         self.obstacle = False
         self.active_plan = None
@@ -62,6 +62,7 @@ class Adapter:
             (Twist, '/cmd_vel_nav', 1, 'cmd'),
             (NavPath, '/local_path', 5, 'path'),
             (Header, '/local_planner/turn_path_preview', 5, 'preview'),
+            (Header, '/local_planner/clear_path_preview', 5, 'clear_preview'),
             (UInt8, '/local_planner/navigation_state', latched, 'state'),
             (String, '/navigation/speed_limit_state', latched, 'speed'),
             (String, '/navigation/obstacle_policy_state', latched, 'policy'),
@@ -423,7 +424,7 @@ class TestMppiAdapter(unittest.TestCase):
             with run_adapter(Path(directory), gait_switch=True, output_mode='path') as adapter:
                 def has_preview():
                     return (adapter.path and len(adapter.path.poses) == adapter.time_steps + 1
-                            and adapter.preview == adapter.path.header)
+                            and adapter.preview == adapter.path.poses[0].header)
 
                 def empty_path():
                     return adapter.path and not adapter.path.poses
@@ -454,10 +455,12 @@ class TestMppiAdapter(unittest.TestCase):
                 adapter.configure(1, plan=plan, planner_only=True)
                 adapter.active_plan = plan
                 self.assertTrue(adapter.wait(has_preview))
+                self.assertIsNone(adapter.clear_preview)
                 path = adapter.path
                 self.assertEqual(path.header.frame_id, 'horizon')
                 self.assertGreater(path.header.stamp.sec, 0)
-                self.assertTrue(all(point.header == path.header for point in path.poses))
+                self.assertEqual(path.poses[0].header.frame_id, 'horizon')
+                self.assertTrue(all(point.header == path.poses[0].header for point in path.poses))
                 start = path.poses[0].pose
                 self.assertAlmostEqual(start.position.x, 0.0)
                 self.assertAlmostEqual(start.position.y, 0.0)
@@ -491,6 +494,7 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertFalse(adapter.wait(has_preview, duration=0.3))
                 adapter.obstacle = False
                 self.assertTrue(adapter.wait(has_preview))
+                self.assertIsNone(adapter.clear_preview)
 
                 adapter.active_plan = None
                 plan = adapter.make_plan(0)
@@ -499,6 +503,16 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(lambda: adapter.state.data == 2 and empty_path()))
                 self.assertEqual(adapter.path.header.frame_id, 'horizon')
                 assert_no_velocity_publisher()
+
+                result = adapter.atomic(
+                    'set_obstacle_policy', policy='avoid', command_id='path-clear-test')
+                self.assertTrue(result.successful, result.reason)
+                plan = adapter.make_plan()
+                adapter.configure(4, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(
+                    lambda: has_preview()
+                    and adapter.clear_preview == adapter.path.poses[0].header))
                 self.assertEqual(gait_requests, [])
 
     def test_event_paths_require_matching_lease(self):

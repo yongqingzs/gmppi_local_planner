@@ -23,7 +23,7 @@ mppi_local_planner_node:
     obstacle_stop_abort_timeout: 10.0
     obstacle_snapshot_enabled: false
     stair_gaits: [6, 7, 8, 36]
-    gait_switch_enabled: true
+    gait_switch_enabled: false
     cruise_gait_switch_enabled: false
     cruise_gait: 33
     final_goal_gait: 32
@@ -64,7 +64,7 @@ mppi_local_planner_node:
       vy_std: 0.18
       wz_std: 1.0
       regenerate_noises: true
-      vx_max: 1.5
+      vx_max: 2.2
       vx_min: -0.25
       vy_max: 0.25
       wz_max: 1.5
