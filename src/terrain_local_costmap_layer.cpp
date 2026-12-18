@@ -172,10 +172,28 @@ int64_t TerrainLocalCostmapLayer::projectedStamp()
   return projected_stamp_;
 }
 
+bool TerrainLocalCostmapLayer::hasPendingObservation()
+{
+  std::lock_guard<mutex_t> lock(*getMutex());
+  return latest_cloud_ &&
+         (!has_projected_ || observation_stamp_.nanoseconds() != projected_observation_stamp_);
+}
+
+void TerrainLocalCostmapLayer::matchSize()
+{
+  std::lock_guard<mutex_t> lock(*getMutex());
+  nav2_costmap_2d::CostmapLayer::matchSize();
+  has_projected_ = false;
+  projected_observation_stamp_ = 0;
+  projected_stamp_ = 0;
+}
+
 void TerrainLocalCostmapLayer::reset()
 {
   std::lock_guard<mutex_t> lock(*getMutex());
   latest_cloud_.reset();
+  has_projected_ = false;
+  projected_observation_stamp_ = 0;
   projected_stamp_ = 0;
   if (costmap_) {
     resetMaps();
@@ -193,29 +211,39 @@ void TerrainLocalCostmapLayer::updateBounds(
 
   std::lock_guard<mutex_t> lock(*getMutex());
   const auto & master = *layered_costmap_->getCostmap();
-  // The master origin is already snapped to its grid. All terrain cells are rebuilt below.
+  const bool observation_expired = latest_cloud_ &&
+    (clock_->now() - observation_stamp_).seconds() > observation_timeout_;
+  useExtraBounds(min_x, min_y, max_x, max_y);
+  if (latest_cloud_ && !observation_expired && has_projected_ && current_ &&
+    projected_observation_stamp_ == observation_stamp_.nanoseconds() &&
+    origin_x_ == master.getOriginX() && origin_y_ == master.getOriginY())
+  {
+    return;
+  }
+
+  // The master origin is already snapped to its grid.
   origin_x_ = master.getOriginX();
   origin_y_ = master.getOriginY();
   resetMaps();
-  useExtraBounds(min_x, min_y, max_x, max_y);
   touch(origin_x_, origin_y_, min_x, min_y, max_x, max_y);
   touch(
     origin_x_ + size_x_ * resolution_, origin_y_ + size_y_ * resolution_,
     min_x, min_y, max_x, max_y);
 
-  current_ = false;
-  projected_stamp_ = 0;
-  if (!latest_cloud_) {
-    return;
-  }
-  if ((clock_->now() - observation_stamp_).seconds() > observation_timeout_) {
+  if (!latest_cloud_ || observation_expired) {
     latest_cloud_.reset();
+    current_ = false;
+    has_projected_ = false;
+    projected_observation_stamp_ = 0;
+    projected_stamp_ = 0;
     return;
   }
+
   current_ = projectCloud(*latest_cloud_, robot_x, robot_y);
-  if (current_ && latest_cloud_->width && latest_cloud_->height && !latest_cloud_->data.empty()) {
-    projected_stamp_ = observation_stamp_.nanoseconds();
-  }
+  has_projected_ = current_;
+  projected_observation_stamp_ = current_ ? observation_stamp_.nanoseconds() : 0;
+  projected_stamp_ = current_ && latest_cloud_->width && latest_cloud_->height &&
+    !latest_cloud_->data.empty() ? projected_observation_stamp_ : 0;
 }
 
 bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x, double robot_y)

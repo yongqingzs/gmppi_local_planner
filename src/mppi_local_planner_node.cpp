@@ -138,7 +138,7 @@ public:
   {
     frequency_ = positive("controller_frequency", 20.0);
     odom_timeout_ = positive("odom_timeout", 0.5);
-    terrain_timeout_ = positive("terrain_timeout", 0.3);
+    terrain_timeout_ = positive("terrain_timeout", 0.4);
     plan_timeout_ = positive("plan_timeout", 3.0);
     require_health_ = declare_parameter("localization_health_required", true);
     health_timeout_ = positive("localization_health_timeout", 0.2);
@@ -361,7 +361,7 @@ private:
         guard_stop_ = message.data;
         guard_received_ = Clock::now();
         if (active_ && guard_enabled_ && guard_stop_) {
-          suspend();
+          suspend("guard_stop");
         }
     });
 
@@ -471,9 +471,12 @@ private:
     path.header.stamp = now();
     local_path_->publish(path);
   }
-  void suspend()
+  void suspend(const char * reason = nullptr)
   {
     if (!suspended_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Suspending MPPI controller (%s)", reason ? reason : "unspecified");
       controller_.reset();
       suspended_ = true;
     }
@@ -612,7 +615,7 @@ void AdapterNode::configureSegment(
     return;
   }
   if (identity != current) {
-    suspend();
+    suspend("segment_changed");
     task_id_ = req.task_id;
     segment_id_ = req.segment_id;
     planner_policy_.reset();
@@ -811,7 +814,7 @@ void AdapterNode::observeLease(const Status & lease)
     offerEventPath(std::exchange(pending_event_path_, nullptr));
   }
   if (!event_->usable(time) && state_ == RUNNING) {
-    suspend();
+    suspend("lease_unusable");
   }
 }
 
@@ -933,7 +936,7 @@ void AdapterNode::observeOdometry(nav_msgs::msg::Odometry::ConstSharedPtr messag
   {
     odom_.reset();
     if (active_) {
-      suspend();
+      suspend("invalid_odom");
     }
     return;
   }
@@ -949,7 +952,7 @@ void AdapterNode::invalidateInputs(int64_t barrier)
   reset_stamp_ = std::max(reset_stamp_, barrier);
   odom_.reset();
   if (active_) {
-    suspend();
+    suspend("inputs_invalidated");
   }
 }
 
@@ -1409,7 +1412,7 @@ void AdapterNode::completeHandoffs(Clock::time_point time)
 
 void AdapterNode::finishMotion()
 {
-  suspend();
+  suspend("motion_finished");
   state_ = FINISHED;
   publishState();
   plan_ = Path{};
@@ -1468,7 +1471,7 @@ void AdapterNode::tick()
     (guard_enabled_ &&
     (guard_stop_ || (guard_fail_closed_ && elapsed(time, guard_received_) > guard_timeout_))))
   {
-    suspend();
+    suspend("event_or_input_guard");
     return;
   }
 
@@ -1476,19 +1479,29 @@ void AdapterNode::tick()
   pose.header = odom_->header;
   pose.pose = odom_->pose.pose;
   if (!transformPose(pose, frame_)) {
-    suspend();
+    suspend("pose_transform");
     return;
   }
 
+  auto * map = costmap_->getCostmap();
+  bool needs_costmap_update;
   {
-    auto * map = costmap_->getCostmap();
+    // Read layer currentness under the master mutex. updateMap() acquires it itself.
+    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+    needs_costmap_update = !costmap_->isCurrent() || terrain_layer_->hasPendingObservation();
+  }
+  if (needs_costmap_update) {
+    costmap_->updateMap();
+  }
+
+  {
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
     projected_stamp_ = terrain_layer_->projectedStamp();
     if (!costmap_->isCurrent() || projected_stamp_ <= reset_stamp_ ||
       !freshStamp(projected_stamp_, terrain_timeout_))
     {
       lock.unlock();
-      suspend();
+      suspend("terrain_costmap_stale");
       return;
     }
   }
@@ -1505,7 +1518,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
 {
   Path plan;
   if (!transformPlan(pose, plan)) {
-    suspend();
+    suspend("plan_transform");
     return;
   }
   trimPlan(pose, plan);
@@ -1515,7 +1528,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     goal = policy->terminal_pose;
     goal.header.stamp = pose.header.stamp;
     if (!transformPose(goal, frame_)) {
-      suspend();
+      suspend("terminal_pose_transform");
       return;
     }
     if (distance(goal.pose.position, plan.poses.back().pose.position) <= 0.05) {
@@ -1531,7 +1544,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     return;
   }
   if (gaitHold(goal_distance)) {
-    suspend();
+    suspend("gait_hold");
     return;
   }
 
@@ -1549,7 +1562,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
       if (clear_since_ != Clock::time_point{} && elapsed(time, clear_since_) >= stop_clear_time_) {
         stop_since_ = clear_since_ = {};
       } else {
-        suspend();
+        suspend("obstacle_stop");
         if (elapsed(time, stop_since_) >= stop_abort_timeout_) {
           finishMotion();
           abortNavigation();
@@ -1568,7 +1581,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     if (elapsed(time, deviation_since_) >= event_->deviation_time) {
       recovery_start_ = pose.pose.position;
       waitForReplan("deviation");
-      suspend();
+      suspend("path_deviation");
       return;
     }
   } else {
@@ -1634,7 +1647,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
   }
   monitorMotion(pose, route, true, time);
   if (state_ != RUNNING || (event_ && event_->waiting)) {
-    suspend();
+    suspend("motion_monitor");
     return;
   }
   // Use the control cycle time for the guard's path stream. Odometry and

@@ -7,6 +7,7 @@ mppi_local_planner_node:
     cmd_deadzone_y: 0.05
     cmd_smoothing_alpha: 0.5
     odom_timeout: 0.5
+    terrain_timeout: 0.4
     localization_health_required: true
     localization_health_timeout: 0.2
     dynamic_safety_guard_topic: /intent_safety_guard/stop_request
@@ -34,7 +35,7 @@ mppi_local_planner_node:
       width: 8
       height: 8
       resolution: 0.05
-      update_frequency: 20.0
+      update_frequency: 10.0
       publish_frequency: 5.0
       footprint: '[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]'
       footprint_padding: 0.0
@@ -46,7 +47,7 @@ mppi_local_planner_node:
         min_rel_z: -1.0
         max_rel_z: 1.0
         max_range: 4.0
-        observation_timeout: 0.3
+        observation_timeout: 0.4
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         inflation_radius: 0.45
@@ -54,7 +55,7 @@ mppi_local_planner_node:
     FollowPath:
       motion_model: D1MTurnFeasible
       iteration_count: 2
-      batch_size: 1000
+      batch_size: 600
       time_steps: 56
       model_dt: 0.05
       temperature: 0.30

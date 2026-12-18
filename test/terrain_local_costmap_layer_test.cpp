@@ -189,9 +189,57 @@ TEST_P(TerrainLocalCostmapLayerTest, ClearsOnReset)
   ASSERT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
 
   layer_->reset();
+  EXPECT_FALSE(layer_->hasPendingObservation());
   costmap_->updateMap(0.0, 0.0, 0.0);
   EXPECT_EQ(masterCost(1.0, 0.0), FREE_SPACE);
   EXPECT_FALSE(layer_->isCurrent());
+}
+
+TEST_P(TerrainLocalCostmapLayerTest, ProjectsPendingObservationAndReusesStableGrid)
+{
+  EXPECT_FALSE(layer_->hasPendingObservation());
+  auto cloud = makeCloud("map", {{1.0f, 0.0f, 2.0f, 0.0f}});
+  const auto stamp = node_->now();
+  cloud->header.stamp = stamp;
+  layer_->receiveCloud(cloud);
+  EXPECT_TRUE(layer_->hasPendingObservation());
+
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->hasPendingObservation());
+  EXPECT_EQ(layer_->projectedStamp(), stamp.nanoseconds());
+  ASSERT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+
+  layer_->addExtraBounds(-1.0, -2.0, 2.0, 3.0);
+  double min_x = 1e6, min_y = 1e6, max_x = -1e6, max_y = -1e6;
+  layer_->updateBounds(0.0, 0.0, 0.0, &min_x, &min_y, &max_x, &max_y);
+  EXPECT_DOUBLE_EQ(min_x, -1.0);
+  EXPECT_DOUBLE_EQ(min_y, -2.0);
+  EXPECT_DOUBLE_EQ(max_x, 2.0);
+  EXPECT_DOUBLE_EQ(max_y, 3.0);
+  EXPECT_FALSE(layer_->hasPendingObservation());
+  EXPECT_EQ(layer_->projectedStamp(), stamp.nanoseconds());
+
+  auto next_cloud = makeCloud("map", {{2.0f, 0.0f, 2.0f, 0.0f}});
+  next_cloud->header.stamp = stamp + rclcpp::Duration(0, 1);
+  layer_->receiveCloud(next_cloud);
+  EXPECT_TRUE(layer_->hasPendingObservation());
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->hasPendingObservation());
+  EXPECT_EQ(masterCost(1.0, 0.0), FREE_SPACE);
+  EXPECT_EQ(masterCost(2.0, 0.0), LETHAL_OBSTACLE);
+}
+
+TEST_P(TerrainLocalCostmapLayerTest, ReprojectsAfterResizeAtSameOrigin)
+{
+  layer_->receiveCloud(makeCloud("map", {{1.0f, 0.0f, 2.0f, 0.0f}}));
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  ASSERT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+
+  costmap_->resizeMap(24, 24, 0.5, -6.0, -6.0);
+  EXPECT_TRUE(layer_->hasPendingObservation());
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->hasPendingObservation());
+  EXPECT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
 }
 
 TEST_P(TerrainLocalCostmapLayerTest, TransformsBodyCloudWithoutIntensity)
@@ -210,7 +258,9 @@ TEST_P(TerrainLocalCostmapLayerTest, DropsExpiredCloud)
   auto cloud = makeCloud("map", {{1.0f, 0.0f, 2.0f, 0.0f}});
   cloud->header.stamp = node_->now() - rclcpp::Duration::from_seconds(1.0);
   layer_->receiveCloud(cloud);
+  EXPECT_TRUE(layer_->hasPendingObservation());
   costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->hasPendingObservation());
   EXPECT_FALSE(layer_->isCurrent());
   EXPECT_EQ(masterCost(1.0, 0.0), FREE_SPACE);
 }
