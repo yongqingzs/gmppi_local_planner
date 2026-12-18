@@ -487,6 +487,132 @@ TEST(CriticTests, CostCriticAlignedParams) {
   EXPECT_EQ(critic.getName(), "critic");
 }
 
+class CostCriticFootprintTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    node->declare_parameter("critic.consider_footprint", true);
+    ASSERT_TRUE(costmap_ros->set_parameter(rclcpp::Parameter(
+        "footprint", "[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]"))
+      .successful);
+    ASSERT_TRUE(costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", 0.0)).successful);
+    costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.45);
+    ASSERT_EQ(costmap_ros->on_configure(rclcpp_lifecycle::State()),
+      rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+    costmap = costmap_ros->getCostmap();
+    costmap->resizeMap(400, 400, 0.01, -2.004, -2.004);
+    state.pose.pose.orientation.w = 1.0;
+    goal.position.x = 1.5;
+    trajectories.reset(1, 8);
+    critic.on_configure(node, "mppi", "critic", costmap_ros, &param_handler);
+  }
+
+  void setCost(double x, double y, unsigned char cost)
+  {
+    unsigned int mx, my;
+    ASSERT_TRUE(costmap->worldToMap(x, y, mx, my));
+    costmap->setCost(mx, my, cost);
+  }
+
+  std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node =
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("my_node");
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros =
+    std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler{node};
+  CostCritic critic;
+  nav2_costmap_2d::Costmap2D * costmap{nullptr};
+  models::State state;
+  models::Trajectories trajectories;
+  models::Path path;
+  geometry_msgs::msg::Pose goal;
+  xt::xtensor<float, 1> costs = xt::zeros<float>({1});
+  float model_dt = 0.05f;
+  CriticData data{state, trajectories, path, goal, costs, model_dt,
+    false, nullptr, nullptr, std::nullopt, std::nullopt};
+};
+
+TEST_F(CostCriticFootprintTest, RepelsFootprintCornerWithFreeCenter)
+{
+  unsigned int mx, my;
+  ASSERT_TRUE(costmap->worldToMap(0.0, 0.0, mx, my));
+  ASSERT_EQ(costmap->getCost(mx, my), nav2_costmap_2d::FREE_SPACE);
+  setCost(-0.52, -0.235, nav2_costmap_2d::LETHAL_OBSTACLE);
+  setCost(-0.50, -0.235, 180);
+
+  critic.score(data);
+
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_NEAR(costs(0), 180.0f * 3.81f / 254.0f, 1e-5f);
+
+  setCost(-0.50, -0.235, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_NEAR(costs(0), 253.0f * 3.81f / 254.0f, 1e-5f);
+
+  setCost(0.0, 0.0, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_NEAR(costs(0), 300.0f * 3.81f / 254.0f, 1e-5f);
+}
+
+TEST_F(CostCriticFootprintTest, EscapesGrazingCollisionByDeadline)
+{
+  setCost(-0.50, -0.235, nav2_costmap_2d::LETHAL_OBSTACLE);
+  for (size_t j = 5; j < 8; ++j) {
+    trajectories.x(0, j) = 0.05f;
+  }
+
+  critic.score(data);
+
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_NEAR(costs(0), 5.0f * 300.0f * 3.81f / (8.0f * 254.0f), 1e-5f);
+
+  // A collision after the escape deadline rejects the entire trajectory.
+  trajectories.x(0, 7) = 0.0f;
+  critic.score(data);
+  EXPECT_TRUE(data.fail_flag);
+}
+
+TEST_F(CostCriticFootprintTest, RejectsBoxedInTrajectories)
+{
+  for (int x = -50; x <= 50; ++x) {
+    setCost(x * 0.01, -0.235, nav2_costmap_2d::LETHAL_OBSTACLE);
+    setCost(x * 0.01, 0.235, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  for (int y = -23; y <= 23; ++y) {
+    setCost(-0.50, y * 0.01, nav2_costmap_2d::LETHAL_OBSTACLE);
+    setCost(0.50, y * 0.01, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  trajectories.reset(3, 8);
+  xt::view(trajectories.x, 1, xt::all()) = 0.02f;
+  xt::view(trajectories.x, 2, xt::all()) = -0.02f;
+  costs = xt::zeros<float>({3});
+
+  critic.score(data);
+
+  EXPECT_TRUE(data.fail_flag);
+  for (float cost : costs) {
+    EXPECT_NEAR(cost, 1000000.0f * 3.81f / 254.0f / 8.0f, 0.001f);
+  }
+}
+
+TEST_F(CostCriticFootprintTest, RejectsEarlyCollisionFromFreePose)
+{
+  setCost(-0.50, -0.235, nav2_costmap_2d::LETHAL_OBSTACLE);
+  state.pose.pose.position.x = 0.05;
+  for (size_t j = 1; j < 8; ++j) {
+    trajectories.x(0, j) = 0.05f;
+  }
+
+  critic.score(data);
+
+  EXPECT_TRUE(data.fail_flag);
+}
+
 TEST(CriticTests, GoalAngleCritic)
 {
   // Standard preamble

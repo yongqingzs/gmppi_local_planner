@@ -38,7 +38,8 @@ mppi_local_planner_node:
       update_frequency: 10.0
       publish_frequency: 5.0
       footprint: '[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]'
-      footprint_padding: 0.0
+      # Allow one costmap cell for obstacle boundaries between terrain samples.
+      footprint_padding: 0.05
       plugins: [terrain_layer, inflation_layer]
       terrain_layer:
         plugin: mppi_local_planner::TerrainLocalCostmapLayer

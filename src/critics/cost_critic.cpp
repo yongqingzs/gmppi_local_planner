@@ -13,9 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <cmath>
+#include <algorithm>
 #include "mppi_local_planner/critics/cost_critic.hpp"
 #include "nav2_core/controller_exceptions.hpp"
+#include "tf2/utils.hpp"
 
 namespace mppi_local_planner::critics
 {
@@ -125,10 +126,32 @@ float CostCritic::findCircumscribedCost(
   return circumscribed_cost_;
 }
 
+CostCritic::PoseCost CostCritic::evaluatePose(float x, float y, float theta)
+{
+  using nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+  using nav2_costmap_2d::LETHAL_OBSTACLE;
+  using nav2_costmap_2d::NO_INFORMATION;
+  unsigned int mx = 0u, my = 0u;
+  const float center_cost = worldToMapFloat(x, y, mx, my) ?
+    collision_checker_.getCostmap()->getCost(getIndex(mx, my)) : NO_INFORMATION;
+
+  float footprint_cost = center_cost;
+  if (consider_footprint_ &&
+    (center_cost >= possible_collision_cost_ || possible_collision_cost_ < 1.0f))
+  {
+    footprint_cost = collision_checker_.footprintCostAtPose(
+      x, y, theta, costmap_ros_->getRobotFootprint());
+  }
+
+  const bool lethal = footprint_cost == LETHAL_OBSTACLE;
+  const bool collided = lethal ||
+    (footprint_cost == INSCRIBED_INFLATED_OBSTACLE && !consider_footprint_) ||
+    (footprint_cost == NO_INFORMATION && !is_tracking_unknown_);
+  return {center_cost, std::max(center_cost, footprint_cost), collided, lethal};
+}
+
 void CostCritic::score(CriticData & data)
 {
-  using xt::evaluation_strategy::immediate;
-  using xt::placeholders::_;
   if (!enabled_) {
     return;
   }
@@ -156,54 +179,47 @@ void CostCritic::score(CriticData & data)
   auto && repulsive_cost = xt::xtensor<float, 1>::from_shape({data.costs.shape(0)});
   bool all_trajectories_collide = true;
 
-  const size_t traj_len = floor(data.trajectories.x.shape(1) / trajectory_point_step_);
-  const auto traj_x =
-    xt::view(data.trajectories.x, xt::all(), xt::range(0, _, trajectory_point_step_));
-  const auto traj_y =
-    xt::view(data.trajectories.y, xt::all(), xt::range(0, _, trajectory_point_step_));
-  const auto traj_yaw = xt::view(
-    data.trajectories.yaws, xt::all(), xt::range(0, _, trajectory_point_step_));
+  constexpr float escape_window = 0.25f;
+  const auto & current_pose = data.state.pose.pose;
+  const bool recovering = evaluatePose(
+    current_pose.position.x, current_pose.position.y, tf2::getYaw(current_pose.orientation)).lethal;
+  // Check every model step during recovery, including the first step at the deadline.
+  const size_t point_step = recovering ? 1 : trajectory_point_step_;
+  const size_t traj_len = data.trajectories.x.shape(1) / point_step;
 
   for (size_t i = 0; i < data.trajectories.x.shape(0); ++i) {
     bool trajectory_collide = false;
-    float pose_cost = 0.0f;
+    bool escaped = !recovering;
     float & traj_cost = repulsive_cost[i];
     traj_cost = 0.0f;
 
     for (size_t j = 0; j < traj_len; j++) {
-      float Tx = traj_x(i, j);
-      float Ty = traj_y(i, j);
-      unsigned int x_i = 0u, y_i = 0u;
-
-      // The getCost doesn't use orientation
-      // The footprintCostAtPose will always return "INSCRIBED" if footprint is over it
-      // So the center point has more information than the footprint
-      if (!worldToMapFloat(Tx, Ty, x_i, y_i)) {
-        pose_cost = 255.0f;  // NO_INFORMATION in float
-      } else {
-        pose_cost = static_cast<float>(costmap->getCost(getIndex(x_i, y_i)));
-        if (pose_cost < 1.0f && (!consider_footprint_ || possible_collision_cost_ >= 1.0f)) {
-          continue;  // In free space
+      const size_t point = j * point_step;
+      const auto pose_cost = evaluatePose(
+        data.trajectories.x(i, point), data.trajectories.y(i, point),
+        data.trajectories.yaws(i, point));
+      const bool in_escape_window = recovering && point * data.model_dt < escape_window;
+      if (pose_cost.collided) {
+        if (in_escape_window && pose_cost.lethal) {
+          traj_cost += critical_cost_;
+          continue;
         }
-      }
-
-      if (inCollision(pose_cost, Tx, Ty, traj_yaw(i, j))) {
-        traj_cost = collision_cost_;
         trajectory_collide = true;
         break;
       }
+      escaped |= !in_escape_window;
 
-      // Let near-collision trajectory points be punished severely
-      // Note that we collision check based on the footprint actual,
-      // but score based on the center-point cost regardless
-      if (pose_cost >= static_cast<float>(near_collision_cost_)) {
+      // Only center inflation can trigger the critical cost.
+      if (pose_cost.center_cost >= static_cast<float>(near_collision_cost_)) {
         traj_cost += critical_cost_;
       } else if (!near_goal) {  // Generally prefer trajectories further from obstacles
-        traj_cost += pose_cost;
+        traj_cost += pose_cost.effective_cost;
       }
     }
 
-    if (!trajectory_collide) {
+    if (trajectory_collide || !escaped) {
+      traj_cost = collision_cost_;
+    } else {
       all_trajectories_collide = false;
     }
   }

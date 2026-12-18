@@ -200,7 +200,13 @@ void Optimizer::optimize()
 {
   for (size_t i = 0; i < settings_.iteration_count; ++i) {
     generateNoisedTrajectories();
+    // Each batch needs fresh costs and collision status for its own trajectories.
+    costs_.fill(0.0f);
+    critics_data_.fail_flag = false;
     critic_manager_.evalTrajectoriesScores(critics_data_);
+    if (critics_data_.fail_flag) {
+      continue;
+    }
     updateControlSequence();
   }
 }

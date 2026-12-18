@@ -73,11 +73,23 @@ class Scenario:
     max_time: int
     yaw0: float = 0.0
     crossing: bool = False
+    terrain_grid: float = GRID
 
     def obstacles(self, elapsed):
         if self.crossing:
             return (*self.boxes, Circle(5.0, -2.2 + 0.55 * elapsed, 0.3))
         return self.boxes
+
+
+def rear_corner_wall_scenario():
+    x, y, yaw = 0.13, -0.01, math.radians(-10)
+    rear_right_x = x - HALF_LENGTH * math.cos(yaw) + HALF_WIDTH * math.sin(yaw)
+    wall_right = rear_right_x - 0.02
+    heading = yaw + math.radians(132)
+    goal = (x + 6.0 * math.cos(heading), y + 6.0 * math.sin(heading))
+    # Sample at D1M costmap resolution so the grazing corner shares the occupied cell.
+    wall = Box(wall_right - 0.15, -0.40, 0.3, 0.56)
+    return Scenario(((x, y), goal), (wall,), 25, yaw0=yaw, terrain_grid=0.05)
 
 
 SCENARIOS = {
@@ -91,6 +103,7 @@ SCENARIOS = {
     'turn_with_corner_obstacle': Scenario(
         ((0, 0), (5, 0), (5, 5)), (Box(3.6, 1.4, 1.0, 1.0), Box(2.5, 0.0, 0.6, 0.6)), 30),
     'moving_person_crossing': Scenario(((0, 0), (10, 0)), (), 25, crossing=True),
+    'rear_corner_wall': rear_corner_wall_scenario(),
 }
 
 
@@ -218,19 +231,19 @@ def make_plan(route):
     return plan
 
 
-def terrain_cloud(stamp, robot, obstacles, fields):
+def terrain_cloud(stamp, robot, obstacles, fields, grid):
     # Align samples to map cell centres, then express them in the moving horizon frame.
     cosine, sine = math.cos(robot.yaw), math.sin(robot.yaw)
     contains_obstacle = tuple(obstacle.contains for obstacle in obstacles)
     data = array('B')
-    first_x = math.floor((robot.x - SENSOR_RANGE) / GRID)
-    first_y = math.floor((robot.y - SENSOR_RANGE) / GRID)
-    cell_count = round(2 * SENSOR_RANGE / GRID) + 1
+    first_x = math.floor((robot.x - SENSOR_RANGE) / grid)
+    first_y = math.floor((robot.y - SENSOR_RANGE) / grid)
+    cell_count = round(2 * SENSOR_RANGE / grid) + 1
     for ix in range(first_x, first_x + cell_count):
-        x = (ix + 0.5) * GRID
+        x = (ix + 0.5) * grid
         dx = x - robot.x
         for iy in range(first_y, first_y + cell_count):
-            y = (iy + 0.5) * GRID
+            y = (iy + 0.5) * grid
             dy = y - robot.y
             if dx * dx + dy * dy <= SENSOR_RANGE ** 2:
                 intensity = 0.0 if any(contains(x, y) for contains in contains_obstacle) else 1.0
@@ -323,7 +336,8 @@ class Simulation:
         odom.twist.twist.linear.y = robot.vy
         odom.twist.twist.angular.z = robot.wz
         self.odom_pub.publish(odom)
-        self.terrain_pub.publish(terrain_cloud(self.stamp, robot, obstacles, self.fields))
+        self.terrain_pub.publish(terrain_cloud(
+            self.stamp, robot, obstacles, self.fields, self.scenario.terrain_grid))
         if publish_plan:
             self.plan.header.stamp = self.stamp
             self.plan_pub.publish(self.plan)
