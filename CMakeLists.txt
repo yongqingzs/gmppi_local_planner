@@ -143,7 +143,15 @@ install(TARGETS mppi_local_planner_core mppi_local_planner_critics mppi_local_pl
   RUNTIME DESTINATION bin
 )
 
-add_executable(mppi_local_planner_node src/mppi_local_planner_node.cpp)
+add_executable(mppi_local_planner_node
+  src/mppi_local_planner_node.cpp
+  src/adapter/adapter_interfaces.cpp
+  src/adapter/adapter_lifecycle.cpp
+  src/adapter/adapter_guards.cpp
+  src/adapter/adapter_gait.cpp
+  src/adapter/adapter_monitoring.cpp
+  src/adapter/adapter_control.cpp
+)
 target_compile_options(mppi_local_planner_node PRIVATE -fno-fast-math)
 target_link_libraries(mppi_local_planner_node
   mppi_local_planner_core mppi_local_planner_terrain_layer nlohmann_json::nlohmann_json)

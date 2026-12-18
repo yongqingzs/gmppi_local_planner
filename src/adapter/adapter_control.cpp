@@ -1,0 +1,321 @@
+// Copyright 2026 mppi_local_planner contributors
+// SPDX-License-Identifier: MIT
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <stdexcept>
+
+#include "adapter_node.hpp"
+#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+
+namespace mppi_local_planner::adapter
+{
+
+namespace
+{
+constexpr auto body_frame = "horizon";
+constexpr double no_final_yaw_path_marker = 98.0;  // pathFollower position-only marker
+}  // namespace
+
+void AdapterNode::tick()
+{
+  const auto time = Clock::now();
+  if (!path_output_) {
+    pollGait(time);
+  }
+  completeHandoffs(time);
+  if (abort_pending_) {
+    abortNavigation();
+  }
+  if (blockedByInputGuard(time)) {
+    suspend("event_or_input_guard");
+    return;
+  }
+
+  Pose pose;
+  pose.header = odom_->header;
+  pose.pose = odom_->pose.pose;
+  if (!transformPose(pose, frame_)) {
+    suspend("pose_transform");
+    return;
+  }
+
+  auto * map = costmap_->getCostmap();
+  bool needs_costmap_update;
+  {
+    // Read layer currentness under the master mutex. updateMap() acquires it itself.
+    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+    needs_costmap_update = !costmap_->isCurrent() || terrain_layer_->hasPendingObservation();
+  }
+  if (needs_costmap_update) {
+    costmap_->updateMap();
+  }
+
+  {
+    std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+    projected_stamp_ = terrain_layer_->projectedStamp();
+    if (!costmap_->isCurrent() || projected_stamp_ <= reset_stamp_ ||
+      !freshStamp(projected_stamp_, terrain_timeout_))
+    {
+      lock.unlock();
+      suspend("terrain_costmap_stale");
+      return;
+    }
+  }
+  geometry_msgs::msg::PolygonStamped footprint;
+  footprint.header = pose.header;
+  nav2_costmap_2d::transformFootprint(
+    pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation),
+    costmap_->getRobotFootprint(), footprint);
+  footprint_->publish(footprint);
+  runControl(pose, time);
+}
+
+void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
+{
+  Path plan;
+  if (!transformPlan(pose, plan)) {
+    suspend("plan_transform");
+    return;
+  }
+  trimPlan(pose, plan);
+  Pose goal = plan.poses.back();
+  const auto & policy = follower_policy_ ? follower_policy_ : planner_policy_;
+  if (policy && !policy->terminal_pose.header.frame_id.empty()) {
+    goal = policy->terminal_pose;
+    goal.header.stamp = pose.header.stamp;
+    if (!transformPose(goal, frame_)) {
+      suspend("terminal_pose_transform");
+      return;
+    }
+    if (distance(goal.pose.position, plan.poses.back().pose.position) <= 0.05) {
+      plan.poses.back() = goal;
+    } else {
+      plan.poses.push_back(goal);
+    }
+  }
+  const double goal_distance = distance(pose.pose.position, goal.pose.position);
+  Pose follower_goal = goal;
+  if (path_output_ && !transformPose(follower_goal, odom_->header.frame_id)) {
+    suspend("follower_goal_transform");
+    return;
+  }
+  const double final_approach_distance = path_output_ ?
+    std::max(final_enter_, goal_checker_.xy) : final_enter_;
+  publishGoal(follower_goal, goal_distance <= final_approach_distance);
+  if (goal_checker_.isGoalReached(pose.pose, goal.pose, odom_->twist.twist)) {
+    finishMotion();
+    return;
+  }
+  if (!path_output_ && gaitHold(goal_distance)) {
+    suspend("gait_hold");
+    return;
+  }
+
+  const auto route = observeRoute(pose, plan);
+  if (policy_ == "stop") {
+    if (!route.obstacles.empty()) {
+      if (stop_since_ == Clock::time_point{}) {
+        stop_since_ = time;
+      }
+      clear_since_ = {};
+    } else if (stop_since_ != Clock::time_point{} && clear_since_ == Clock::time_point{}) {
+      clear_since_ = time;
+    }
+    if (stop_since_ != Clock::time_point{}) {
+      if (clear_since_ != Clock::time_point{} && elapsed(time, clear_since_) >= stop_clear_time_) {
+        stop_since_ = clear_since_ = {};
+      } else {
+        suspend("obstacle_stop");
+        if (elapsed(time, stop_since_) >= stop_abort_timeout_) {
+          finishMotion();
+          abortNavigation();
+        }
+        return;
+      }
+    }
+  } else if (snapshots_) {
+    trackObstacle(route, route.obstacles.empty() ? "cleared" : "started");
+  }
+
+  if (event_ && route.deviation > event_->deviation_distance) {
+    if (deviation_since_ == Clock::time_point{}) {
+      deviation_since_ = time;
+    }
+    if (elapsed(time, deviation_since_) >= event_->deviation_time) {
+      recovery_start_ = pose.pose.position;
+      waitForReplan("deviation");
+      suspend("path_deviation");
+      return;
+    }
+  } else {
+    deviation_since_ = {};
+  }
+
+  if (goal_checker_.position_only && goal_distance <= final_enter_) {
+    plan.poses.back().pose.orientation = pose.pose.orientation;
+  }
+  controller_.setPlan(plan);
+  suspended_ = false;
+  Twist twist;
+  Path optimal;
+  try {
+    twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
+    if (!path_output_ && !validTwist(twist)) {
+      throw std::runtime_error("nonfinite MPPI command");
+    }
+    const auto & rollout = controller_.getLastOptimalTrajectory();
+    optimal.header = pose.header;
+    optimal.poses.reserve(rollout.shape()[0] + 1);
+    optimal.poses.push_back(pose);
+    for (std::size_t i = 0; i < rollout.shape()[0]; ++i) {
+      auto point = pose;
+      point.pose.position.x = rollout(i, 0);
+      point.pose.position.y = rollout(i, 1);
+      tf2::Quaternion heading;
+      heading.setRPY(0, 0, rollout(i, 2));
+      point.pose.orientation = tf2::toMsg(heading);
+      if (!validPose(point.pose)) {
+        throw std::runtime_error("nonfinite MPPI trajectory");
+      }
+      optimal.poses.push_back(point);
+    }
+    if (path_output_) {
+      if (rollout.shape()[0] == 0) {
+        throw std::runtime_error("empty MPPI trajectory");
+      }
+      transformRolloutToBody(optimal, pose, goal);
+    }
+  } catch (const std::exception & error) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
+    monitorMotion(pose, route, false, time);
+    stop();
+    return;
+  }
+  monitorMotion(pose, route, true, time);
+  if (state_ != RUNNING || (event_ && event_->waiting)) {
+    suspend("motion_monitor");
+    return;
+  }
+  auto stamp = now();
+  if (path_output_) {
+    // The follower uses the first pose stamp as the preview token.
+    last_path_stamp_ = std::max(stamp.nanoseconds(), last_path_stamp_ + 1);
+    stamp = rclcpp::Time(last_path_stamp_, stamp.get_clock_type());
+  }
+  optimal.header.stamp = path_output_ ? odom_->header.stamp :
+    static_cast<builtin_interfaces::msg::Time>(stamp);
+  for (auto & point : optimal.poses) {
+    point.header.frame_id = optimal.header.frame_id;
+    point.header.stamp = stamp;
+  }
+  if (turn_preview_) {
+    turn_preview_->publish(optimal.poses.front().header);
+  }
+  if (clear_preview_ && policy_ != "stop") {
+    clear_preview_->publish(optimal.poses.front().header);
+  }
+  local_path_->publish(optimal);
+  if (cmd_) {
+    publishCommand(twist, goal_distance);
+  }
+}
+
+void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal)
+{
+  const double yaw = tf2::getYaw(robot.pose.orientation);
+  const double cos_yaw = std::cos(yaw);
+  const double sin_yaw = std::sin(yaw);
+  // Without segment configuration, the follower reads terminal yaw from the path.
+  const bool align_to_goal = !planner_policy_ &&
+    distance(robot.pose.position, goal.pose.position) <= 0.5;
+  const double goal_yaw = tf2::getYaw(goal.pose.orientation);
+  path.header.frame_id = body_frame;
+  for (auto & point : path.poses) {
+    auto & position = point.pose.position;
+    const double dx = position.x - robot.pose.position.x;
+    const double dy = position.y - robot.pose.position.y;
+    position.x = cos_yaw * dx + sin_yaw * dy;
+    position.y = -sin_yaw * dx + cos_yaw * dy;
+    position.z = 0.0;
+    const double heading = align_to_goal ? goal_yaw : tf2::getYaw(point.pose.orientation);
+    tf2::Quaternion orientation;
+    orientation.setRPY(0, 0, yawError(heading, yaw));
+    point.pose.orientation = tf2::toMsg(orientation);
+    if (!validPose(point.pose)) {
+      throw std::runtime_error("nonfinite body-frame MPPI trajectory");
+    }
+  }
+  if (goal_checker_.position_only) {
+    path.poses.front().pose.orientation.w = no_final_yaw_path_marker;
+  }
+}
+
+void AdapterNode::publishCommand(Twist twist, double goal_distance)
+{
+  if (has_smoothed_cmd_) {
+    const double previous_weight = 1.0 - cmd_smoothing_alpha_;
+    twist.linear.x = cmd_smoothing_alpha_ * twist.linear.x +
+      previous_weight * smoothed_cmd_.linear.x;
+    twist.linear.y = cmd_smoothing_alpha_ * twist.linear.y +
+      previous_weight * smoothed_cmd_.linear.y;
+    twist.angular.z = cmd_smoothing_alpha_ * twist.angular.z +
+      previous_weight * smoothed_cmd_.angular.z;
+  }
+  smoothed_cmd_ = twist;
+  has_smoothed_cmd_ = true;
+  const double speed = std::hypot(twist.linear.x, twist.linear.y);
+  const double cap = speedCap();
+  if (speed > cap) {
+    twist.linear.x *= cap / speed;
+    twist.linear.y *= cap / speed;
+  }
+  if (std::abs(twist.linear.x) < deadzone_x_) {
+    twist.linear.x = 0.0;
+  }
+  if (std::abs(twist.linear.y) < deadzone_y_) {
+    twist.linear.y = 0.0;
+  }
+  if (cmd_min_effective_speed_ > 0.0 && cmd_min_effective_speed_ <= cap &&
+    goal_distance > goal_checker_.xy && std::abs(twist.angular.z) < 0.25 &&
+    std::abs(twist.linear.x) >= deadzone_x_)
+  {
+    const double v_norm = std::hypot(twist.linear.x, twist.linear.y);
+    if (v_norm > 1e-4 && v_norm < cmd_min_effective_speed_) {
+      const double scale = cmd_min_effective_speed_ / v_norm;
+      twist.linear.x *= scale;
+      twist.linear.y *= scale;
+    }
+  }
+  cmd_->publish(twist);
+}
+
+void AdapterNode::stop()
+{
+  if (cmd_) {
+    has_smoothed_cmd_ = false;
+    cmd_->publish(Twist{});
+  }
+  Path path;
+  path.header.frame_id = path_output_ ? body_frame : frame_;
+  path.header.stamp = now();
+  local_path_->publish(path);
+}
+
+void AdapterNode::suspend(const char * reason)
+{
+  if (!suspended_) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "Suspending MPPI controller (%s)", reason ? reason : "unspecified");
+    controller_.reset();
+    suspended_ = true;
+  }
+  monitor_ = {};
+  deviation_since_ = blockage_since_ = {};
+  trackObstacle({}, "interrupted");
+  stop();
+}
+
+}  // namespace mppi_local_planner::adapter

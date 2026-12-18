@@ -1,0 +1,255 @@
+// Copyright 2026 mppi_local_planner contributors
+// SPDX-License-Identifier: MIT
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+#include "adapter_node.hpp"
+#include "lifecycle_msgs/msg/state.hpp"
+#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "nav2_util/node_thread.hpp"
+#include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/int32.hpp"
+
+namespace mppi_local_planner::adapter
+{
+
+namespace
+{
+constexpr std::string_view prefix = "local_costmap.";
+}  // namespace
+
+AdapterNode::AdapterNode()
+: LifecycleNode("mppi_local_planner_node", rclcpp::NodeOptions(), false)
+{
+  rcl_interfaces::msg::ParameterDescriptor output_descriptor;
+  output_descriptor.read_only = true;
+  const auto output_mode = declare_parameter<std::string>(
+    "output_mode", "cmd_vel", output_descriptor);
+  if (output_mode != "cmd_vel" && output_mode != "path") {
+    throw std::invalid_argument("output_mode must be cmd_vel or path");
+  }
+  path_output_ = output_mode == "path";
+  frequency_ = positive("controller_frequency", 20.0);
+  odom_timeout_ = positive("odom_timeout", 0.5);
+  terrain_timeout_ = positive("terrain_timeout", 0.4);
+  plan_timeout_ = positive("plan_timeout", 3.0);
+  require_health_ = declare_parameter("localization_health_required", true);
+  health_timeout_ = positive("localization_health_timeout", 0.2);
+  guard_enabled_ = declare_parameter("dynamic_safety_guard_enabled", true);
+  guard_fail_closed_ = declare_parameter("dynamic_safety_guard_fail_closed", false);
+  guard_timeout_ = positive("dynamic_safety_guard_timeout", 0.5);
+  guard_topic_ = declare_parameter("dynamic_safety_guard_topic",
+      "/intent_safety_guard/stop_request");
+  deadzone_x_ = positive("cmd_deadzone_x", 0.05, true);
+  deadzone_y_ = positive("cmd_deadzone_y", 0.05, true);
+  cmd_smoothing_alpha_ = positive("cmd_smoothing_alpha", 0.5);
+  if (cmd_smoothing_alpha_ > 1.0) {
+    throw std::invalid_argument("invalid parameter cmd_smoothing_alpha");
+  }
+  cmd_min_effective_speed_ = positive("cmd_min_effective_speed", 0.0, true, true);
+  goal_checker_.xy = positive("terminal_xy_tolerance", 0.1);
+  goal_checker_.yaw = positive("terminal_yaw_tolerance", 0.08726646);
+  stop_range_ = positive("obstacle_stop_detection_range", 2.5);
+  stop_clearance_ = positive("obstacle_stop_clearance", 0.4, true);
+  stop_clear_time_ = positive("obstacle_stop_clear_time", 0.5, true);
+  stop_abort_timeout_ = positive("obstacle_stop_abort_timeout", 10.0);
+  snapshots_ = declare_parameter("obstacle_snapshot_enabled", false);
+  stair_gaits_ = declare_parameter("stair_gaits", std::vector<int64_t>{6, 7, 8, 36});
+  gait_switch_ = declare_parameter("gait_switch_enabled", false);
+  cruise_switch_ = declare_parameter("cruise_gait_switch_enabled", false);
+  cruise_gait_ = declare_parameter("cruise_gait", 33);
+  final_gait_ = declare_parameter("final_goal_gait", 32);
+  final_enter_ = positive("final_gait_enter_distance", 1.2);
+  final_exit_ = positive("final_gait_exit_distance", 1.6);
+  gait_cooldown_ = positive("gait_request_cooldown", 4.0);
+  gait_timeout_ = positive("gait_confirm_timeout", 2.0);
+  declare_parameter("FollowPath.motion_model", "D1MTurnFeasible");
+  positive("FollowPath.vx_max", 2.2);
+}
+
+AdapterNode::~AdapterNode()
+{
+  if (controller_configured_) {
+    controller_.cleanup();
+  }
+}
+
+double AdapterNode::positive(
+  const std::string & name, double fallback, bool zero_ok, bool read_only)
+{
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = read_only;
+  const double value = declare_parameter(name, fallback, descriptor);
+  if (!std::isfinite(value) || value < 0 || (!zero_ok && value == 0)) {
+    throw std::invalid_argument("invalid parameter " + name);
+  }
+  return value;
+}
+
+AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::State &)
+{
+  const auto name = std::string(get_fully_qualified_name());
+  rclcpp::NodeOptions options;
+  options.use_global_arguments(false).arguments(
+    {"--ros-args", "-r", "__node:=local_costmap", "-r", "__ns:=" + name});
+  options.parameter_overrides({
+      rclcpp::Parameter("use_sim_time", get_parameter("use_sim_time").as_bool()),
+      rclcpp::Parameter("global_frame", "map"),
+      rclcpp::Parameter("robot_base_frame", "horizon"),
+      rclcpp::Parameter("rolling_window", true),
+      rclcpp::Parameter("width", 8), rclcpp::Parameter("height", 8),
+      rclcpp::Parameter("resolution", 0.1),
+      rclcpp::Parameter("update_frequency", frequency_),
+      rclcpp::Parameter("footprint",
+        "[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]"),
+      rclcpp::Parameter("footprint_padding", 0.0),
+      rclcpp::Parameter("plugins", std::vector<std::string>{"terrain_layer", "inflation_layer"}),
+      rclcpp::Parameter("terrain_layer.plugin", "mppi_local_planner::TerrainLocalCostmapLayer"),
+      rclcpp::Parameter("terrain_layer.observation_timeout", terrain_timeout_),
+      rclcpp::Parameter("inflation_layer.plugin", "nav2_costmap_2d::InflationLayer"),
+      rclcpp::Parameter("inflation_layer.inflation_radius", 0.6),
+      rclcpp::Parameter("inflation_layer.cost_scaling_factor", 3.0)});
+  for (const auto & [key, value] : get_node_parameters_interface()->get_parameter_overrides()) {
+    if (key.compare(0, prefix.size(), prefix) == 0) {
+      options.append_parameter_override(key.substr(prefix.size()),
+          value);
+    }
+  }
+  costmap_ = std::make_shared<nav2_costmap_2d::Costmap2DROS>(options);
+  costmap_thread_ = std::make_unique<nav2_util::NodeThread>(costmap_);
+  if (costmap_->configure().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
+    return CallbackReturn::FAILURE;
+  }
+  for (const auto & layer : *costmap_->getLayeredCostmap()->getPlugins()) {
+    terrain_layer_ = std::dynamic_pointer_cast<TerrainLocalCostmapLayer>(layer);
+    if (terrain_layer_) {
+      break;
+    }
+  }
+  if (!terrain_layer_) {
+    throw std::invalid_argument("local_costmap requires a TerrainLocalCostmapLayer");
+  }
+  tf_ = costmap_->getTfBuffer();
+  frame_ = costmap_->getGlobalFrameID();
+  base_ = costmap_->getBaseFrameID();
+  for (const auto & point : costmap_->getRobotFootprint()) {
+    footprint_radius_ = std::max(footprint_radius_, std::hypot(point.x, point.y));
+  }
+  controller_configured_ = true;
+  controller_.configure(shared_from_this(), "FollowPath", tf_, costmap_);
+  createInterfaces();
+  return CallbackReturn::SUCCESS;
+}
+
+template<typename Message, typename Callback>
+void AdapterNode::subscribe(const std::string & topic, const rclcpp::QoS & qos, Callback callback)
+{
+  subscriptions_.push_back(create_subscription<Message>(topic, qos, std::move(callback)));
+}
+
+void AdapterNode::createInterfaces()
+{
+  const auto latched = rclcpp::QoS(1).reliable().transient_local();
+  const auto sensor = rclcpp::SensorDataQoS().keep_last(1);
+  if (path_output_) {
+    turn_preview_ = create_publisher<Header>("/local_planner/turn_path_preview", 5);
+    clear_preview_ = create_publisher<Header>("/local_planner/clear_path_preview", 5);
+  } else {
+    cmd_ = create_publisher<Twist>("/cmd_vel_nav", 1);
+    speed_state_ = create_publisher<std_msgs::msg::String>(
+      "/navigation/speed_limit_state", latched);
+  }
+  local_path_ = create_publisher<Path>("/local_path", 5);
+  nav_state_ = create_publisher<std_msgs::msg::UInt8>("/local_planner/navigation_state", latched);
+  goal_state_ = create_publisher<std_msgs::msg::String>("/local_planner/goal_state", latched);
+  motion_block_ = create_publisher<Status>("/local_planner/motion_block_state", 10);
+  replan_ = create_publisher<Status>("/local_planner/replan_request", 10);
+  blockage_ = create_publisher<Cloud>("/local_planner/global_blockage", 5);
+  obstacle_event_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+    "/local_planner/obstacle_event", 10);
+  obstacle_state_ = create_publisher<std_msgs::msg::String>("/navigation/obstacle_policy_state",
+      latched);
+  footprint_ = create_publisher<geometry_msgs::msg::PolygonStamped>("/footprint",
+      rclcpp::SensorDataQoS());
+
+  subscribe<nav_msgs::msg::Odometry>("/odometry_horizon", sensor,
+    [this](nav_msgs::msg::Odometry::ConstSharedPtr message) {
+      observeOdometry(std::move(message));
+    });
+  subscribe<Path>("/plan", rclcpp::QoS(5), [this](const Path & path) {
+      if (active_ && owns_motion_ && !event_) {
+        acceptPlan(path);
+      }
+  });
+  subscribe<Path>("/multi_map_nav/event_plan", rclcpp::QoS(5), [this](Path::ConstSharedPtr path) {
+      offerEventPath(std::move(path));
+  });
+  subscribe<Status>("/multi_map_nav/event_path_lease", rclcpp::QoS(5),
+    [this](const Status & lease) {
+      observeLease(lease);
+    });
+  subscribe<diagnostic_msgs::msg::DiagnosticArray>("/localization_health", rclcpp::QoS(1),
+    [this](const diagnostic_msgs::msg::DiagnosticArray & message) {
+      observeHealth(message);
+    });
+  subscribe<Header>("/localization_reset", latched, [this](const Header & reset) {
+      invalidateInputs(std::max(now().nanoseconds(), stampNs(reset.stamp)));
+  });
+  subscribe<std_msgs::msg::Int32>("/robot_gait_state", rclcpp::QoS(1),
+    [this](const std_msgs::msg::Int32 & message) {observeGait(message.data);});
+  subscribe<std_msgs::msg::Bool>(guard_topic_, rclcpp::QoS(1),
+    [this](const std_msgs::msg::Bool & message) {
+      observeGuard(message.data);
+    });
+
+  planner_configure_ = create_service<Configure>("/local_planner/configure",
+      [this](const Configure::Request::SharedPtr request,
+      Configure::Response::SharedPtr response) {
+        configureSegment(*request, *response, false);
+    });
+  quiesce_ = create_service<Task>("/local_planner/quiesce",
+      [this](rclcpp::Service<Task>::SharedPtr service,
+      const std::shared_ptr<rmw_request_id_t> header,
+      const Task::Request::SharedPtr request) {handoff(service, header, *request, false);});
+  finish_ = create_service<Task>("/local_planner/finish",
+      [this](rclcpp::Service<Task>::SharedPtr service,
+      const std::shared_ptr<rmw_request_id_t> header,
+      const Task::Request::SharedPtr request) {handoff(service, header, *request, true);});
+  event_configure_ = create_service<Parameters>("/local_planner/enable_event_replanning",
+      [this](const Parameters::Request::SharedPtr request,
+      Parameters::Response::SharedPtr response) {
+        rcl_interfaces::msg::SetParametersResult result;
+        try {
+          configureEvent(unpack(request->parameters));
+          result.successful = true;
+        } catch (const std::exception & error) {
+          result.reason = error.what();
+        }
+        response->results.push_back(result);
+    });
+  obstacle_command_ = create_service<AtomicParameters>("/navigation/set_obstacle_policy",
+      [this](const AtomicParameters::Request::SharedPtr request,
+      AtomicParameters::Response::SharedPtr response) {
+        modeCommand(*request, *response, false);
+    });
+  if (!path_output_) {
+    follower_configure_ = create_service<Configure>("/path_follower/configure",
+        [this](const Configure::Request::SharedPtr request,
+        Configure::Response::SharedPtr response) {
+          configureSegment(*request, *response, true);
+      });
+    speed_command_ = create_service<AtomicParameters>("/navigation/set_speed_limit",
+        [this](const AtomicParameters::Request::SharedPtr request,
+        AtomicParameters::Response::SharedPtr response) {
+          modeCommand(*request, *response, true);
+      });
+    gait_client_ = create_client<Parameters>("/nav_bridge_node/set_gait");
+  }
+  abort_client_ = create_client<Task>("/multi_map_nav/abort_navigation");
+}
+
+}  // namespace mppi_local_planner::adapter
