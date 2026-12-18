@@ -1,0 +1,356 @@
+"""Exercise the standalone adapter through its public ROS interfaces."""
+
+from contextlib import contextmanager
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+from builtin_interfaces.msg import Time
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
+from inspection_interfaces.srv import LocalPlannerConfigure, NavigationTask
+from nav_msgs.msg import Odometry, Path as NavPath
+from rcl_interfaces.msg import SetParametersResult
+from rcl_interfaces.srv import GetParameters, SetParameters, SetParametersAtomically
+import rclpy
+from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile
+from sensor_msgs.msg import PointCloud2, PointField
+from sensor_msgs_py.point_cloud2 import create_cloud
+from std_msgs.msg import Bool, Header, Int32, String, UInt8
+from tf2_ros import StaticTransformBroadcaster
+
+
+class Adapter:
+    """Publish deterministic robot inputs while spinning service and topic callbacks."""
+
+    def __init__(self, process):
+        """Create publishers, observers and a static robot transform."""
+        self.process = process
+        self.node = rclpy.create_node('mppi_adapter_integration')
+        self.odom = self.node.create_publisher(
+            Odometry, '/odometry_horizon', qos_profile_sensor_data)
+        self.terrain = self.node.create_publisher(
+            PointCloud2, '/terrain_map', qos_profile_sensor_data)
+        self.health = self.node.create_publisher(DiagnosticArray, '/localization_health', 1)
+        self.plan = self.node.create_publisher(NavPath, '/plan', 5)
+        self.event_plan = self.node.create_publisher(NavPath, '/multi_map_nav/event_plan', 5)
+        self.lease = self.node.create_publisher(
+            DiagnosticStatus, '/multi_map_nav/event_path_lease', 5)
+        self.gait = self.node.create_publisher(Int32, '/robot_gait_state', 1)
+        self.guard = self.node.create_publisher(Bool, '/intent_safety_guard/stop_request', 1)
+        self.cmd = self.path = self.state = self.speed = self.policy = self.goal = None
+        self.block = self.replan = None
+        self.sequence = 0
+        self.obstacle = False
+        self.active_plan = None
+        self.active_lease = None
+
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        for message, topic, qos, attr in [
+            (Twist, '/cmd_vel_nav', 1, 'cmd'),
+            (NavPath, '/local_path', 5, 'path'),
+            (UInt8, '/local_planner/navigation_state', latched, 'state'),
+            (String, '/navigation/speed_limit_state', latched, 'speed'),
+            (String, '/navigation/obstacle_policy_state', latched, 'policy'),
+            (String, '/local_planner/goal_state', latched, 'goal'),
+            (DiagnosticStatus, '/local_planner/motion_block_state', 10, 'block'),
+            (DiagnosticStatus, '/local_planner/replan_request', 10, 'replan'),
+        ]:
+            self.node.create_subscription(
+                message, topic, lambda msg, key=attr: setattr(self, key, msg), qos)
+        self.tf = StaticTransformBroadcaster(self.node)
+        transforms = []
+        for parent, child in [('map', 'world'), ('world', 'horizon')]:
+            transform = TransformStamped()
+            transform.header.frame_id = parent
+            transform.child_frame_id = child
+            transform.transform.rotation.w = 1.0
+            transforms.append(transform)
+        self.tf.sendTransform(transforms)
+
+    def pulse(self):
+        """Refresh the synthetic odometry, terrain and localization heartbeat."""
+        header = Header(stamp=self.node.get_clock().now().to_msg(), frame_id='world')
+        odom = Odometry(header=header, child_frame_id='horizon')
+        odom.pose.pose.orientation.w = 1.0
+        self.odom.publish(odom)
+        points = [(0.0, 2.0, 0.0, 1.0)]
+        if self.obstacle:
+            points.append((1.5, 0.0, 0.0, 0.0))
+        fields = [
+            PointField(name=name, offset=i * 4, datatype=PointField.FLOAT32, count=1)
+            for i, name in enumerate(('x', 'y', 'z', 'intensity'))
+        ]
+        self.terrain.publish(create_cloud(header, fields, points))
+        self.sequence += 1
+        self.health.publish(DiagnosticArray(header=header, status=[
+            DiagnosticStatus(name='localization/navigation_health', values=[
+                KeyValue(key=name, value=value) for name, value in {
+                    'schema_version': '1', 'mode': '1', 'reason': 'test',
+                    'source_instance': 'synthetic', 'sequence': str(self.sequence),
+                    'state_id': '1',
+                }.items()
+            ]),
+        ]))
+        if self.active_plan is not None:
+            self.plan.publish(self.active_plan)
+        if self.active_lease is not None:
+            self.lease.publish(self.active_lease)
+
+    def wait(self, predicate, duration=6.0):
+        """Spin and pulse until the expected state is observed."""
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            assert self.process.poll() is None, 'Adapter exited during integration test'
+            self.pulse()
+            rclpy.spin_once(self.node, timeout_sec=0.02)
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def call(self, service, name, request):
+        """Call a service while keeping the sensor input fresh."""
+        client = self.node.create_client(service, name)
+        try:
+            assert self.wait(client.service_is_ready), name
+            future = client.call_async(request)
+            assert self.wait(future.done), name
+            return future.result()
+        finally:
+            self.node.destroy_client(client)
+
+    def configure(self, segment, follower_first=True, plan=None):
+        """Send the segment to both legacy service endpoints."""
+        request = LocalPlannerConfigure.Request(
+            task_id=1, segment_id=segment, arrival_mode='coarse', reset_task_state=segment == 1,
+            terminal_xy_tolerance=0.2, terminal_yaw_tolerance=0.3, speed_limit_mps=0.35,
+            terminal_pose=(plan or self.make_plan()).poses[-1],
+        )
+        services = ['/path_follower/configure', '/local_planner/configure']
+        if not follower_first:
+            services.reverse()
+        for name in services:
+            response = self.call(LocalPlannerConfigure, name, request)
+            assert response.success, response.message
+        return request
+
+    def make_plan(self, steps=30):
+        """Create a straight reference plan with 0.1 m waypoint spacing."""
+        plan = NavPath(header=Header(frame_id='map'))
+        for i in range(steps + 1):
+            pose = PoseStamped(header=plan.header)
+            pose.pose.orientation.w = 1.0
+            pose.pose.position.x = i / 10.0
+            plan.poses.append(pose)
+        return plan
+
+    def atomic(self, name, **values):
+        """Send one atomic policy update."""
+        request = SetParametersAtomically.Request(parameters=[
+            Parameter(key, value=value).to_parameter_msg() for key, value in values.items()
+        ])
+        return self.call(SetParametersAtomically, '/navigation/' + name, request).result
+
+    def moving(self):
+        """Check for a nonzero planar command."""
+        return self.cmd is not None and math.hypot(self.cmd.linear.x, self.cmd.linear.y) > 0.001
+
+    def stopped(self):
+        """Check that both the command and path were cleared."""
+        return (self.cmd is not None and self.cmd == Twist() and
+                self.path is not None and not self.path.poses)
+
+    def has_rollout(self):
+        """Check for motion with the complete 40-step MPPI rollout."""
+        return self.moving() and self.path is not None and len(self.path.poses) == 41
+
+
+@contextmanager
+def run_adapter(tmp_path, gait_switch=False):
+    """Start the real executable in an isolated DDS domain."""
+    os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
+    os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+    rclpy.init()
+    executable = os.environ['MPPI_ADAPTER_EXECUTABLE']
+    config = Path(__file__).resolve().parents[1] / 'config' / 'd1m_mppi.yaml'
+    log = tmp_path / 'adapter.log'
+    with log.open('w') as output:
+        process = subprocess.Popen(
+            [executable, '--ros-args', '--params-file', config,
+             '-p', f'gait_switch_enabled:={str(gait_switch).lower()}',
+             '-p', 'obstacle_stop_clear_time:=0.15'],
+            stdout=output, stderr=subprocess.STDOUT,
+            env={**os.environ, 'ROS_LOG_DIR': str(tmp_path)},
+        )
+        harness = Adapter(process)
+        try:
+            assert harness.wait(lambda: harness.state is not None), log.read_text()
+            yield harness
+        finally:
+            harness.node.destroy_node()
+            rclpy.shutdown()
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            print(log.read_text())
+        assert process.returncode == 0, log.read_text()
+
+
+def check_navigation_services_and_stop(adapter):
+    """Apply segment policy and verify MPPI stops on each required handoff."""
+    request = adapter.configure(1)
+    assert adapter.call(LocalPlannerConfigure, '/local_planner/configure', request).success
+    stale = LocalPlannerConfigure.Request(task_id=0)
+    assert not adapter.call(LocalPlannerConfigure, '/local_planner/configure', stale).success
+
+    assert adapter.atomic(
+        'set_speed_limit', reset=False, speed_limit_mps=0.25, command_id='limit-1',
+    ).successful
+    assert adapter.wait(lambda: adapter.speed and json.loads(adapter.speed.data) == {
+        'schema_version': 1, 'command_id': 'limit-1', 'speed_limit_mps': 0.25,
+        'effective_limit_mps': 0.25,
+    })
+
+    gait_parameter = 'FollowPath.D1MTurnFeasible.stair_mode_enabled'
+    for gait, expected in [(6, True), (33, False)]:
+        adapter.gait.publish(Int32(data=gait))
+        result = adapter.call(
+            GetParameters, '/mppi_local_planner_node/get_parameters',
+            GetParameters.Request(names=[gait_parameter]),
+        )
+        if result.values[0].bool_value != expected:
+            assert adapter.wait(lambda: adapter.call(
+                GetParameters, '/mppi_local_planner_node/get_parameters',
+                GetParameters.Request(names=[gait_parameter]),
+            ).values[0].bool_value == expected)
+
+    adapter.active_plan = adapter.make_plan()
+    assert adapter.wait(adapter.has_rollout)
+    assert adapter.path.header.frame_id == 'map'
+    assert adapter.path.poses[-1].pose.position.x > adapter.path.poses[0].pose.position.x
+    assert math.hypot(adapter.cmd.linear.x, adapter.cmd.linear.y) <= 0.250001
+    assert adapter.wait(lambda: adapter.goal and json.loads(adapter.goal.data)['segment_id'] == 1)
+
+    adapter.guard.publish(Bool(data=True))
+    assert adapter.wait(adapter.stopped)
+    assert not adapter.wait(adapter.moving, duration=0.65)
+    adapter.guard.publish(Bool(data=False))
+    assert adapter.wait(adapter.has_rollout)
+
+    task = NavigationTask.Request(task_id=1)
+    assert adapter.call(NavigationTask, '/local_planner/quiesce', task).success
+    assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+    assert not adapter.wait(adapter.moving, duration=0.25)
+    assert not adapter.call(NavigationTask, '/local_planner/finish', task).success
+
+    assert adapter.atomic('set_obstacle_policy', policy='stop', command_id='stop-1').successful
+    assert adapter.wait(
+        lambda: adapter.policy and json.loads(adapter.policy.data)['policy'] == 'stop')
+    adapter.active_plan = None
+    adapter.configure(2, follower_first=False)
+    adapter.active_plan = adapter.make_plan()
+    assert adapter.wait(adapter.has_rollout)
+    adapter.obstacle = True
+    assert adapter.wait(adapter.stopped)
+    assert not adapter.wait(adapter.moving, duration=0.25)
+    adapter.obstacle = False
+    assert adapter.wait(adapter.has_rollout)
+    assert adapter.call(NavigationTask, '/local_planner/finish', task).success
+    assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+
+
+def check_event_paths_require_matching_lease(adapter):
+    """Accept event paths only when their session and revision have a live lease."""
+    adapter.configure(1)
+    values = {
+        'task_id': 1, 'segment_id': 1, 'session_id': 'integration',
+        'wait_timeout': 8.0, 'deviation_distance': 1.0, 'deviation_confirm_time': 2.0,
+    }
+    response = adapter.call(
+        SetParameters, '/local_planner/enable_event_replanning',
+        SetParameters.Request(parameters=[
+            Parameter(key, value=value).to_parameter_msg() for key, value in values.items()
+        ]),
+    )
+    assert response.results[0].successful
+    adapter.active_plan = adapter.make_plan()
+    path = adapter.make_plan()
+    path.header.stamp = Time(nanosec=1)
+    adapter.event_plan.publish(path)
+    assert not adapter.wait(adapter.moving, duration=0.25)
+    adapter.active_lease = DiagnosticStatus(name='event_replanning', message='tracking', values=[
+        KeyValue(key=key, value=value) for key, value in {
+            'task_id': '1', 'segment_id': '1', 'revision': '1', 'session_id': 'incorrect',
+        }.items()
+    ])
+    assert not adapter.wait(adapter.moving, duration=0.25)
+    adapter.active_lease.values[-1].value = 'integration'
+    assert adapter.wait(adapter.has_rollout)
+    adapter.active_lease = None
+    assert adapter.wait(adapter.stopped, duration=2.0)
+    assert not adapter.wait(adapter.moving, duration=0.25)
+
+
+class TestMppiAdapter(unittest.TestCase):
+    """Black-box tests for the standalone adapter and D1M profile."""
+
+    def test_gait_handoff_and_motion_block(self):
+        """Confirm final gait, restore cruise gait and diagnose a stationary robot."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), gait_switch=True) as adapter:
+                requests = []
+
+                def set_gait(request, response):
+                    gait = request.parameters[0].value.integer_value
+                    requests.append(gait)
+                    adapter.gait.publish(Int32(data=gait))
+                    response.results = [SetParametersResult(successful=True)]
+                    return response
+
+                adapter.node.create_service(SetParameters, '/nav_bridge_node/set_gait', set_gait)
+                adapter.gait.publish(Int32(data=33))
+                plan = adapter.make_plan(9)
+                adapter.configure(1, plan=plan)
+                adapter.active_plan = plan
+                assert adapter.wait(lambda: requests == [32])
+                task = NavigationTask.Request(task_id=1)
+                assert adapter.call(NavigationTask, '/local_planner/finish', task).success
+                assert requests == [32, 33]
+                assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+
+                adapter.active_plan = None
+                adapter.configure(2)
+                adapter.active_plan = adapter.make_plan()
+                assert adapter.wait(adapter.has_rollout)
+                assert adapter.wait(
+                    lambda: adapter.block and adapter.block.message == 'low_motion')
+                assert adapter.wait(lambda: adapter.replan and adapter.replan.message == 'blocked')
+                assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+
+    def test_navigation_services_and_stop(self):
+        """Exercise the services and independent motion stop paths."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                check_navigation_services_and_stop(adapter)
+
+    def test_event_paths_require_matching_lease(self):
+        """Verify event path ownership and lease expiry."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                check_event_paths_require_matching_lease(adapter)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -139,6 +139,7 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
 {
   state_.reset(settings_.batch_size, settings_.time_steps);
   control_sequence_.reset(settings_.time_steps);
+  last_trajectory_.resize({0u, 3u});
   control_history_[0] = {0.0f, 0.0f, 0.0f};
   control_history_[1] = {0.0f, 0.0f, 0.0f};
   control_history_[2] = {0.0f, 0.0f, 0.0f};
@@ -186,6 +187,7 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
   auto control = getControlFromSequenceAsTwist(plan.header.stamp);
 
   last_command_vel_ = control.twist;
+  last_trajectory_ = getOptimizedTrajectory();
 
   if (settings_.shift_control_sequence) {
     shiftControlSequence();

@@ -9,6 +9,7 @@ set(XTENSOR_USE_OPENMP 0)
 set(XTENSOR_USE_XSIMD 1)
 
 find_package(ament_cmake REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 find_package(xsimd REQUIRED)
 find_package(xtensor REQUIRED)
 
@@ -38,6 +39,12 @@ set(dependencies_pkgs
 foreach(pkg IN LISTS dependencies_pkgs)
   find_package(${pkg} REQUIRED)
 endforeach()
+
+find_package(inspection_interfaces REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(lifecycle_msgs REQUIRED)
+find_package(rcl_interfaces REQUIRED)
+find_package(nlohmann_json REQUIRED)
 
 nav2_package()
 
@@ -135,6 +142,17 @@ install(TARGETS mppi_local_planner_core mppi_local_planner_critics mppi_local_pl
   RUNTIME DESTINATION bin
 )
 
+add_executable(mppi_local_planner_node src/mppi_local_planner_node.cpp)
+target_compile_options(mppi_local_planner_node PRIVATE -fno-fast-math)
+target_link_libraries(mppi_local_planner_node
+  mppi_local_planner_core mppi_local_planner_terrain_layer nlohmann_json::nlohmann_json)
+ament_target_dependencies(mppi_local_planner_node
+  ${dependencies_pkgs} builtin_interfaces inspection_interfaces diagnostic_msgs lifecycle_msgs
+  rcl_interfaces)
+
+install(TARGETS mppi_local_planner_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
+
 install(DIRECTORY include/
   DESTINATION include/
 )
@@ -142,9 +160,20 @@ install(DIRECTORY include/
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_test REQUIRED)
+  if(NOT Python3_EXECUTABLE AND EXISTS "/usr/bin/python3")
+    set(Python3_EXECUTABLE "/usr/bin/python3")
+  endif()
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(ament_cmake_copyright_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
   add_subdirectory(test)
+  ament_add_test(mppi_adapter_integration
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_mppi_adapter.py"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    ENV MPPI_ADAPTER_EXECUTABLE=$<TARGET_FILE:mppi_local_planner_node>
+    TIMEOUT 90
+  )
 endif()
 
 ament_export_libraries(${libraries} mppi_local_planner_terrain_layer)

@@ -99,6 +99,11 @@ public:
     */
   void setSpeedLimit(const double & speed_limit, const bool & percentage) override;
 
+  const xt::xtensor<float, 2> & getLastOptimalTrajectory() const
+  {
+    return optimizer_.getLastOptimalTrajectory();
+  }
+
 protected:
   /**
     * @brief Visualize trajectories

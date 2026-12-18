@@ -166,10 +166,17 @@ void TerrainLocalCostmapLayer::receiveReset(const Header & message)
   }
 }
 
+int64_t TerrainLocalCostmapLayer::projectedStamp()
+{
+  std::lock_guard<mutex_t> lock(*getMutex());
+  return projected_stamp_;
+}
+
 void TerrainLocalCostmapLayer::reset()
 {
   std::lock_guard<mutex_t> lock(*getMutex());
   latest_cloud_.reset();
+  projected_stamp_ = 0;
   if (costmap_) {
     resetMaps();
   }
@@ -197,6 +204,7 @@ void TerrainLocalCostmapLayer::updateBounds(
     min_x, min_y, max_x, max_y);
 
   current_ = false;
+  projected_stamp_ = 0;
   if (!latest_cloud_) {
     return;
   }
@@ -205,6 +213,9 @@ void TerrainLocalCostmapLayer::updateBounds(
     return;
   }
   current_ = projectCloud(*latest_cloud_, robot_x, robot_y);
+  if (current_ && latest_cloud_->width && latest_cloud_->height && !latest_cloud_->data.empty()) {
+    projected_stamp_ = observation_stamp_.nanoseconds();
+  }
 }
 
 bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x, double robot_y)

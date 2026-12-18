@@ -116,6 +116,10 @@ public:
    */
   xt::xtensor<float, 2> getOptimizedTrajectory();
 
+  // The rollout used for the last command, before shifting the warm start.
+  const xt::xtensor<float, 2> & getLastOptimalTrajectory() const {return last_trajectory_;}
+
+
   /**
    * @brief Set the maximum speed based on the speed limits callback
    * @param speed_limit Limit of the speed for use
@@ -263,6 +267,7 @@ protected:
   models::State state_;
   models::ControlSequence control_sequence_;
   std::array<mppi_local_planner::models::Control, 4> control_history_;
+  xt::xtensor<float, 2> last_trajectory_;
   models::Trajectories generated_trajectories_;
   models::Path path_;
   geometry_msgs::msg::Pose goal_;

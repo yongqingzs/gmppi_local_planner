@@ -1,0 +1,96 @@
+mppi_local_planner_node:
+  ros__parameters:
+    controller_frequency: 20.0
+    terminal_xy_tolerance: 0.1
+    terminal_yaw_tolerance: 0.08726646
+    cmd_deadzone_x: 0.05
+    cmd_deadzone_y: 0.05
+    odom_timeout: 0.5
+    localization_health_required: true
+    localization_health_timeout: 0.2
+    dynamic_safety_guard_topic: /intent_safety_guard/stop_request
+    dynamic_safety_guard_enabled: true
+    dynamic_safety_guard_timeout: 0.5
+    dynamic_safety_guard_fail_closed: false
+    obstacle_stop_detection_range: 2.5
+    obstacle_stop_clearance: 0.4
+    obstacle_stop_clear_time: 0.5
+    obstacle_stop_abort_timeout: 10.0
+    obstacle_snapshot_enabled: false
+    stair_gaits: [6, 7, 8, 36]
+    gait_switch_enabled: true
+    cruise_gait_switch_enabled: false
+    cruise_gait: 33
+    final_goal_gait: 32
+    final_gait_enter_distance: 1.2
+    final_gait_exit_distance: 1.6
+    gait_request_cooldown: 4.0
+    gait_confirm_timeout: 2.0
+    local_costmap:
+      global_frame: map
+      robot_base_frame: horizon
+      rolling_window: true
+      width: 8
+      height: 8
+      resolution: 0.1
+      update_frequency: 20.0
+      publish_frequency: 5.0
+      footprint: '[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]'
+      footprint_padding: 0.0
+      plugins: [terrain_layer, inflation_layer]
+      terrain_layer:
+        plugin: mppi_local_planner::TerrainLocalCostmapLayer
+        obstacle_traversability_threshold: 0.2
+        cost_traversability_threshold: 1.0
+        min_rel_z: -1.0
+        max_rel_z: 1.0
+        max_range: 4.0
+        observation_timeout: 0.3
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        inflation_radius: 0.55
+        cost_scaling_factor: 3.0
+    FollowPath:
+      motion_model: D1MTurnFeasible
+      iteration_count: 1
+      batch_size: 1200
+      time_steps: 40
+      model_dt: 0.05
+      vx_std: 0.35
+      regenerate_noises: true
+      vx_max: 2.2
+      vx_min: -0.5
+      vy_max: 0.5
+      wz_max: 1.5
+      ax_max: 1.2
+      ax_min: -6.6
+      ay_max: 1.2
+      ay_min: -1.2
+      az_max: 2.5
+      prune_distance: 3.0
+      D1MTurnFeasible:
+        lateral_zero_above_speed: 1.0
+        max_lateral_speed: 0.5
+        yaw_forward_speed_samples: [0.0, 1.0, 2.0]
+        yaw_rate_samples: [1.5, 1.0, 0.5]
+        stair_mode_enabled: false
+        stair_max_forward_speed: 1.0
+        stair_max_lateral_speed: 0.5
+        stair_max_yaw_rate: 1.0
+      critics: [ConstraintCritic, CostCritic, GoalCritic, GoalAngleCritic, PathAlignCritic,
+                PathFollowCritic, PathAngleCritic, PreferForwardCritic, VelocityDeadbandCritic]
+      CostCritic:
+        consider_footprint: true
+      PathFollowCritic:
+        cost_weight: 8.0
+      VelocityDeadbandCritic:
+        deadband_velocities: [0.05, 0.05, 0.0]
+
+cmd_vel_guard:
+  ros__parameters:
+    frequency: 50.0
+    health_timeout: 0.2
+    data_timeout: 0.3
+    command_timeout: 0.2
+    rtk_max_speed: 0.4
+    rtk_max_yaw_rate: 0.4

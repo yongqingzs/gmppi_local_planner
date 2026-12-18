@@ -4,6 +4,7 @@
 #ifndef MPPI_LOCAL_PLANNER__TERRAIN_LOCAL_COSTMAP_LAYER_HPP_
 #define MPPI_LOCAL_PLANNER__TERRAIN_LOCAL_COSTMAP_LAYER_HPP_
 
+#include <cstdint>
 #include <string>
 
 #include "nav2_costmap_2d/costmap_layer.hpp"
@@ -25,6 +26,8 @@ public:
     nav2_costmap_2d::Costmap2D & master_grid,
     int min_i, int min_j, int max_i, int max_j) override;
 
+  // Stamp of the nonempty observation last projected into the rolling grid.
+  int64_t projectedStamp();
   void reset() override;
   bool isClearable() override {return true;}
 
@@ -55,6 +58,7 @@ private:
 
   // The Costmap2D mutex protects the observation and cell data.
   Cloud::ConstSharedPtr latest_cloud_;
+  int64_t projected_stamp_{0};
   rclcpp::Time observation_stamp_{0, 0, RCL_ROS_TIME};
   rclcpp::Time localization_reset_stamp_{0, 0, RCL_ROS_TIME};
 
