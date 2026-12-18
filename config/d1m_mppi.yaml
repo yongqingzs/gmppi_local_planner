@@ -48,7 +48,7 @@ mppi_local_planner_node:
         observation_timeout: 0.3
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.55
+        inflation_radius: 0.6
         cost_scaling_factor: 3.0
     FollowPath:
       motion_model: D1MTurnFeasible

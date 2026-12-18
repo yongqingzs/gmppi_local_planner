@@ -1,8 +1,10 @@
 // Copyright 2026 mppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <future>
 #include <limits>
 #include <memory>
@@ -228,7 +230,7 @@ private:
         rclcpp::Parameter("terrain_layer.plugin", "mppi_local_planner::TerrainLocalCostmapLayer"),
         rclcpp::Parameter("terrain_layer.observation_timeout", terrain_timeout_),
         rclcpp::Parameter("inflation_layer.plugin", "nav2_costmap_2d::InflationLayer"),
-        rclcpp::Parameter("inflation_layer.inflation_radius", 0.55),
+        rclcpp::Parameter("inflation_layer.inflation_radius", 0.6),
         rclcpp::Parameter("inflation_layer.cost_scaling_factor", 3.0)});
     for (const auto & [key, value] : get_node_parameters_interface()->get_parameter_overrides()) {
       if (key.compare(0, prefix.size(), prefix) == 0) {
@@ -1629,14 +1631,36 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
 
 }  // namespace mppi_local_planner::adapter
 
+namespace
+{
+std::atomic<std::sig_atomic_t> shutdown_requested{0};
+static_assert(decltype(shutdown_requested)::is_always_lock_free);
+
+void requestShutdown(int signal_number)
+{
+  shutdown_requested.store(signal_number, std::memory_order_relaxed);
+}
+}  // namespace
+
 int main(int argc, char ** argv)
 {
-  rclcpp::init(argc, argv);
+  rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+  std::signal(SIGINT, requestShutdown);
+  std::signal(SIGTERM, requestShutdown);
   int result = 0;
   try {
     auto node = std::make_shared<mppi_local_planner::adapter::AdapterNode>();
     node->start();
-    rclcpp::spin(node->get_node_base_interface());
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(node->get_node_base_interface());
+    while (rclcpp::ok() && !shutdown_requested.load(std::memory_order_relaxed)) {
+      executor.spin_once(std::chrono::milliseconds(50));
+    }
+    // Finish any control callback before Nav2 deactivates and releases the costmap.
+    if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+      node->deactivate();
+    }
+    executor.remove_node(node->get_node_base_interface());
   } catch (const std::exception & error) {
     RCLCPP_FATAL(rclcpp::get_logger("mppi_local_planner_node"), "%s", error.what());
     result = 1;
