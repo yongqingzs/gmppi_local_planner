@@ -149,6 +149,10 @@ public:
         "/intent_safety_guard/stop_request");
     deadzone_x_ = positive("cmd_deadzone_x", 0.05, true);
     deadzone_y_ = positive("cmd_deadzone_y", 0.05, true);
+    cmd_smoothing_alpha_ = positive("cmd_smoothing_alpha", 0.5);
+    if (cmd_smoothing_alpha_ > 1.0) {
+      throw std::invalid_argument("invalid parameter cmd_smoothing_alpha");
+    }
     goal_checker_.xy = positive("terminal_xy_tolerance", 0.1);
     goal_checker_.yaw = positive("terminal_yaw_tolerance", 0.08726646);
     stop_range_ = positive("obstacle_stop_detection_range", 2.5);
@@ -460,6 +464,7 @@ private:
   void applySpeedLimit(const std::string & id);
   void stop()
   {
+    has_smoothed_cmd_ = false;
     cmd_->publish(Twist{});
     Path path;
     path.header.frame_id = frame_;
@@ -488,8 +493,10 @@ private:
 
   double frequency_, odom_timeout_, terrain_timeout_, plan_timeout_, health_timeout_,
     guard_timeout_;
-  double deadzone_x_, deadzone_y_, stop_range_, stop_clearance_, stop_clear_time_,
-    stop_abort_timeout_;
+  double deadzone_x_, deadzone_y_, cmd_smoothing_alpha_;
+  Twist smoothed_cmd_;
+  bool has_smoothed_cmd_{false};
+  double stop_range_, stop_clearance_, stop_clear_time_, stop_abort_timeout_;
   double final_enter_, final_exit_, gait_cooldown_, gait_timeout_;
   double footprint_radius_{0.0}, speed_limit_{0.0};
   bool require_health_, guard_enabled_, guard_fail_closed_, snapshots_, gait_switch_,
@@ -1602,6 +1609,17 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     stop();
     return;
   }
+  if (has_smoothed_cmd_) {
+    const double previous_weight = 1.0 - cmd_smoothing_alpha_;
+    twist.linear.x = cmd_smoothing_alpha_ * twist.linear.x +
+      previous_weight * smoothed_cmd_.linear.x;
+    twist.linear.y = cmd_smoothing_alpha_ * twist.linear.y +
+      previous_weight * smoothed_cmd_.linear.y;
+    twist.angular.z = cmd_smoothing_alpha_ * twist.angular.z +
+      previous_weight * smoothed_cmd_.angular.z;
+  }
+  smoothed_cmd_ = twist;
+  has_smoothed_cmd_ = true;
   const double speed = std::hypot(twist.linear.x, twist.linear.y);
   const double cap = speedCap();
   if (speed > cap) {

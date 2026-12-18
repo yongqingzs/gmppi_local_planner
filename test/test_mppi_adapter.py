@@ -312,6 +312,16 @@ def check_event_paths_require_matching_lease(adapter):
 class TestMppiAdapter(unittest.TestCase):
     """Black-box tests for the standalone adapter and D1M profile."""
 
+    def test_cmd_smoothing_alpha_d1m_default(self):
+        """Verify the adapter exposes the D1M command smoothing coefficient."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                result = adapter.call(
+                    GetParameters, '/mppi_local_planner_node/get_parameters',
+                    GetParameters.Request(names=['cmd_smoothing_alpha']),
+                )
+                self.assertEqual(result.values[0].double_value, 0.5)
+
     def test_gait_handoff_and_motion_block(self):
         """Confirm final gait, restore cruise gait and diagnose a stationary robot."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:

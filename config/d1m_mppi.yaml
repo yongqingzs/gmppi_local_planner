@@ -5,6 +5,7 @@ mppi_local_planner_node:
     terminal_yaw_tolerance: 0.08726646
     cmd_deadzone_x: 0.05
     cmd_deadzone_y: 0.05
+    cmd_smoothing_alpha: 0.5
     odom_timeout: 0.5
     localization_health_required: true
     localization_health_timeout: 0.2
@@ -32,11 +33,11 @@ mppi_local_planner_node:
       rolling_window: true
       width: 8
       height: 8
-      resolution: 0.1
+      resolution: 0.05
       update_frequency: 20.0
       publish_frequency: 5.0
       footprint: '[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]'
-      footprint_padding: 0.05
+      footprint_padding: 0.0
       plugins: [terrain_layer, inflation_layer]
       terrain_layer:
         plugin: mppi_local_planner::TerrainLocalCostmapLayer
@@ -48,18 +49,19 @@ mppi_local_planner_node:
         observation_timeout: 0.3
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.75
-        cost_scaling_factor: 3.0
+        inflation_radius: 0.45
+        cost_scaling_factor: 6.0
     FollowPath:
       motion_model: D1MTurnFeasible
       iteration_count: 2
       batch_size: 1000
       time_steps: 56
       model_dt: 0.05
-      temperature: 0.15
-      vx_std: 0.35
-      vy_std: 0.35
-      wz_std: 0.95
+      temperature: 0.30
+      gamma: 0.03
+      vx_std: 0.30
+      vy_std: 0.15
+      wz_std: 0.65
       regenerate_noises: true
       vx_max: 2.2
       vx_min: -0.5
@@ -81,10 +83,11 @@ mppi_local_planner_node:
         stair_max_lateral_speed: 0.5
         stair_max_yaw_rate: 1.0
       critics: [ConstraintCritic, CostCritic, GoalCritic, GoalAngleCritic, PathAlignCritic,
-                PathFollowCritic, PathAngleCritic, PreferForwardCritic, VelocityDeadbandCritic]
+                PathFollowCritic, PathAngleCritic, PreferForwardCritic,
+                VelocityDeadbandCritic]
       CostCritic:
         consider_footprint: true
-        cost_weight: 6.5
+        cost_weight: 2.0
         critical_cost: 300.0
         collision_cost: 1000000.0
         near_goal_distance: 0.5
@@ -98,12 +101,12 @@ mppi_local_planner_node:
         max_path_occupancy_ratio: 0.05
         threshold_to_consider: 0.5
       PathAngleCritic:
-        cost_weight: 1.2
+        cost_weight: 2.5
         offset_from_furthest: 10
         threshold_to_consider: 0.5
       VelocityDeadbandCritic:
         cost_weight: 20.0
-        deadband_velocities: [0.05, 0.0, 0.0]
+        deadband_velocities: [0.05, 0.05, 0.05]
 
 cmd_vel_guard:
   ros__parameters:
