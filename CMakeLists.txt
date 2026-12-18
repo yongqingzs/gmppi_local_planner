@@ -25,6 +25,8 @@ set(dependencies_pkgs
   geometry_msgs
   visualization_msgs
   nav_msgs
+  sensor_msgs
+  std_msgs
   nav2_core
   nav2_costmap_2d
   nav2_util
@@ -97,6 +99,22 @@ add_library(mppi_local_planner_critics SHARED
   src/critics/omni_constraint_critic.cpp
 )
 
+add_library(mppi_local_planner_terrain_layer SHARED
+  src/terrain_local_costmap_layer.cpp
+)
+target_compile_options(mppi_local_planner_terrain_layer PRIVATE -fno-fast-math)
+ament_target_dependencies(mppi_local_planner_terrain_layer
+  rclcpp
+  rclcpp_lifecycle
+  nav2_costmap_2d
+  pluginlib
+  sensor_msgs
+  std_msgs
+  tf2
+  tf2_ros
+  tf2_geometry_msgs
+)
+
 set(libraries mppi_local_planner_core mppi_local_planner_critics)
 
 foreach(lib IN LISTS libraries)
@@ -111,7 +129,7 @@ foreach(lib IN LISTS libraries)
   ament_target_dependencies(${lib} ${dependencies_pkgs})
 endforeach()
 
-install(TARGETS mppi_local_planner_core mppi_local_planner_critics
+install(TARGETS mppi_local_planner_core mppi_local_planner_critics mppi_local_planner_terrain_layer
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
@@ -129,10 +147,11 @@ if(BUILD_TESTING)
   add_subdirectory(test)
 endif()
 
-ament_export_libraries(${libraries})
+ament_export_libraries(${libraries} mppi_local_planner_terrain_layer)
 ament_export_dependencies(${dependencies_pkgs})
 ament_export_include_directories(include)
 pluginlib_export_plugin_description_file(nav2_core mppic.xml)
 pluginlib_export_plugin_description_file(mppi_local_planner critics.xml)
+pluginlib_export_plugin_description_file(nav2_costmap_2d terrain_local_costmap_layer.xml)
 
 ament_package()

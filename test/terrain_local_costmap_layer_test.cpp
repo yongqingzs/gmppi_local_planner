@@ -1,0 +1,221 @@
+// Copyright 2026 mppi_local_planner contributors
+// SPDX-License-Identifier: MIT
+
+#include <array>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "gtest/gtest.h"
+#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_costmap_2d/layered_costmap.hpp"
+#include "nav2_util/lifecycle_node.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "tf2_ros/buffer.hpp"
+
+namespace mppi_local_planner
+{
+namespace
+{
+
+using nav2_costmap_2d::FREE_SPACE;
+using nav2_costmap_2d::LETHAL_OBSTACLE;
+using nav2_costmap_2d::MAX_NON_OBSTACLE;
+using nav2_costmap_2d::NO_INFORMATION;
+using Cloud = sensor_msgs::msg::PointCloud2;
+
+class TestTerrainLayer : public TerrainLocalCostmapLayer
+{
+public:
+  using TerrainLocalCostmapLayer::receiveCloud;
+};
+
+Cloud::SharedPtr makeCloud(
+  const std::string & frame, const std::vector<std::array<float, 4>> & points,
+  bool has_intensity = true)
+{
+  auto cloud = std::make_shared<Cloud>();
+  cloud->header.frame_id = frame;
+  cloud->height = 1;
+  sensor_msgs::PointCloud2Modifier modifier(*cloud);
+  using Field = sensor_msgs::msg::PointField;
+  if (has_intensity) {
+    modifier.setPointCloud2Fields(
+      4, "x", 1, Field::FLOAT32, "y", 1, Field::FLOAT32,
+      "z", 1, Field::FLOAT32, "intensity", 1, Field::FLOAT32);
+  } else {
+    modifier.setPointCloud2Fields(3, "x", 1, Field::FLOAT32, "y", 1, Field::FLOAT32,
+      "z", 1, Field::FLOAT32);
+  }
+  modifier.resize(points.size());
+
+  sensor_msgs::PointCloud2Iterator<float> x(*cloud, "x"), y(*cloud, "y"), z(*cloud, "z");
+  for (const auto & point : points) {
+    *x = point[0];
+    *y = point[1];
+    *z = point[2];
+    ++x;
+    ++y;
+    ++z;
+  }
+  if (has_intensity) {
+    sensor_msgs::PointCloud2Iterator<float> intensity(*cloud, "intensity");
+    for (const auto & point : points) {
+      *intensity = point[3];
+      ++intensity;
+    }
+  }
+  return cloud;
+}
+
+TEST(TerrainIntensityTest, MapsThresholdsAndNaN)
+{
+  constexpr double obstacle_threshold = 0.2;
+  constexpr double cost_threshold = 1.0;
+  const auto cost = [](float intensity) {
+      return TerrainLocalCostmapLayer::intensityToCost(
+        intensity, obstacle_threshold, cost_threshold);
+    };
+
+  EXPECT_EQ(cost(0.19f), LETHAL_OBSTACLE);
+  EXPECT_EQ(cost(0.2f), MAX_NON_OBSTACLE);
+  EXPECT_EQ(cost(0.6f), 126);
+  EXPECT_EQ(cost(0.999f), 1);
+  EXPECT_EQ(cost(1.0f), FREE_SPACE);
+  EXPECT_EQ(cost(1.1f), FREE_SPACE);
+  EXPECT_EQ(cost(std::numeric_limits<float>::quiet_NaN()), NO_INFORMATION);
+
+  auto previous = MAX_NON_OBSTACLE;
+  for (int i = 200; i < 1000; ++i) {
+    const auto mapped = cost(i / 1000.0f);
+    EXPECT_GE(mapped, 1);
+    EXPECT_LE(mapped, previous);
+    previous = mapped;
+  }
+}
+
+class TerrainLocalCostmapLayerTest : public testing::TestWithParam<bool>
+{
+protected:
+  static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
+  static void TearDownTestSuite() {rclcpp::shutdown();}
+
+  void SetUp() override
+  {
+    node_ = std::make_shared<nav2_util::LifecycleNode>("terrain_layer_test");
+    tf_ = std::make_unique<tf2_ros::Buffer>(node_->get_clock());
+    tf_->setUsingDedicatedThread(true);
+    setTransform("base_link", 0.0, 2.0);
+
+    costmap_ = std::make_unique<nav2_costmap_2d::LayeredCostmap>("map", GetParam(), false);
+    costmap_->resizeMap(24, 24, 0.5, -6.0, -6.0);
+    layer_ = std::make_shared<TestTerrainLayer>();
+    auto group = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    layer_->initialize(costmap_.get(), "terrain", tf_.get(), node_, group);
+    costmap_->addPlugin(layer_);
+  }
+
+  void setTransform(const std::string & frame, double x, double z)
+  {
+    geometry_msgs::msg::TransformStamped transform;
+    transform.header.frame_id = "map";
+    transform.child_frame_id = frame;
+    transform.transform.translation.x = x;
+    transform.transform.translation.z = z;
+    transform.transform.rotation.w = 1.0;
+    ASSERT_TRUE(tf_->setTransform(transform, "terrain_layer_test", true));
+  }
+
+  unsigned char masterCost(double x, double y)
+  {
+    auto & grid = *costmap_->getCostmap();
+    unsigned int mx, my;
+    if (!grid.worldToMap(x, y, mx, my)) {
+      ADD_FAILURE() << "Test point is outside the costmap";
+      return NO_INFORMATION;
+    }
+    return grid.getCost(mx, my);
+  }
+
+  nav2_util::LifecycleNode::SharedPtr node_;
+  std::unique_ptr<tf2_ros::Buffer> tf_;
+  std::unique_ptr<nav2_costmap_2d::LayeredCostmap> costmap_;
+  std::shared_ptr<TestTerrainLayer> layer_;
+};
+
+TEST_P(TerrainLocalCostmapLayerTest, ProjectsAndFiltersSyntheticCloud)
+{
+  layer_->receiveCloud(makeCloud(
+    "map", {
+        {1.0f, 0.0f, 2.0f, 0.1f},
+        // A free return in the same cell.
+        {1.1f, 0.0f, 2.0f, 1.0f},
+        {2.0f, 0.0f, 2.0f, 0.6f},
+        {3.0f, 0.0f, 2.0f, 1.0f},
+        // Inside the grid and beyond max_range.
+        {4.5f, 0.0f, 2.0f, 0.1f},
+        // Above and below the relative height band.
+        {0.0f, 1.0f, 3.5f, 0.1f},
+        {0.0f, 2.0f, 0.5f, 0.1f},
+    }));
+
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_TRUE(layer_->isCurrent());
+  EXPECT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+  EXPECT_EQ(masterCost(2.0, 0.0), 126);
+  EXPECT_EQ(masterCost(3.0, 0.0), FREE_SPACE);
+  EXPECT_EQ(masterCost(4.5, 0.0), FREE_SPACE);
+  EXPECT_EQ(masterCost(0.0, 1.0), FREE_SPACE);
+  EXPECT_EQ(masterCost(0.0, 2.0), FREE_SPACE);
+
+  costmap_->updateMap(0.75, 0.0, 0.0);
+  EXPECT_DOUBLE_EQ(layer_->getOriginX(), costmap_->getCostmap()->getOriginX());
+  EXPECT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+
+  layer_->receiveCloud(makeCloud("map", {{2.0f, 0.0f, 2.0f, 1.0f}}));
+  costmap_->updateMap(0.75, 0.0, 0.0);
+  EXPECT_EQ(masterCost(1.0, 0.0), FREE_SPACE);
+  EXPECT_EQ(masterCost(2.0, 0.0), FREE_SPACE);
+}
+
+TEST_P(TerrainLocalCostmapLayerTest, ClearsOnReset)
+{
+  layer_->receiveCloud(makeCloud("map", {{1.0f, 0.0f, 2.0f, 0.0f}}));
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  ASSERT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+
+  layer_->reset();
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_EQ(masterCost(1.0, 0.0), FREE_SPACE);
+  EXPECT_FALSE(layer_->isCurrent());
+}
+
+TEST_P(TerrainLocalCostmapLayerTest, TransformsBodyCloudWithoutIntensity)
+{
+  setTransform("horizon", 1.0, 4.0);
+  layer_->receiveCloud(makeCloud(
+    "horizon", {{0.0f, 0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 1.5f, 0.0f}}, false));
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_TRUE(layer_->isCurrent());
+  EXPECT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+  EXPECT_EQ(masterCost(2.0, 0.0), FREE_SPACE);
+}
+
+TEST_P(TerrainLocalCostmapLayerTest, DropsExpiredCloud)
+{
+  auto cloud = makeCloud("map", {{1.0f, 0.0f, 2.0f, 0.0f}});
+  cloud->header.stamp = node_->now() - rclcpp::Duration::from_seconds(1.0);
+  layer_->receiveCloud(cloud);
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->isCurrent());
+  EXPECT_EQ(masterCost(1.0, 0.0), FREE_SPACE);
+}
+
+INSTANTIATE_TEST_SUITE_P(WindowModes, TerrainLocalCostmapLayerTest, testing::Bool());
+
+}  // namespace
+}  // namespace mppi_local_planner

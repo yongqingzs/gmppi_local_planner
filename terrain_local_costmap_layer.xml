@@ -1,0 +1,5 @@
+<library path="mppi_local_planner_terrain_layer">
+  <class type="mppi_local_planner::TerrainLocalCostmapLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Projects traversability point clouds into a Nav2 local costmap.</description>
+  </class>
+</library>

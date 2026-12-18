@@ -12,14 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
 #include "mppi_local_planner/motion_models.hpp"
 #include "mppi_local_planner/models/state.hpp"
 #include "mppi_local_planner/models/control_sequence.hpp"
+#include "mppi_local_planner/optimizer.hpp"
 
 // Tests motion models
 
@@ -32,6 +37,240 @@ public:
 RosLockGuard g_rclcpp;
 
 using namespace mppi_local_planner;  // NOLINT
+
+class D1MTurnFeasibleTest : public ::testing::Test
+{
+protected:
+  rclcpp_lifecycle::LifecycleNode::SharedPtr node_ =
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("d1m_motion_model_test");
+  ParametersHandler parameters_{node_};
+};
+
+TEST_F(D1MTurnFeasibleTest, NormalEnvelopeIsSymmetricAndInterpolatesYaw)
+{
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  EXPECT_TRUE(model.isHolonomic());
+  EXPECT_FALSE(model.isStairMode());
+
+  const std::vector<float> speeds{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f};
+  const std::vector<float> yaw_limits{1.5f, 1.25f, 1.0f, 0.75f, 0.5f, 0.5f};
+  models::ControlSequence controls;
+  controls.reset(2 * speeds.size() + 1);
+  for (std::size_t i = 0; i < speeds.size(); ++i) {
+    controls.vx(2 * i) = speeds[i];
+    controls.vx(2 * i + 1) = -speeds[i];
+    controls.vy(2 * i) = 1.0f;
+    controls.vy(2 * i + 1) = -1.0f;
+    controls.wz(2 * i) = 2.0f;
+    controls.wz(2 * i + 1) = -2.0f;
+  }
+  controls.vx.back() = 0.25f;
+  controls.vy.back() = -0.25f;
+  controls.wz.back() = 0.75f;
+
+  model.applyConstraints(controls);
+
+  for (std::size_t i = 0; i < speeds.size(); ++i) {
+    SCOPED_TRACE(speeds[i]);
+    const float lateral_limit = speeds[i] <= 1.0f ? 0.5f : 0.0f;
+    EXPECT_FLOAT_EQ(controls.vx(2 * i), speeds[i]);
+    EXPECT_FLOAT_EQ(controls.vx(2 * i + 1), -speeds[i]);
+    EXPECT_FLOAT_EQ(controls.vy(2 * i), lateral_limit);
+    EXPECT_FLOAT_EQ(controls.vy(2 * i + 1), -lateral_limit);
+    EXPECT_FLOAT_EQ(controls.wz(2 * i), yaw_limits[i]);
+    EXPECT_FLOAT_EQ(controls.wz(2 * i + 1), -yaw_limits[i]);
+  }
+  EXPECT_FLOAT_EQ(controls.vy.back(), -0.25f);
+  EXPECT_FLOAT_EQ(controls.wz.back(), 0.75f);
+}
+
+TEST_F(D1MTurnFeasibleTest, ConfiguredYawTableClampsAtBothEndpoints)
+{
+  node_->declare_parameter(
+    "mppic.D1MTurnFeasible.yaw_forward_speed_samples", std::vector<double>{0.5, 1.5});
+  node_->declare_parameter(
+    "mppic.D1MTurnFeasible.yaw_rate_samples", std::vector<double>{2.0, 0.75});
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  models::ControlSequence controls;
+  controls.reset(3);
+  controls.vx = {0.0f, 1.0f, 2.0f};
+  controls.wz.fill(3.0f);
+
+  model.applyConstraints(controls);
+
+  EXPECT_FLOAT_EQ(controls.wz(0), 2.0f);
+  EXPECT_FLOAT_EQ(controls.wz(1), 1.375f);
+  EXPECT_FLOAT_EQ(controls.wz(2), 0.75f);
+}
+
+TEST_F(D1MTurnFeasibleTest, StairModeOverridesNormalEnvelopeAndCanBeToggled)
+{
+  node_->declare_parameter("mppic.D1MTurnFeasible.stair_mode_enabled", true);
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  EXPECT_TRUE(model.isStairMode());
+
+  models::ControlSequence controls;
+  controls.reset(3);
+  controls.vx = {0.9f, -2.0f, 2.0f};
+  controls.vy = {0.75f, -0.75f, 0.75f};
+  controls.wz = {1.5f, -1.5f, 1.5f};
+  model.applyConstraints(controls);
+
+  EXPECT_FLOAT_EQ(controls.vx(0), 0.9f);
+  EXPECT_FLOAT_EQ(controls.vx(1), -1.0f);
+  EXPECT_FLOAT_EQ(controls.vx(2), 1.0f);
+  EXPECT_FLOAT_EQ(controls.vy(0), 0.5f);
+  EXPECT_FLOAT_EQ(controls.vy(1), -0.5f);
+  EXPECT_FLOAT_EQ(controls.vy(2), 0.5f);
+  EXPECT_FLOAT_EQ(controls.wz(0), 1.0f);
+  EXPECT_FLOAT_EQ(controls.wz(1), -1.0f);
+  EXPECT_FLOAT_EQ(controls.wz(2), 1.0f);
+
+  model.setStairMode(false);
+  EXPECT_FALSE(model.isStairMode());
+  controls.wz(0) = 1.5f;
+  model.applyConstraints(controls);
+  EXPECT_FLOAT_EQ(controls.wz(0), 1.05f);
+}
+
+TEST_F(D1MTurnFeasibleTest, PredictRespectsAsymmetricAccelerationAndSpeedCoupledLimits)
+{
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 2.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
+  models::State state;
+  state.reset(4, 4);
+  for (std::size_t i = 0; i < 4; ++i) {
+    const float sign = i % 2 == 0 ? 1.0f : -1.0f;
+    state.vx(i, 0) = sign * (i < 2 ? 1.5f : 0.875f);
+    state.vy(i, 0) = sign * (i < 2 ? 0.0f : 0.375f);
+    state.wz(i, 0) = sign * (i < 2 ? 0.75f : 1.0f);
+    for (std::size_t j = 0; j < 4; ++j) {
+      state.cvx(i, j) = sign * (i < 2 ? 0.0f : 2.0f);
+      state.cvy(i, j) = sign * 2.0f;
+      state.cwz(i, j) = sign * 2.0f;
+    }
+  }
+
+  model.predict(state);
+
+  const std::vector<models::Control> slowing{
+    {1.25f, 0.0f, 0.875f}, {1.0f, 0.25f, 1.0f},
+    {0.75f, 0.5f, 1.125f}, {0.5f, 0.5f, 1.25f}};
+  const std::vector<models::Control> speeding_up{
+    {1.0f, 0.25f, 0.8125f}, {1.0f, 0.125f, 0.75f},
+    {1.5f, 0.0f, 0.75f}, {2.0f, 0.0f, 0.5f}};
+  for (std::size_t i = 0; i < 4; ++i) {
+    const float sign = i % 2 == 0 ? 1.0f : -1.0f;
+    const auto & expected = i < 2 ? slowing : speeding_up;
+    for (std::size_t j = 0; j < expected.size(); ++j) {
+      SCOPED_TRACE(::testing::Message() << "batch " << i << ", control " << j);
+      EXPECT_FLOAT_EQ(state.cvx(i, j), sign * expected[j].vx);
+      EXPECT_FLOAT_EQ(state.cvy(i, j), sign * expected[j].vy);
+      EXPECT_FLOAT_EQ(state.cwz(i, j), sign * expected[j].wz);
+      if (j + 1 < expected.size()) {
+        EXPECT_FLOAT_EQ(state.vx(i, j + 1), state.cvx(i, j));
+        EXPECT_FLOAT_EQ(state.vy(i, j + 1), state.cvy(i, j));
+        EXPECT_FLOAT_EQ(state.wz(i, j + 1), state.cwz(i, j));
+      }
+    }
+  }
+}
+
+TEST_F(D1MTurnFeasibleTest, PredictRespectsStairEnvelopeAndAccelerationFromRest)
+{
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  model.setStairMode(true);
+  model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 2.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
+  models::State state;
+  state.reset(1, 6);
+  state.cvx.fill(2.0f);
+  state.cvy.fill(-2.0f);
+  state.cwz.fill(2.0f);
+
+  model.predict(state);
+
+  for (std::size_t j = 0; j < 6; ++j) {
+    const float elapsed = 0.25f * (j + 1);
+    EXPECT_FLOAT_EQ(state.cvx(0, j), std::min(2.0f * elapsed, 1.0f));
+    EXPECT_FLOAT_EQ(state.cvy(0, j), -std::min(elapsed, 0.5f));
+    EXPECT_FLOAT_EQ(state.cwz(0, j), std::min(elapsed, 1.0f));
+    if (j + 1 < 6) {
+      EXPECT_FLOAT_EQ(state.vx(0, j + 1), state.cvx(0, j));
+      EXPECT_FLOAT_EQ(state.vy(0, j + 1), state.cvy(0, j));
+      EXPECT_FLOAT_EQ(state.wz(0, j + 1), state.cwz(0, j));
+    }
+  }
+}
+
+TEST_F(D1MTurnFeasibleTest, PredictDelaysSpeedIncreaseUntilYawCanDecelerate)
+{
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 4.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
+  models::State state;
+  state.reset(1, 2);
+  state.wz(0, 0) = 1.5f;
+  state.cvx.fill(1.0f);
+  state.cwz.fill(1.5f);
+
+  model.predict(state);
+
+  EXPECT_FLOAT_EQ(state.vx(0, 0), 0.0f);
+  EXPECT_FLOAT_EQ(state.wz(0, 0), 1.5f);
+  EXPECT_FLOAT_EQ(state.vx(0, 1), 0.0f);
+  EXPECT_FLOAT_EQ(state.wz(0, 1), 1.25f);
+  EXPECT_FLOAT_EQ(state.cvx(0, 1), 1.0f);
+  EXPECT_FLOAT_EQ(state.cwz(0, 1), 1.0f);
+}
+
+TEST_F(D1MTurnFeasibleTest, PredictClampsToStairEnvelopeWhenMeasuredVelocityIsOutOfRange)
+{
+  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  model.setStairMode(true);
+  model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 2.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
+  models::State state;
+  state.reset(1, 2);
+  state.vx(0, 0) = 2.0f;
+  state.vy(0, 0) = -0.75f;
+  state.wz(0, 0) = 1.5f;
+
+  model.predict(state);
+
+  EXPECT_FLOAT_EQ(state.vx(0, 0), 2.0f);
+  EXPECT_FLOAT_EQ(state.vy(0, 0), -0.75f);
+  EXPECT_FLOAT_EQ(state.wz(0, 0), 1.5f);
+  EXPECT_FLOAT_EQ(state.vx(0, 1), 1.0f);
+  EXPECT_FLOAT_EQ(state.vy(0, 1), -0.5f);
+  EXPECT_FLOAT_EQ(state.wz(0, 1), 1.0f);
+}
+
+TEST_F(D1MTurnFeasibleTest, OptimizerLoadsD1MAndUpdatesStairMode)
+{
+  struct TestOptimizer : public Optimizer
+  {
+    const auto & motionModel() const {return motion_model_;}
+  };
+
+  node_->declare_parameter("mppic.motion_model", std::string("D1MTurnFeasible"));
+  node_->declare_parameter("mppic.critics", std::vector<std::string>{});
+  node_->declare_parameter("controller_frequency", 20.0);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "d1m_costmap", "", "d1m_costmap", true);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+  TestOptimizer optimizer;
+  optimizer.initialize(node_, "mppic", costmap_ros, &parameters_);
+
+  auto model = std::dynamic_pointer_cast<D1MTurnFeasibleMotionModel>(optimizer.motionModel());
+  ASSERT_NE(model, nullptr);
+  EXPECT_TRUE(model->isHolonomic());
+  EXPECT_FALSE(model->isStairMode());
+
+  parameters_.start();
+  EXPECT_TRUE(node_->set_parameter(
+    rclcpp::Parameter("mppic.D1MTurnFeasible.stair_mode_enabled", true)).successful);
+  EXPECT_TRUE(model->isStairMode());
+}
 
 TEST(MotionModelTests, DiffDriveTest)
 {

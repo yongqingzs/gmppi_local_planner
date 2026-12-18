@@ -21,6 +21,7 @@
   <depend>visualization_msgs</depend>
   <depend>nav2_msgs</depend>
   <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
   <depend>pluginlib</depend>
   <depend>tf2_geometry_msgs</depend>
   <depend>tf2</depend>
@@ -37,6 +38,7 @@
     <build_type>ament_cmake</build_type>
     <nav2_core plugin="${prefix}/mppic.xml" />
     <mppi_local_planner plugin="${prefix}/critics.xml" />
+    <nav2_costmap_2d plugin="${prefix}/terrain_local_costmap_layer.xml" />
   </export>
 
 </package>

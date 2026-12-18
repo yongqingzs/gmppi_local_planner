@@ -38,3 +38,8 @@ target_link_libraries(critics_tests mppi_local_planner_core mppi_local_planner_c
 if(${TEST_DEBUG_INFO})
   target_compile_definitions(critics_tests PUBLIC -DTEST_DEBUG_INFO)
 endif()
+
+ament_add_gtest(terrain_local_costmap_layer_test terrain_local_costmap_layer_test.cpp)
+target_compile_options(terrain_local_costmap_layer_test PRIVATE -fno-fast-math)
+ament_target_dependencies(terrain_local_costmap_layer_test ${dependencies_pkgs})
+target_link_libraries(terrain_local_costmap_layer_test mppi_local_planner_terrain_layer)

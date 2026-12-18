@@ -180,6 +180,9 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
   } while (fallback(critics_data_.fail_flag));
 
   utils::savitskyGolayFilter(control_sequence_, control_history_, settings_);
+  if (auto * d1m_model = dynamic_cast<D1MTurnFeasibleMotionModel *>(motion_model_.get())) {
+    d1m_model->applyConstraints(control_sequence_);
+  }
   auto control = getControlFromSequenceAsTwist(plan.header.stamp);
 
   last_command_vel_ = control.twist;
@@ -475,11 +478,22 @@ void Optimizer::setMotionModel(const std::string & model)
     motion_model_ = std::make_shared<OmniMotionModel>();
   } else if (model == "Ackermann") {
     motion_model_ = std::make_shared<AckermannMotionModel>(parameters_handler_, name_);
+  } else if (model == "D1MTurnFeasible") {
+    auto d1m_model = std::make_shared<D1MTurnFeasibleMotionModel>(parameters_handler_, name_);
+    parameters_handler_->addDynamicParamCallback(
+      name_ + ".D1MTurnFeasible.stair_mode_enabled",
+      [weak_model = std::weak_ptr<D1MTurnFeasibleMotionModel>(d1m_model)](
+        const rclcpp::Parameter & parameter) {
+        if (auto active_model = weak_model.lock()) {
+          active_model->setStairMode(parameter.as_bool());
+        }
+      });
+    motion_model_ = std::move(d1m_model);
   } else {
     throw nav2_core::ControllerException(
             std::string(
               "Model " + model + " is not valid! Valid options are DiffDrive, Omni, "
-              "or Ackermann"));
+              "Ackermann, or D1MTurnFeasible"));
   }
   motion_model_->initialize(settings_.constraints, settings_.model_dt);
 }
