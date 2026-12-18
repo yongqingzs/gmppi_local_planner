@@ -763,7 +763,8 @@ def evaluate(args, info, types):
     params = yaml.safe_load(config.read_text())['mppi_local_planner_node']['ros__parameters']
     executable = Path(get_package_prefix(pkg)) / 'lib' / pkg / 'mppi_local_planner_node'
     command = [str(executable), '--ros-args', '--params-file', str(config),
-               '-p', 'use_sim_time:=true', '-p', 'local_costmap.always_send_full_costmap:=true']
+               '-p', 'output_mode:=cmd_vel', '-p', 'use_sim_time:=true',
+               '-p', 'local_costmap.always_send_full_costmap:=true']
     if '/localization_health' not in types:
         command += ['-p', 'localization_health_required:=false']
     os.environ['ROS_DOMAIN_ID'] = str(

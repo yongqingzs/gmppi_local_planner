@@ -1,5 +1,6 @@
 mppi_local_planner_node:
   ros__parameters:
+    output_mode: path
     controller_frequency: 20.0
     terminal_xy_tolerance: 0.1
     terminal_yaw_tolerance: 0.08726646

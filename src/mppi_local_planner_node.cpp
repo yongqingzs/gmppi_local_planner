@@ -53,6 +53,8 @@ using Json = nlohmann::json;
 
 enum State : uint8_t {IDLE = 0, RUNNING = 1, FINISHED = 2};
 
+constexpr auto body_frame = "horizon";
+constexpr double no_final_yaw_path_marker = 98.0;  // pathFollower position-only marker
 constexpr auto stair_parameter = "FollowPath.D1MTurnFeasible.stair_mode_enabled";
 constexpr std::string_view prefix = "local_costmap.";
 constexpr double max_tf_fallback_age = 0.25;
@@ -138,6 +140,14 @@ public:
   AdapterNode()
   : LifecycleNode("mppi_local_planner_node", rclcpp::NodeOptions(), false)
   {
+    rcl_interfaces::msg::ParameterDescriptor output_descriptor;
+    output_descriptor.read_only = true;
+    const auto output_mode = declare_parameter<std::string>(
+      "output_mode", "cmd_vel", output_descriptor);
+    if (output_mode != "cmd_vel" && output_mode != "path") {
+      throw std::invalid_argument("output_mode must be cmd_vel or path");
+    }
+    path_output_ = output_mode == "path";
     frequency_ = positive("controller_frequency", 20.0);
     odom_timeout_ = positive("odom_timeout", 0.5);
     terrain_timeout_ = positive("terrain_timeout", 0.4);
@@ -315,7 +325,13 @@ private:
   {
     const auto latched = rclcpp::QoS(1).reliable().transient_local();
     const auto sensor = rclcpp::SensorDataQoS().keep_last(1);
-    cmd_ = create_publisher<Twist>("/cmd_vel_nav", 1);
+    if (path_output_) {
+      turn_preview_ = create_publisher<Header>("/local_planner/turn_path_preview", 5);
+    } else {
+      cmd_ = create_publisher<Twist>("/cmd_vel_nav", 1);
+      speed_state_ = create_publisher<std_msgs::msg::String>(
+        "/navigation/speed_limit_state", latched);
+    }
     local_path_ = create_publisher<Path>("/local_path", 5);
     nav_state_ = create_publisher<std_msgs::msg::UInt8>("/local_planner/navigation_state", latched);
     goal_state_ = create_publisher<std_msgs::msg::String>("/local_planner/goal_state", latched);
@@ -325,8 +341,6 @@ private:
     obstacle_event_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
       "/local_planner/obstacle_event", 10);
     obstacle_state_ = create_publisher<std_msgs::msg::String>("/navigation/obstacle_policy_state",
-        latched);
-    speed_state_ = create_publisher<std_msgs::msg::String>("/navigation/speed_limit_state",
         latched);
     footprint_ = create_publisher<geometry_msgs::msg::PolygonStamped>("/footprint",
         rclcpp::SensorDataQoS());
@@ -376,11 +390,6 @@ private:
         Configure::Response::SharedPtr response) {
           configureSegment(*request, *response, false);
       });
-    follower_configure_ = create_service<Configure>("/path_follower/configure",
-        [this](const Configure::Request::SharedPtr request,
-        Configure::Response::SharedPtr response) {
-          configureSegment(*request, *response, true);
-      });
     quiesce_ = create_service<Task>("/local_planner/quiesce",
         [this](rclcpp::Service<Task>::SharedPtr service,
         const std::shared_ptr<rmw_request_id_t> header,
@@ -406,12 +415,19 @@ private:
         AtomicParameters::Response::SharedPtr response) {
           modeCommand(*request, *response, false);
       });
-    speed_command_ = create_service<AtomicParameters>("/navigation/set_speed_limit",
-        [this](const AtomicParameters::Request::SharedPtr request,
-        AtomicParameters::Response::SharedPtr response) {
-          modeCommand(*request, *response, true);
-      });
-    gait_client_ = create_client<Parameters>("/nav_bridge_node/set_gait");
+    if (!path_output_) {
+      follower_configure_ = create_service<Configure>("/path_follower/configure",
+          [this](const Configure::Request::SharedPtr request,
+          Configure::Response::SharedPtr response) {
+            configureSegment(*request, *response, true);
+        });
+      speed_command_ = create_service<AtomicParameters>("/navigation/set_speed_limit",
+          [this](const AtomicParameters::Request::SharedPtr request,
+          AtomicParameters::Response::SharedPtr response) {
+            modeCommand(*request, *response, true);
+        });
+      gait_client_ = create_client<Parameters>("/nav_bridge_node/set_gait");
+    }
     abort_client_ = create_client<Task>("/multi_map_nav/abort_navigation");
   }
 
@@ -429,6 +445,8 @@ private:
   void invalidateInputs(int64_t barrier);
   void tick();
   void runControl(const Pose & pose, Clock::time_point time);
+  void publishCommand(Twist twist, double goal_distance);
+  void transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal);
   void observeGait(int gait);
   bool requestGait(int gait);
   void pollGait(Clock::time_point time);
@@ -470,10 +488,12 @@ private:
   void applySpeedLimit(const std::string & id);
   void stop()
   {
-    has_smoothed_cmd_ = false;
-    cmd_->publish(Twist{});
+    if (cmd_) {
+      has_smoothed_cmd_ = false;
+      cmd_->publish(Twist{});
+    }
     Path path;
-    path.header.frame_id = frame_;
+    path.header.frame_id = path_output_ ? body_frame : frame_;
     path.header.stamp = now();
     local_path_->publish(path);
   }
@@ -511,7 +531,8 @@ private:
   double footprint_radius_{0.0}, speed_limit_{0.0};
   bool require_health_, guard_enabled_, guard_fail_closed_, snapshots_, gait_switch_,
     cruise_switch_;
-  bool controller_configured_{false};
+  bool path_output_{false}, controller_configured_{false};
+  int64_t last_path_stamp_{0};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};
   bool guard_stop_{false}, stairs_{false}, final_phase_{false}, restoring_{false};
   int cruise_gait_, final_gait_;
@@ -563,6 +584,7 @@ private:
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions_;
   Publisher<Twist> cmd_;
   Publisher<Path> local_path_;
+  Publisher<Header> turn_preview_;
   Publisher<std_msgs::msg::UInt8> nav_state_;
   Publisher<std_msgs::msg::String> goal_state_, obstacle_state_, speed_state_;
   Publisher<Status> motion_block_, replan_;
@@ -735,9 +757,11 @@ void AdapterNode::applySpeedLimit(const std::string & id)
   speed_command_id_ = id;
   const auto base_limit = get_parameter("FollowPath.vx_max").as_double();
   controller_.setSpeedLimit(speed_limit_ > 0.0 ? std::min(speed_limit_, base_limit) : 0.0, false);
-  speed_state_->publish(std_msgs::msg::String().set__data(
-    Json{{"schema_version", 1}, {"command_id", id}, {"speed_limit_mps", speed_limit_},
-        {"effective_limit_mps", speedCap()}}.dump()));
+  if (speed_state_) {
+    speed_state_->publish(std_msgs::msg::String().set__data(
+      Json{{"schema_version", 1}, {"command_id", id}, {"speed_limit_mps", speed_limit_},
+          {"effective_limit_mps", speedCap()}}.dump()));
+  }
 }
 
 void AdapterNode::configureEvent(const ParameterMap & params)
@@ -1492,7 +1516,9 @@ void AdapterNode::abortNavigation()
 void AdapterNode::tick()
 {
   const auto time = Clock::now();
-  pollGait(time);
+  if (!path_output_) {
+    pollGait(time);
+  }
   completeHandoffs(time);
   if (abort_pending_) {
     abortNavigation();
@@ -1572,12 +1598,19 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     }
   }
   const double goal_distance = distance(pose.pose.position, goal.pose.position);
-  publishGoal(goal, goal_distance <= final_enter_);
+  Pose follower_goal = goal;
+  if (path_output_ && !transformPose(follower_goal, odom_->header.frame_id)) {
+    suspend("follower_goal_transform");
+    return;
+  }
+  const double final_approach_distance = path_output_ ?
+    std::max(final_enter_, goal_checker_.xy) : final_enter_;
+  publishGoal(follower_goal, goal_distance <= final_approach_distance);
   if (goal_checker_.isGoalReached(pose.pose, goal.pose, odom_->twist.twist)) {
     finishMotion();
     return;
   }
-  if (gaitHold(goal_distance)) {
+  if (!path_output_ && gaitHold(goal_distance)) {
     suspend("gait_hold");
     return;
   }
@@ -1631,7 +1664,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
   Path optimal;
   try {
     twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
-    if (!validTwist(twist)) {
+    if (!path_output_ && !validTwist(twist)) {
       throw std::runtime_error("nonfinite MPPI command");
     }
     const auto & rollout = controller_.getLastOptimalTrajectory();
@@ -1650,12 +1683,76 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
       }
       optimal.poses.push_back(point);
     }
+    if (path_output_) {
+      if (rollout.shape()[0] == 0) {
+        throw std::runtime_error("empty MPPI trajectory");
+      }
+      transformRolloutToBody(optimal, pose, goal);
+    }
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
     monitorMotion(pose, route, false, time);
     stop();
     return;
   }
+  monitorMotion(pose, route, true, time);
+  if (state_ != RUNNING || (event_ && event_->waiting)) {
+    suspend("motion_monitor");
+    return;
+  }
+  // Use the control cycle time for the guard's path stream. Odometry and
+  // terrain already passed their independent acquisition-age checks.
+  auto stamp = now();
+  if (path_output_) {
+    // The follower uses the first pose stamp as the preview token.
+    last_path_stamp_ = std::max(stamp.nanoseconds(), last_path_stamp_ + 1);
+    stamp = rclcpp::Time(last_path_stamp_, stamp.get_clock_type());
+  }
+  optimal.header.stamp = stamp;
+  for (auto & point : optimal.poses) {
+    point.header = optimal.header;
+  }
+  if (turn_preview_) {
+    turn_preview_->publish(optimal.header);
+  }
+  local_path_->publish(optimal);
+  if (cmd_) {
+    publishCommand(twist, goal_distance);
+  }
+}
+
+void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal)
+{
+  const double yaw = tf2::getYaw(robot.pose.orientation);
+  const double cos_yaw = std::cos(yaw);
+  const double sin_yaw = std::sin(yaw);
+  // Without segment configuration, the follower reads terminal yaw from the path.
+  const bool align_to_goal = !planner_policy_ &&
+    distance(robot.pose.position, goal.pose.position) <= 0.5;
+  const double goal_yaw = tf2::getYaw(goal.pose.orientation);
+  path.header.frame_id = body_frame;
+  for (auto & point : path.poses) {
+    auto & position = point.pose.position;
+    const double dx = position.x - robot.pose.position.x;
+    const double dy = position.y - robot.pose.position.y;
+    position.x = cos_yaw * dx + sin_yaw * dy;
+    position.y = -sin_yaw * dx + cos_yaw * dy;
+    position.z = 0.0;
+    const double heading = align_to_goal ? goal_yaw : tf2::getYaw(point.pose.orientation);
+    tf2::Quaternion orientation;
+    orientation.setRPY(0, 0, yawError(heading, yaw));
+    point.pose.orientation = tf2::toMsg(orientation);
+    if (!validPose(point.pose)) {
+      throw std::runtime_error("nonfinite body-frame MPPI trajectory");
+    }
+  }
+  if (goal_checker_.position_only) {
+    path.poses.front().pose.orientation.w = no_final_yaw_path_marker;
+  }
+}
+
+void AdapterNode::publishCommand(Twist twist, double goal_distance)
+{
   if (has_smoothed_cmd_) {
     const double previous_weight = 1.0 - cmd_smoothing_alpha_;
     twist.linear.x = cmd_smoothing_alpha_ * twist.linear.x +
@@ -1690,18 +1787,6 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
       twist.linear.y *= scale;
     }
   }
-  monitorMotion(pose, route, true, time);
-  if (state_ != RUNNING || (event_ && event_->waiting)) {
-    suspend("motion_monitor");
-    return;
-  }
-  // Use the control cycle time for the guard's path stream. Odometry and
-  // terrain already passed their independent acquisition-age checks.
-  optimal.header.stamp = now();
-  for (auto & point : optimal.poses) {
-    point.header.stamp = optimal.header.stamp;
-  }
-  local_path_->publish(optimal);
   cmd_->publish(twist);
 }
 

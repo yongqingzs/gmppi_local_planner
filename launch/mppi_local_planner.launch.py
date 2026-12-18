@@ -1,4 +1,4 @@
-"""Launch the standalone MPPI adapter and the navigation command guard."""
+"""Launch MPPI with path following or direct velocity output."""
 
 from pathlib import Path
 
@@ -18,24 +18,38 @@ def launch_nodes(context):
         share = Path(get_package_share_directory('mppi_local_planner'))
         config = share / 'config' / config
 
-    legacy_share = Path(get_package_share_directory('local_planner'))
-    safety_file = legacy_share / 'config' / 'navigation_safety.yaml'
+    output_mode = LaunchConfiguration('output_mode').perform(context)
+    local_planner_config = Path(get_package_share_directory('local_planner')) / 'config'
+    safety_file = local_planner_config / 'navigation_safety.yaml'
     guard_parameters = [str(safety_file)] if safety_file.is_file() else []
     sim_time = {
         'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
     }
+    follower_nodes = []
+    guard_parameters.append(str(config))
+    if output_mode == 'path':
+        follower_config = local_planner_config / LaunchConfiguration(
+            'follower_config').perform(context)
+        follower_parameters = [str(follower_config), sim_time]
+        guard_parameters.append(str(follower_config))
+        follower_nodes.append(Node(
+            package='local_planner', executable='pathFollower', name='pathFollower',
+            output='screen', parameters=follower_parameters,
+        ))
     return [
         Node(
             package='mppi_local_planner', executable='mppi_local_planner_node',
             name='mppi_local_planner_node', output='screen',
             parameters=[str(config), sim_time, {
+                'output_mode': output_mode,
                 'obstacle_snapshot_enabled': ParameterValue(
                     LaunchConfiguration('obstacle_snapshot_enabled'), value_type=bool),
             }],
         ),
+        *follower_nodes,
         Node(
             package='local_planner', executable='cmd_vel_guard', name='cmd_vel_guard',
-            output='screen', parameters=[*guard_parameters, str(config), sim_time],
+            output='screen', parameters=[*guard_parameters, sim_time],
         ),
         Node(
             package='tf2_ros', executable='static_transform_publisher',
@@ -57,6 +71,8 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('start_rviz', default_value='false'),
         DeclareLaunchArgument('config', default_value='d1m_mppi.yaml'),
+        DeclareLaunchArgument('follower_config', default_value='d1m.yaml'),
+        DeclareLaunchArgument('output_mode', default_value='path', choices=['path', 'cmd_vel']),
         DeclareLaunchArgument('obstacle_snapshot_enabled', default_value='false'),
         OpaqueFunction(function=launch_nodes),
     ])

@@ -508,7 +508,8 @@ def main():
             log_dir.mkdir(parents=True, exist_ok=True)
         command = [
             str(executable), '--ros-args', '--params-file', str(config),
-            '-p', 'use_sim_time:=true', '-p', 'local_costmap.always_send_full_costmap:=true',
+            '-p', 'output_mode:=cmd_vel', '-p', 'use_sim_time:=true',
+            '-p', 'local_costmap.always_send_full_costmap:=true',
         ]
         domains = random.SystemRandom().sample(range(100, 230), len(names))
         for name, domain in zip(names, domains):

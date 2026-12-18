@@ -31,10 +31,13 @@ import yaml
 class Adapter:
     """Publish deterministic robot inputs while spinning service and topic callbacks."""
 
-    def __init__(self, process, time_steps):
+    def __init__(self, process, time_steps, rotated_pose=False):
         """Create publishers, observers and a static robot transform."""
         self.process = process
         self.time_steps = time_steps
+        self.x, self.y, self.z, self.yaw = (
+            (1.0, -0.5, 0.3, math.pi / 2) if rotated_pose else (0.0, 0.0, 0.0, 0.0))
+        self.map_offset_x = 0.4 if rotated_pose else 0.0
         self.node = rclpy.create_node('mppi_adapter_integration')
         self.odom = self.node.create_publisher(
             Odometry, '/odometry_horizon', qos_profile_sensor_data)
@@ -48,7 +51,7 @@ class Adapter:
         self.gait = self.node.create_publisher(Int32, '/robot_gait_state', 1)
         self.guard = self.node.create_publisher(Bool, '/intent_safety_guard/stop_request', 1)
         self.cmd = self.path = self.state = self.speed = self.policy = self.goal = None
-        self.block = self.replan = None
+        self.block = self.replan = self.preview = None
         self.sequence = 0
         self.obstacle = False
         self.active_plan = None
@@ -58,6 +61,7 @@ class Adapter:
         for message, topic, qos, attr in [
             (Twist, '/cmd_vel_nav', 1, 'cmd'),
             (NavPath, '/local_path', 5, 'path'),
+            (Header, '/local_planner/turn_path_preview', 5, 'preview'),
             (UInt8, '/local_planner/navigation_state', latched, 'state'),
             (String, '/navigation/speed_limit_state', latched, 'speed'),
             (String, '/navigation/obstacle_policy_state', latched, 'policy'),
@@ -73,7 +77,15 @@ class Adapter:
             transform = TransformStamped()
             transform.header.frame_id = parent
             transform.child_frame_id = child
-            transform.transform.rotation.w = 1.0
+            if child == 'world':
+                transform.transform.translation.x = self.map_offset_x
+                transform.transform.rotation.w = 1.0
+            else:
+                transform.transform.translation.x = self.x
+                transform.transform.translation.y = self.y
+                transform.transform.translation.z = self.z
+                transform.transform.rotation.z = math.sin(self.yaw / 2)
+                transform.transform.rotation.w = math.cos(self.yaw / 2)
             transforms.append(transform)
         self.tf.sendTransform(transforms)
 
@@ -81,11 +93,16 @@ class Adapter:
         """Refresh the synthetic odometry, terrain and localization heartbeat."""
         header = Header(stamp=self.node.get_clock().now().to_msg(), frame_id='world')
         odom = Odometry(header=header, child_frame_id='horizon')
-        odom.pose.pose.orientation.w = 1.0
+        odom.pose.pose.position.x = self.x
+        odom.pose.pose.position.y = self.y
+        odom.pose.pose.position.z = self.z
+        odom.pose.pose.orientation.z = math.sin(self.yaw / 2)
+        odom.pose.pose.orientation.w = math.cos(self.yaw / 2)
         self.odom.publish(odom)
         points = [(0.0, 2.0, 0.0, 1.0)]
         if self.obstacle:
-            points.append((1.5, 0.0, 0.0, 0.0))
+            points.append((self.x + 1.5 * math.cos(self.yaw),
+                           self.y + 1.5 * math.sin(self.yaw), self.z, 0.0))
         fields = [
             PointField(name=name, offset=i * 4, datatype=PointField.FLOAT32, count=1)
             for i, name in enumerate(('x', 'y', 'z', 'intensity'))
@@ -129,14 +146,16 @@ class Adapter:
         finally:
             self.node.destroy_client(client)
 
-    def configure(self, segment, follower_first=True, plan=None):
-        """Send the segment to both legacy service endpoints."""
+    def configure(self, segment, follower_first=True, plan=None, planner_only=False):
+        """Send the segment to the selected configuration services."""
         request = LocalPlannerConfigure.Request(
             task_id=1, segment_id=segment, arrival_mode='coarse', reset_task_state=segment == 1,
             terminal_xy_tolerance=0.2, terminal_yaw_tolerance=0.3, speed_limit_mps=0.35,
             terminal_pose=(plan or self.make_plan()).poses[-1],
         )
-        services = ['/path_follower/configure', '/local_planner/configure']
+        services = ['/local_planner/configure']
+        if not planner_only:
+            services.insert(0, '/path_follower/configure')
         if not follower_first:
             services.reverse()
         for name in services:
@@ -149,8 +168,11 @@ class Adapter:
         plan = NavPath(header=Header(frame_id='map'))
         for i in range(steps + 1):
             pose = PoseStamped(header=plan.header)
-            pose.pose.orientation.w = 1.0
-            pose.pose.position.x = i / 10.0
+            pose.pose.orientation.z = math.sin(self.yaw / 2)
+            pose.pose.orientation.w = math.cos(self.yaw / 2)
+            pose.pose.position.x = self.map_offset_x + self.x + i / 10.0 * math.cos(self.yaw)
+            pose.pose.position.y = self.y + i / 10.0 * math.sin(self.yaw)
+            pose.pose.position.z = self.z
             plan.poses.append(pose)
         return plan
 
@@ -177,7 +199,7 @@ class Adapter:
 
 
 @contextmanager
-def run_adapter(tmp_path, gait_switch=False):
+def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel'):
     """Start the real executable in an isolated DDS domain."""
     os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
@@ -191,12 +213,13 @@ def run_adapter(tmp_path, gait_switch=False):
     with log.open('w') as output:
         process = subprocess.Popen(
             [executable, '--ros-args', '--params-file', config,
+             '-p', f'output_mode:={output_mode}',
              '-p', f'gait_switch_enabled:={str(gait_switch).lower()}',
              '-p', 'obstacle_stop_clear_time:=0.15'],
             stdout=output, stderr=subprocess.STDOUT,
             env={**os.environ, 'ROS_LOG_DIR': str(tmp_path)},
         )
-        harness = Adapter(process, time_steps)
+        harness = Adapter(process, time_steps, rotated_pose=output_mode == 'path')
         try:
             assert harness.wait(lambda: harness.state is not None), log.read_text()
             yield harness
@@ -393,6 +416,90 @@ class TestMppiAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 check_navigation_services_and_stop(adapter)
+
+    def test_path_output_contract(self):
+        """Check the body-frame rollout, matched preview and stop paths."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), gait_switch=True, output_mode='path') as adapter:
+                def has_preview():
+                    return (adapter.path and len(adapter.path.poses) == adapter.time_steps + 1
+                            and adapter.preview == adapter.path.header)
+
+                def empty_path():
+                    return adapter.path and not adapter.path.poses
+
+                def assert_no_velocity_publisher():
+                    self.assertIsNone(adapter.cmd)
+                    self.assertEqual(adapter.node.count_publishers('/cmd_vel_nav'), 0)
+
+                self.assertTrue(adapter.wait(empty_path))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                assert_no_velocity_publisher()
+                self.assertEqual(adapter.node.count_services('/path_follower/configure'), 0)
+                self.assertEqual(adapter.node.count_services('/navigation/set_speed_limit'), 0)
+                self.assertTrue(adapter.atomic(
+                    'set_obstacle_policy', policy='stop', command_id='path-test').successful)
+                gait_requests = []
+
+                def record_gait(request, response):
+                    gait_requests.append(request)
+                    response.results = [SetParametersResult(successful=True)]
+                    return response
+
+                adapter.node.create_service(
+                    SetParameters, '/nav_bridge_node/set_gait', record_gait)
+                # A short plan would request a final-approach gait in command mode.
+                adapter.gait.publish(Int32(data=33))
+                plan = adapter.make_plan(10)
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(has_preview))
+                path = adapter.path
+                self.assertEqual(path.header.frame_id, 'horizon')
+                self.assertGreater(path.header.stamp.sec, 0)
+                self.assertTrue(all(point.header == path.header for point in path.poses))
+                start = path.poses[0].pose
+                self.assertAlmostEqual(start.position.x, 0.0)
+                self.assertAlmostEqual(start.position.y, 0.0)
+                self.assertAlmostEqual(start.orientation.w, 1.0)
+                self.assertTrue(all(point.pose.position.z == 0.0 for point in path.poses))
+                self.assertGreater(path.poses[-1].pose.position.x, 0.05)
+                self.assertTrue(adapter.wait(lambda: adapter.goal is not None))
+                goal = json.loads(adapter.goal.data)
+                self.assertEqual((goal['schema_version'], goal['task_id'], goal['segment_id']),
+                                 (1, 1, 1))
+                self.assertTrue(goal['final_approach'])
+                self.assertEqual(goal['terminal_pose']['frame_id'], 'world')
+                self.assertAlmostEqual(goal['terminal_pose']['position'][0], adapter.x)
+                self.assertEqual(adapter.state.data, 1)
+                assert_no_velocity_publisher()
+
+                adapter.guard.publish(Bool(data=True))
+                self.assertTrue(adapter.wait(empty_path))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                adapter.guard.publish(Bool(data=False))
+                self.assertTrue(adapter.wait(has_preview))
+
+                adapter.active_plan = None
+                plan = adapter.make_plan()
+                adapter.configure(2, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(has_preview))
+                adapter.obstacle = True
+                self.assertTrue(adapter.wait(empty_path))
+                self.assertEqual(adapter.state.data, 1)
+                self.assertFalse(adapter.wait(has_preview, duration=0.3))
+                adapter.obstacle = False
+                self.assertTrue(adapter.wait(has_preview))
+
+                adapter.active_plan = None
+                plan = adapter.make_plan(0)
+                adapter.configure(3, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(lambda: adapter.state.data == 2 and empty_path()))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                assert_no_velocity_publisher()
+                self.assertEqual(gait_requests, [])
 
     def test_event_paths_require_matching_lease(self):
         """Verify event path ownership and lease expiry."""
