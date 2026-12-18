@@ -27,6 +27,8 @@
 #include "mppi_local_planner/critics/obstacles_critic.hpp"
 #include "mppi_local_planner/critics/omni_constraint_critic.hpp"
 #include "mppi_local_planner/critics/cost_critic.hpp"
+#include "mppi_local_planner/critics/terrain_25d_critic.hpp"
+#include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
 #include "mppi_local_planner/critics/path_align_critic.hpp"
 #include "mppi_local_planner/critics/path_angle_critic.hpp"
 #include "mppi_local_planner/critics/path_follow_critic.hpp"
@@ -611,6 +613,121 @@ TEST_F(CostCriticFootprintTest, RejectsEarlyCollisionFromFreePose)
   critic.score(data);
 
   EXPECT_TRUE(data.fail_flag);
+}
+
+class Terrain25DCriticTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    ASSERT_TRUE(costmap_ros->set_parameter(rclcpp::Parameter(
+        "footprint", "[[0.25, 0.15], [0.25, -0.15], [-0.25, -0.15], [-0.25, 0.15]]"))
+      .successful);
+    ASSERT_TRUE(costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", 0.0)).successful);
+    ASSERT_EQ(costmap_ros->on_configure(rclcpp_lifecycle::State()),
+      rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+    costmap = costmap_ros->getCostmap();
+    costmap->resizeMap(80, 80, 0.05, -2.025, -2.025);
+    state.pose.pose.position.x = -1.0;
+    state.pose.pose.orientation.w = 1.0;
+    goal.position.x = 1.5;
+    trajectories.reset(2, 5);
+    xt::view(trajectories.x, 1, xt::all()) = 1.0f;
+    critic.on_configure(node, "mppi", "critic", costmap_ros, &param_handler);
+    param_handler.start();
+  }
+
+  void setCost(double x, double y, unsigned char cost)
+  {
+    unsigned int mx, my;
+    ASSERT_TRUE(costmap->worldToMap(x, y, mx, my));
+    costmap->setCost(mx, my, cost);
+  }
+
+  std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node =
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("terrain_critic_test");
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros =
+    std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler{node};
+  Terrain25DCritic critic;
+  nav2_costmap_2d::Costmap2D * costmap{nullptr};
+  models::State state;
+  models::Trajectories trajectories;
+  models::Path path;
+  geometry_msgs::msg::Pose goal;
+  xt::xtensor<float, 1> costs = xt::zeros<float>({2});
+  float model_dt = 0.05f;
+  CriticData data{state, trajectories, path, goal, costs, model_dt,
+    false, nullptr, nullptr, std::nullopt, std::nullopt};
+};
+
+TEST_F(Terrain25DCriticTest, RejectsLethalCornerAndInscribedCenter)
+{
+  setCost(0.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+
+  setCost(1.0, 0.0, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_TRUE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(1), 3000000.0f);
+}
+
+TEST_F(Terrain25DCriticTest, RejectsLethalCellBetweenFootprintCorners)
+{
+  setCost(0.25, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+}
+
+TEST_F(Terrain25DCriticTest, NormalizesSoftTerrainOverSampledHorizon)
+{
+  setCost(0.25, 0.15, 126);
+  setCost(1.0, 0.0, 252);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 6.0f);
+  EXPECT_FLOAT_EQ(costs(1), 12.0f);
+
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.consider_footprint", false))
+    .successful);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 0.0f);
+  EXPECT_FLOAT_EQ(costs(1), 12.0f);
+}
+
+TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardCollisions)
+{
+  node->declare_parameter("mppi.D1MTurnFeasible.stair_mode_enabled", false);
+  auto motion_model = std::make_shared<D1MTurnFeasibleMotionModel>(&param_handler, "mppi");
+  data.motion_model = motion_model;
+  for (int x = -5; x <= 5; ++x) {
+    setCost(x * 0.05, -0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
+    setCost(x * 0.05, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  // Inscribed cells reject poses that touch them and add no clearance around them.
+  setCost(1.0, 0.10, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_NEAR(costs(0), 8.0f, 1e-5f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+
+  motion_model->setStairMode(true);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 0.0f);
+  setCost(0.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
 }
 
 TEST(CriticTests, GoalAngleCritic)

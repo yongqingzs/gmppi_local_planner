@@ -153,6 +153,46 @@ TEST(PathHandlerTests, TestBounds)
   EXPECT_EQ(path_pruned.poses.size(), 75u);
 }
 
+TEST(PathHandlerTests, PrunesFromSameFloorAndFallsBackForPlanarPlans)
+{
+  PathHandlerWrapper handler;
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("path_floor_test");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+  handler.initialize(node, "dummy", costmap_ros, costmap_ros->getTfBuffer(), &param_handler);
+
+  nav_msgs::msg::Path path;
+  path.header.frame_id = costmap_ros->getGlobalFrameID();
+  path.poses.resize(3);
+  path.poses[0].pose.position.x = 0.25;
+  path.poses[0].pose.position.z = 3.0;
+  path.poses[1].pose.position.x = 0.5;
+  path.poses[1].pose.position.z = 0.0;
+  path.poses[2].pose.position.x = 1.0;
+  path.poses[2].pose.position.z = 3.0;
+  geometry_msgs::msg::PoseStamped robot_pose;
+  robot_pose.header = path.header;
+  robot_pose.pose.position.x = 0.5;
+  robot_pose.pose.position.z = 3.0;
+
+  handler.setPath(path);
+  const auto same_floor = handler.transformPath(robot_pose);
+  ASSERT_FALSE(same_floor.poses.empty());
+  EXPECT_DOUBLE_EQ(same_floor.poses.front().pose.position.x, 0.25);
+  EXPECT_DOUBLE_EQ(same_floor.poses.front().pose.position.z, 3.0);
+
+  path.poses[0].pose.position.z = 0.0;
+  path.poses[2].pose.position.z = 0.0;
+  handler.setPath(path);
+  const auto planar = handler.transformPath(robot_pose);
+  ASSERT_FALSE(planar.poses.empty());
+  EXPECT_DOUBLE_EQ(planar.poses.front().pose.position.x, 0.5);
+  EXPECT_EQ(handler.getInvertedPath().poses.size(), 2u);
+}
+
 TEST(PathHandlerTests, TestTransforms)
 {
   PathHandlerWrapper handler;

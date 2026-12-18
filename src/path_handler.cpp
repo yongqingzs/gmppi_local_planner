@@ -35,6 +35,7 @@ void PathHandler::initialize(
 
   auto getParam = parameters_handler_->getParamGetter(name_);
   getParam(max_robot_pose_search_dist_, "max_robot_pose_search_dist", getMaxCostmapDist());
+  getParam(max_vertical_distance_, "max_vertical_distance", 1.2);
   getParam(prune_distance_, "prune_distance", 1.5);
   getParam(transform_tolerance_, "transform_tolerance", 0.1);
   getParam(enforce_path_inversion_, "enforce_path_inversion", false);
@@ -49,8 +50,6 @@ std::pair<nav_msgs::msg::Path, PathIterator>
 PathHandler::getGlobalPlanConsideringBoundsInCostmapFrame(
   const geometry_msgs::msg::PoseStamped & global_pose)
 {
-  using nav2_util::geometry_utils::euclidean_distance;
-
   auto begin = global_plan_up_to_inversion_.poses.begin();
 
   // Limit the search for the closest pose up to max_robot_pose_search_dist on the path
@@ -59,11 +58,12 @@ PathHandler::getGlobalPlanConsideringBoundsInCostmapFrame(
     global_plan_up_to_inversion_.poses.begin(), global_plan_up_to_inversion_.poses.end(),
     max_robot_pose_search_dist_);
 
-  // Find closest point to the robot
+  // Rank poses within the vertical tolerance first, then by planar distance.
   auto closest_point = nav2_util::geometry_utils::min_by(
     begin, closest_pose_upper_bound,
-    [&global_pose](const geometry_msgs::msg::PoseStamped & ps) {
-      return euclidean_distance(global_pose, ps);
+    [this, &global_pose](const geometry_msgs::msg::PoseStamped & ps) {
+      return utils::pathPointDistance(
+        ps.pose.position, global_pose.pose.position, max_vertical_distance_);
     });
 
   nav_msgs::msg::Path transformed_plan;

@@ -22,6 +22,7 @@
 #include <string>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 // xtensor creates warnings that needs to be ignored as we are building with -Werror
@@ -66,6 +67,17 @@
 namespace mppi_local_planner::utils
 {
 using xt::evaluation_strategy::immediate;
+
+/// Rank a path point by vertical tolerance and then planar distance to the robot.
+inline std::pair<bool, double> pathPointDistance(
+  const geometry_msgs::msg::Point & point, const geometry_msgs::msg::Point & robot,
+  double max_vertical_distance)
+{
+  return {
+    std::abs(point.z - robot.z) > max_vertical_distance,
+    std::hypot(point.x - robot.x, point.y - robot.y)
+  };
+}
 
 /**
  * @brief Convert data into pose

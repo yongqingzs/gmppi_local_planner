@@ -24,6 +24,7 @@
 #include "lifecycle_msgs/msg/state.hpp"
 #include "mppi_local_planner/controller.hpp"
 #include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "mppi_local_planner/tools/utils.hpp"
 #include "nav2_util/node_thread.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rcl_interfaces/srv/set_parameters.hpp"
@@ -1024,12 +1025,18 @@ void AdapterNode::trimPlan(const Pose & pose, Path & plan)
   // Keep an anchor as the robot advances so later cycles do not search an
   // already traversed branch of a crossing or looping route.
   auto & points = plan.poses;
+  const double max_vertical_distance =
+    get_parameter("FollowPath.max_vertical_distance").as_double();
+  const auto rank = [&](const Pose & point) {
+      return utils::pathPointDistance(point.pose.position, pose.pose.position,
+        max_vertical_distance);
+    };
   std::size_t closest = plan_anchor_;
-  double closest_distance = distance(points[closest].pose.position, pose.pose.position);
+  auto closest_distance = rank(points[closest]);
   double searched = 0.0;
   for (auto i = plan_anchor_ + 1; i < points.size() && searched < 4.0; ++i) {
     searched += distance(points[i - 1].pose.position, points[i].pose.position);
-    const double candidate = distance(points[i].pose.position, pose.pose.position);
+    const auto candidate = rank(points[i]);
     if (candidate < closest_distance) {
       closest = i;
       closest_distance = candidate;
