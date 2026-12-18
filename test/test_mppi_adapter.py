@@ -25,14 +25,16 @@ from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py.point_cloud2 import create_cloud
 from std_msgs.msg import Bool, Header, Int32, String, UInt8
 from tf2_ros import StaticTransformBroadcaster
+import yaml
 
 
 class Adapter:
     """Publish deterministic robot inputs while spinning service and topic callbacks."""
 
-    def __init__(self, process):
+    def __init__(self, process, time_steps):
         """Create publishers, observers and a static robot transform."""
         self.process = process
+        self.time_steps = time_steps
         self.node = rclpy.create_node('mppi_adapter_integration')
         self.odom = self.node.create_publisher(
             Odometry, '/odometry_horizon', qos_profile_sensor_data)
@@ -169,8 +171,9 @@ class Adapter:
                 self.path is not None and not self.path.poses)
 
     def has_rollout(self):
-        """Check for motion with the complete 40-step MPPI rollout."""
-        return self.moving() and self.path is not None and len(self.path.poses) == 41
+        """Check for motion with the complete configured MPPI rollout."""
+        return (self.moving() and self.path is not None and
+                len(self.path.poses) == self.time_steps + 1)
 
 
 @contextmanager
@@ -178,9 +181,12 @@ def run_adapter(tmp_path, gait_switch=False):
     """Start the real executable in an isolated DDS domain."""
     os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
-    rclpy.init()
     executable = os.environ['MPPI_ADAPTER_EXECUTABLE']
     config = Path(__file__).resolve().parents[1] / 'config' / 'd1m_mppi.yaml'
+    with config.open() as config_file:
+        parameters = yaml.safe_load(config_file)['mppi_local_planner_node']['ros__parameters']
+    time_steps = parameters['FollowPath']['time_steps']
+    rclpy.init()
     log = tmp_path / 'adapter.log'
     with log.open('w') as output:
         process = subprocess.Popen(
@@ -190,7 +196,7 @@ def run_adapter(tmp_path, gait_switch=False):
             stdout=output, stderr=subprocess.STDOUT,
             env={**os.environ, 'ROS_LOG_DIR': str(tmp_path)},
         )
-        harness = Adapter(process)
+        harness = Adapter(process, time_steps)
         try:
             assert harness.wait(lambda: harness.state is not None), log.read_text()
             yield harness
