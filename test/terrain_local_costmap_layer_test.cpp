@@ -219,6 +219,16 @@ TEST_P(TerrainLocalCostmapLayerTest, ProjectsPendingObservationAndReusesStableGr
   EXPECT_FALSE(layer_->hasPendingObservation());
   EXPECT_EQ(layer_->projectedStamp(), stamp.nanoseconds());
 
+  const double origin_x = costmap_->getCostmap()->getOriginX();
+  costmap_->updateMap(0.75, 0.0, 0.0);
+  if (GetParam()) {
+    EXPECT_NE(costmap_->getCostmap()->getOriginX(), origin_x);
+  }
+  EXPECT_DOUBLE_EQ(layer_->getOriginX(), costmap_->getCostmap()->getOriginX());
+  EXPECT_FALSE(layer_->hasPendingObservation());
+  EXPECT_EQ(layer_->projectedStamp(), stamp.nanoseconds());
+  EXPECT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
+
   auto next_cloud = makeCloud("map", {{2.0f, 0.0f, 2.0f, 0.0f}});
   next_cloud->header.stamp = stamp + rclcpp::Duration(0, 1);
   layer_->receiveCloud(next_cloud);

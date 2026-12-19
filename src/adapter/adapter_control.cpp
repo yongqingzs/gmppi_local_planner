@@ -42,15 +42,7 @@ void AdapterNode::tick()
   }
 
   auto * map = costmap_->getCostmap();
-  bool needs_costmap_update;
-  {
-    // Read layer currentness under the master mutex. updateMap() acquires it itself.
-    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
-    needs_costmap_update = !costmap_->isCurrent() || terrain_layer_->hasPendingObservation();
-  }
-  if (needs_costmap_update) {
-    costmap_->updateMap();
-  }
+  costmap_->updateMap();
 
   {
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());

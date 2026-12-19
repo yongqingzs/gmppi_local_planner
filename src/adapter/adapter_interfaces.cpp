@@ -20,6 +20,30 @@ namespace mppi_local_planner::adapter
 namespace
 {
 constexpr std::string_view prefix = "local_costmap.";
+
+class SynchronousCostmap2DROS : public nav2_costmap_2d::Costmap2DROS
+{
+public:
+  using nav2_costmap_2d::Costmap2DROS::Costmap2DROS;
+
+protected:
+  nav2_util::CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override
+  {
+    const bool synchronous = get_parameter("update_frequency").as_double() == 0.0;
+    if (synchronous) {
+      // Release start()'s wait so plugins and publishers activate before the first update.
+      initialized_ = true;
+    }
+    const auto result = nav2_costmap_2d::Costmap2DROS::on_activate(state);
+    if (synchronous) {
+      initialized_ = false;
+      if (result == nav2_util::CallbackReturn::SUCCESS) {
+        updateMap();
+      }
+    }
+    return result;
+  }
+};
 }  // namespace
 
 AdapterNode::AdapterNode()
@@ -103,7 +127,7 @@ AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::St
       rclcpp::Parameter("rolling_window", true),
       rclcpp::Parameter("width", 8), rclcpp::Parameter("height", 8),
       rclcpp::Parameter("resolution", 0.1),
-      rclcpp::Parameter("update_frequency", frequency_),
+      rclcpp::Parameter("update_frequency", 0.0),
       rclcpp::Parameter("footprint",
         "[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]"),
       rclcpp::Parameter("footprint_padding", 0.0),
@@ -119,7 +143,7 @@ AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::St
           value);
     }
   }
-  costmap_ = std::make_shared<nav2_costmap_2d::Costmap2DROS>(options);
+  costmap_ = std::make_shared<SynchronousCostmap2DROS>(options);
   costmap_thread_ = std::make_unique<nav2_util::NodeThread>(costmap_);
   if (costmap_->configure().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
     return CallbackReturn::FAILURE;

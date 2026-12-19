@@ -38,7 +38,7 @@ mppi_local_planner_node:
       width: 8
       height: 8
       resolution: 0.05
-      update_frequency: 10.0
+      update_frequency: 0.0
       publish_frequency: 5.0
       footprint: '[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]'
       # Allow one costmap cell for obstacle boundaries between terrain samples.
@@ -93,8 +93,8 @@ mppi_local_planner_node:
         critical_cost: 250.0
         collision_cost: 1000000.0
         terrain_cost_weight: 4.0
-        clearance_margin: 0.61
-        clearance_weight: 5.0
+        clearance_margin: 0.9
+        clearance_weight: 7.0
         stair_clearance_scale: 0.25
         near_goal_distance: 0.5
       PathFollowCritic:

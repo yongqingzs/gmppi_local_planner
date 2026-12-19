@@ -223,6 +223,10 @@ def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel'):
         harness = Adapter(process, time_steps, rotated_pose=output_mode == 'path')
         try:
             assert harness.wait(lambda: harness.state is not None), log.read_text()
+            frequency = harness.call(
+                GetParameters, '/mppi_local_planner_node/local_costmap/get_parameters',
+                GetParameters.Request(names=['update_frequency']))
+            assert frequency.values[0].double_value == 0.0
             yield harness
         finally:
             harness.node.destroy_node()
