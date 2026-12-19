@@ -262,6 +262,7 @@ protected:
   NoiseGenerator noise_generator_;
 
   models::OptimizerSettings settings_;
+  models::SamplingStd configured_sampling_std_{};
   size_t fallback_count_{0};
 
   models::State state_;

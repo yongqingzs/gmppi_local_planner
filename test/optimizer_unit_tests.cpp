@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -158,6 +159,11 @@ public:
     return settings_.constraints;
   }
 
+  models::SamplingStd getSamplingStd() const
+  {
+    return settings_.sampling_std;
+  }
+
   void applyControlSequenceConstraintsWrapper()
   {
     return applyControlSequenceConstraints();
@@ -250,6 +256,11 @@ TEST(OptimizerTests, BasicInitializedFunctions)
   costmap_ros->on_configure(lstate);
   optimizer_tester.initialize(node, "mppic", costmap_ros, &param_handler);
 
+  const auto sampling_std = optimizer_tester.getSamplingStd();
+  EXPECT_FLOAT_EQ(sampling_std.vx, 0.2f);
+  EXPECT_FLOAT_EQ(sampling_std.vy, 0.2f);
+  EXPECT_FLOAT_EQ(sampling_std.wz, 0.4f);
+
   // Test value of ax_min, ay_min it should be negative
   auto & constraints = optimizer_tester.getControlConstraints();
   EXPECT_EQ(constraints.ax_min, -3.0);
@@ -273,6 +284,46 @@ TEST(OptimizerTests, BasicInitializedFunctions)
 
   optimizer_tester.reset();
   optimizer_tester.shutdown();
+}
+
+TEST(OptimizerTests, DerivesNegativeSamplingStdFromVelocityLimits)
+{
+  for (const auto & model : {"Omni", "DiffDrive"}) {
+    SCOPED_TRACE(model);
+    auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("my_node");
+    auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+      "dummy_costmap", "", "dummy_costmap", true);
+    node->declare_parameter("controller_frequency", 20.0);
+    node->declare_parameter("mppic.batch_size", 5);
+    node->declare_parameter("mppic.motion_model", std::string(model));
+    node->declare_parameter("mppic.vx_max", 2.0);
+    node->declare_parameter("mppic.vx_min", -0.5);
+    node->declare_parameter("mppic.vy_max", 0.4);
+    node->declare_parameter("mppic.wz_max", 1.5);
+    node->declare_parameter("mppic.vx_std", -1.0);
+    node->declare_parameter("mppic.vy_std", -1.0);
+    node->declare_parameter("mppic.wz_std", -1.0);
+    ParametersHandler param_handler(node);
+    OptimizerTester optimizer;
+    optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+    const auto sampling_std = optimizer.getSamplingStd();
+    EXPECT_FLOAT_EQ(sampling_std.vx, 0.7f);
+    EXPECT_FLOAT_EQ(sampling_std.vy, std::string_view(model) == "Omni" ? 0.2f : 0.0f);
+    EXPECT_FLOAT_EQ(sampling_std.wz, 1.05f);
+
+    param_handler.start();
+    EXPECT_TRUE(node->set_parameters_atomically({
+      rclcpp::Parameter("mppic.vx_max", 0.2),
+      rclcpp::Parameter("mppic.vx_min", 0.0),
+      rclcpp::Parameter("mppic.vy_max", 0.0),
+      rclcpp::Parameter("mppic.wz_std", 0.3)}).successful);
+    const auto updated_std = optimizer.getSamplingStd();
+    EXPECT_FLOAT_EQ(updated_std.vx, 0.14f);
+    EXPECT_FLOAT_EQ(updated_std.vy, 0.0f);
+    EXPECT_FLOAT_EQ(updated_std.wz, 0.3f);
+    optimizer.shutdown();
+  }
 }
 
 TEST(OptimizerTests, TestOptimizerMotionModels)

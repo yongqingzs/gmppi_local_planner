@@ -48,6 +48,11 @@ public:
     return getMaxCostmapDist();
   }
 
+  double getMaxRobotPoseSearchDist() const
+  {
+    return max_robot_pose_search_dist_;
+  }
+
   std::pair<nav_msgs::msg::Path, PathIterator>
   getGlobalPlanConsideringBoundsInCostmapFrameWrapper(const geometry_msgs::msg::PoseStamped & pose)
   {
@@ -100,6 +105,28 @@ TEST(PathHandlerTests, GetAndPrunePath)
   handler.pruneGlobalPlanWrapper(rtn_path, it);
   auto rtn2_path = handler.getPath();
   EXPECT_EQ(rtn2_path.poses.size(), 6u);
+}
+
+TEST(PathHandlerTests, DerivesNegativePoseSearchDistanceFromRollout)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("my_node");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  node->declare_parameter("FollowPath.vx_max", 2.0);
+  node->declare_parameter("FollowPath.time_steps", 10);
+  node->declare_parameter("FollowPath.model_dt", 0.125);
+  node->declare_parameter("FollowPath.max_robot_pose_search_dist", -1.0);
+  rclcpp_lifecycle::State state;
+  costmap_ros->on_configure(state);
+  ParametersHandler param_handler(node);
+  PathHandlerWrapper handler;
+  handler.initialize(node, "FollowPath", costmap_ros, costmap_ros->getTfBuffer(), &param_handler);
+  EXPECT_DOUBLE_EQ(handler.getMaxRobotPoseSearchDist(), 3.0);
+
+  param_handler.start();
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.max_robot_pose_search_dist", 4.0)).successful);
+  EXPECT_DOUBLE_EQ(handler.getMaxRobotPoseSearchDist(), 4.0);
 }
 
 TEST(PathHandlerTests, TestBounds)

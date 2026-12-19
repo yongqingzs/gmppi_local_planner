@@ -34,7 +34,21 @@ void PathHandler::initialize(
   parameters_handler_ = param_handler;
 
   auto getParam = parameters_handler_->getParamGetter(name_);
-  getParam(max_robot_pose_search_dist_, "max_robot_pose_search_dist", getMaxCostmapDist());
+  double search_dist;
+  getParam(search_dist, "max_robot_pose_search_dist", getMaxCostmapDist(), ParameterType::Static);
+  float vx_max, model_dt;
+  int time_steps;
+  getParam(vx_max, "vx_max", 0.5f, ParameterType::Static);
+  getParam(time_steps, "time_steps", 56, ParameterType::Static);
+  getParam(model_dt, "model_dt", 0.05f, ParameterType::Static);
+  const float horizon_search_dist = vx_max * time_steps * model_dt + 0.5f;
+  max_robot_pose_search_dist_ = search_dist < 0.0 ? horizon_search_dist : search_dist;
+  parameters_handler_->addDynamicParamCallback(
+    name_ + ".max_robot_pose_search_dist",
+    [this, horizon_search_dist](const rclcpp::Parameter & param) {
+      const double distance = param.as_double();
+      max_robot_pose_search_dist_ = distance < 0.0 ? horizon_search_dist : distance;
+    });
   getParam(max_vertical_distance_, "max_vertical_distance", 1.2);
   getParam(prune_distance_, "prune_distance", 1.5);
   getParam(transform_tolerance_, "transform_tolerance", 0.1);

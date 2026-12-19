@@ -113,9 +113,12 @@ void NoiseGenerator::generateNoisedControls()
     {s.batch_size, s.time_steps}, 0.0f,
     s.sampling_std.wz);
   if (is_holonomic_) {
-    xt::noalias(noises_vy_) = xt::random::randn<float>(
-      {s.batch_size, s.time_steps}, 0.0f,
-      s.sampling_std.vy);
+    if (s.sampling_std.vy > 0.0f) {
+      xt::noalias(noises_vy_) = xt::random::randn<float>(
+        {s.batch_size, s.time_steps}, 0.0f, s.sampling_std.vy);
+    } else {
+      xt::noalias(noises_vy_) = xt::zeros<float>({s.batch_size, s.time_steps});
+    }
   }
 }
 

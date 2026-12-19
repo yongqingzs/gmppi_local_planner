@@ -35,8 +35,8 @@ mppi_local_planner_node:
       global_frame: map
       robot_base_frame: horizon
       rolling_window: true
-      width: 8
-      height: 8
+      width: 12
+      height: 12
       resolution: 0.05
       update_frequency: 0.0
       publish_frequency: 5.0
@@ -50,20 +50,21 @@ mppi_local_planner_node:
         cost_traversability_threshold: 1.0
         min_rel_z: -1.0
         max_rel_z: 1.0
-        max_range: 4.0
+        max_range: 6.0
         observation_timeout: 0.4
     FollowPath:
       motion_model: D1MTurnFeasible
       iteration_count: 2
       batch_size: 900
       deterministic_straight_samples: 24
-      time_steps: 70
+      time_steps: 50
       model_dt: 0.05
       temperature: 0.12
       gamma: 0.03
-      vx_std: 0.6
-      vy_std: 0.12
-      wz_std: 0.84
+      # Negative standard deviations use the velocity limits below.
+      vx_std: -1.0
+      vy_std: -1.0
+      wz_std: -1.0
       regenerate_noises: true
       vx_max: 2.2
       vx_min: -0.25
@@ -74,7 +75,9 @@ mppi_local_planner_node:
       ay_max: 1.2
       ay_min: -1.2
       az_max: 2.5
-      prune_distance: 3.34
+      # Search for the nearest pose within the forward rollout distance plus 0.5 m.
+      max_robot_pose_search_dist: -1.0
+      prune_distance: 6.0
       max_vertical_distance: 1.2
       D1MTurnFeasible:
         lateral_zero_above_speed: 1.0
@@ -85,38 +88,30 @@ mppi_local_planner_node:
         stair_max_forward_speed: 1.0
         stair_max_lateral_speed: 0.5
         stair_max_yaw_rate: 1.0
-      critics: [ConstraintCritic, Terrain25DCritic, GoalCritic, GoalAngleCritic, PathAlignCritic,
-                PathFollowCritic, PathAngleCritic, PreferForwardCritic, TwirlingCritic]
+      critics: [Terrain25DCritic, RouteProgressCritic, TwirlingCritic]
       Terrain25DCritic:
         consider_footprint: true
+        trajectory_point_step: 1
         cost_weight: 3.0
         critical_cost: 250.0
         collision_cost: 1000000.0
         terrain_cost_weight: 4.0
         clearance_margin: 0.9
-        clearance_weight: 7.0
+        clearance_weight: 12.0
         stair_clearance_scale: 0.25
         near_goal_distance: 0.5
-      PathFollowCritic:
-        cost_weight: 16.0
-        offset_from_furthest: 30
-        threshold_to_consider: 1.4
-      PathAlignCritic:
-        cost_weight: 6.0
-        offset_from_furthest: 15
-        max_path_occupancy_ratio: 0.05
-        threshold_to_consider: 0.5
-      PathAngleCritic:
-        cost_weight: 2.5
-        offset_from_furthest: 10
-        threshold_to_consider: 0.5
-        mode: 0
-        max_angle_to_furthest: 0.785
-      PreferForwardCritic:
-        cost_weight: 18.0
-        threshold_to_consider: 0.5
+      RouteProgressCritic:
+        cost_weight: 50.0
+        # Non-positive lookahead uses the forward rollout distance.
+        lookahead_distance: -1.0
+        path_align_weight: 0.15
+        goal_approach_distance: 1.4
+        goal_angle_weight: 0.25
+        backward_penalty: 1.5
+        trajectory_point_step: 4
+        cost_power: 1
       TwirlingCritic:
-        cost_weight: 9.0
+        cost_weight: 3.0
 
 cmd_vel_guard:
   ros__parameters:

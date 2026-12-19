@@ -84,9 +84,9 @@ void Optimizer::getParams()
   getParam(s.base_constraints.ay_max, "ay_max", 3.0f);
   getParam(s.base_constraints.ay_min, "ay_min", -3.0f);
   getParam(s.base_constraints.az_max, "az_max", 3.5f);
-  getParam(s.sampling_std.vx, "vx_std", 0.2f);
-  getParam(s.sampling_std.vy, "vy_std", 0.2f);
-  getParam(s.sampling_std.wz, "wz_std", 0.4f);
+  getParam(configured_sampling_std_.vx, "vx_std", 0.2f);
+  getParam(configured_sampling_std_.vy, "vy_std", 0.2f);
+  getParam(configured_sampling_std_.wz, "wz_std", 0.4f);
   getParam(s.retry_attempt_limit, "retry_attempt_limit", 1);
   getParam(s.open_loop, "open_loop", false);
 
@@ -109,7 +109,26 @@ void Optimizer::getParams()
 
   s.constraints = s.base_constraints;
   setMotionModel(motion_model_name);
-  parameters_handler_->addPostCallback([this]() {reset();});
+
+  const auto update_sampling_std = [this]() {
+      auto & sampling_std = settings_.sampling_std;
+      const auto & limits = settings_.base_constraints;
+      sampling_std = configured_sampling_std_;
+      if (sampling_std.vx < 0.0f) {
+        sampling_std.vx = 0.28f * std::max(limits.vx_max - limits.vx_min, 0.5f);
+      }
+      if (sampling_std.vy < 0.0f) {
+        sampling_std.vy = isHolonomic() ? 0.5f * std::max(limits.vy, 0.0f) : 0.0f;
+      }
+      if (sampling_std.wz < 0.0f) {
+        sampling_std.wz = 0.7f * std::max(limits.wz, 0.5f);
+      }
+    };
+  update_sampling_std();
+  parameters_handler_->addPostCallback([this, update_sampling_std]() {
+      update_sampling_std();
+      reset();
+    });
 
   double controller_frequency;
   getParentParam(controller_frequency, "controller_frequency", 0.0, ParameterType::Static);
@@ -460,7 +479,7 @@ void Optimizer::updateControlSequence()
     s.gamma / powf(s.sampling_std.wz, 2) * xt::sum(
     xt::view(control_sequence_.wz, xt::newaxis(), xt::all()) * bounded_noises_wz, 1, immediate);
 
-  if (is_holo) {
+  if (is_holo && s.sampling_std.vy > 0.0f) {
     auto bounded_noises_vy = state_.cvy - control_sequence_.vy;
     xt::noalias(costs_) +=
       s.gamma / powf(s.sampling_std.vy, 2) * xt::sum(
