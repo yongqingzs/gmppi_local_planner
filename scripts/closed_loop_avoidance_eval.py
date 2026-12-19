@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Evaluate the installed MPPI planner in a closed-loop 2D obstacle course."""
+"""Evaluate installed local planners in a closed-loop 2D obstacle course."""
 
 import argparse
 from array import array
@@ -30,7 +30,7 @@ from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import PointCloud2, PointField
-from std_msgs.msg import Header, String
+from std_msgs.msg import Header, Int32, String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 
@@ -43,6 +43,18 @@ GRID = 0.1
 SENSOR_RANGE = 4.0
 CONTACT_EPSILON = 1e-12
 POINT = struct.Struct('<ffff')
+PLANNER_NAMES = {'mppi': 'mppi_local_planner', 'local_planner': 'local_planner'}
+PLANNER_COLORS = {'mppi': '#0072b2', 'local_planner': '#d55e00'}
+METRIC_COLUMNS = (
+    ('termination', 'Termination'),
+    ('elapsed_sim_s', 'Time (s)'),
+    ('mean_vx', 'Mean vx (m/s)'),
+    ('peak_vx', 'Peak vx (m/s)'),
+    ('mean_abs_wz', 'Mean |wz| (rad/s)'),
+    ('path_length_m', 'Path length (m)'),
+    ('min_clearance_m', 'Min. clearance (m)'),
+    ('mean_abs_lateral_err_m', 'Mean lateral error (m)'),
+)
 
 
 @dataclass(frozen=True)
@@ -207,6 +219,20 @@ class Result:
     error: str | None = None
     planner_log: str | None = None
     planner_exit_code: int | None = None
+    mean_vx: float = 0.0
+    peak_vx: float = 0.0
+    mean_abs_wz: float = 0.0
+    path_length_m: float = 0.0
+    mean_abs_lateral_err_m: float = 0.0
+
+
+@dataclass(frozen=True)
+class Sample:
+    elapsed: float
+    x: float
+    y: float
+    vx: float
+    wz: float
 
 
 def orientation(yaw):
@@ -257,10 +283,11 @@ def terrain_cloud(stamp, robot, obstacles, fields, grid):
 
 
 class Simulation:
-    def __init__(self, node, executor, process, scenario):
+    def __init__(self, node, executor, processes, scenario, planner):
         self.node = node
         self.executor = executor
-        self.process = process
+        self.processes = processes
+        self.planner = planner
         self.scenario = scenario
         self.robot = Robot(*scenario.route[0], scenario.yaw0)
         self.plan = make_plan(scenario.route)
@@ -274,6 +301,11 @@ class Simulation:
         self.clock_pub = node.create_publisher(Clock, '/clock', sensor)
         self.odom_pub = node.create_publisher(Odometry, '/odometry_horizon', sensor)
         self.health_pub = node.create_publisher(DiagnosticArray, '/localization_health', 1)
+        self.gait_pub = None
+        command_topic = '/cmd_vel_nav'
+        if planner == 'local_planner':
+            self.gait_pub = node.create_publisher(Int32, '/robot_gait_state', 1)
+            command_topic = '/cmd_vel'
         self.plan_pub = node.create_publisher(NavPath, '/plan', latched)
         self.terrain_pub = node.create_publisher(PointCloud2, '/terrain_map', sensor)
         self.tf = TransformBroadcaster(node)
@@ -284,7 +316,7 @@ class Simulation:
             transform.transform.rotation.w = 1.0
             transforms.append(transform)
         self.tf_static.sendTransform(transforms)
-        node.create_subscription(Twist, '/cmd_vel_nav', self.on_command, 1)
+        node.create_subscription(Twist, command_topic, self.on_command, 1)
         node.create_subscription(String, '/navigation/obstacle_policy_state',
                                  self.on_activation, latched)
         self.fields = [
@@ -304,6 +336,7 @@ class Simulation:
 
     def publish_tick(self, elapsed, integrate=False, publish_plan=False):
         self.sequence += 1
+        previous_stamp = self.stamp
         seconds, nanos = divmod(self.sequence * STEP_NS, NS_PER_SECOND)
         self.stamp = Time(sec=seconds, nanosec=nanos)
         self.clock_pub.publish(Clock(clock=self.stamp))
@@ -326,7 +359,13 @@ class Simulation:
                 'state_id': '1',
             }.items()
         ])
-        self.health_pub.publish(DiagnosticArray(header=header, status=[health]))
+        health_header = header
+        if self.gait_pub is not None:
+            # The guard can receive health before the current /clock tick.
+            if self.sequence > 1:
+                health_header = Header(stamp=previous_stamp, frame_id=header.frame_id)
+            self.gait_pub.publish(Int32(data=0))
+        self.health_pub.publish(DiagnosticArray(header=health_header, status=[health]))
 
         odom = Odometry(header=header, child_frame_id='horizon')
         odom.pose.pose.position.x = float(robot.x)
@@ -344,8 +383,9 @@ class Simulation:
         return obstacles
 
     def check_process(self):
-        if self.process.poll() is not None:
-            raise RuntimeError(f'Planner exited with code {self.process.returncode}')
+        for process in self.processes:
+            if process.poll() is not None:
+                raise RuntimeError(process_exit_message(process, self.planner))
 
     def spin_until(self, deadline):
         while (remaining := deadline - time.monotonic()) > 0.0:
@@ -392,12 +432,14 @@ class Simulation:
         if not response.result.successful:
             raise RuntimeError(f'Obstacle policy rejected: {response.result.reason}')
 
-    def run(self, result):
+    def run(self, result, samples):
         self.configure()
         route = self.scenario.route
         robot = self.robot
         history = deque(maxlen=STUCK_STEPS + 1)
         sum_vx = 0.0
+        sum_abs_wz = 0.0
+        sum_lateral = 0.0
         next_step = time.monotonic()
 
         for step in range(round(self.scenario.max_time / DT) + 1):
@@ -409,11 +451,20 @@ class Simulation:
             next_step += DT
             elapsed = step * STEP_NS / NS_PER_SECOND
             obstacles = self.publish_tick(elapsed, integrate=step > 0, publish_plan=True)
+            position = (robot.x, robot.y)
+            lateral = min(point_segment_distance(position, a, b) for a, b in pairwise(route))
             if step:
                 sum_vx += robot.vx
-                result.avg_vx = sum_vx / step
+                sum_abs_wz += abs(robot.wz)
+                sum_lateral += lateral
+                result.mean_vx = result.avg_vx = sum_vx / step
+                result.peak_vx = max(result.peak_vx, robot.vx)
+                result.mean_abs_wz = sum_abs_wz / step
+                result.mean_abs_lateral_err_m = sum_lateral / step
+                result.path_length_m += math.dist(history[-1], position)
+            if samples is not None:
+                samples.append(Sample(elapsed, robot.x, robot.y, robot.vx, robot.wz))
 
-            position = (robot.x, robot.y)
             history.append(position)
             nearest = min(clearance(robot, obstacle) for obstacle in obstacles)
             result.min_clearance_m = (nearest if result.min_clearance_m is None
@@ -423,7 +474,6 @@ class Simulation:
             result.collision = nearest <= 0.0
             result.stuck = (elapsed > 2.0 and len(history) == history.maxlen
                             and math.dist(position, history[0]) < 0.10)
-            lateral = min(point_segment_distance(position, a, b) for a, b in pairwise(route))
             result.max_lateral_deviation_m = max(result.max_lateral_deviation_m, lateral)
             result.max_abs_wz = max(result.max_abs_wz, abs(robot.wz))
             if result.collision or result.stuck or result.goal_reached:
@@ -443,11 +493,16 @@ def stop_process(process):
             process.wait()
 
 
-def evaluate(name, command, domain_id, log_dir):
+def process_exit_message(process, planner):
+    executable = 'Planner' if planner == 'mppi' else Path(process.args[0]).name
+    return f'{executable} exited with code {process.returncode}'
+
+
+def evaluate(name, command, domain_id, log_dir, planner='mppi', samples=None):
     result = Result(name, domain_id)
     os.environ['ROS_DOMAIN_ID'] = str(domain_id)
     context = Context()
-    process = None
+    processes = []
     try:
         with ExitStack() as stack:
             output = subprocess.DEVNULL
@@ -455,8 +510,11 @@ def evaluate(name, command, domain_id, log_dir):
                 path = log_dir / f'{name}.log'
                 output = stack.enter_context(path.open('w'))
                 result.planner_log = str(path)
-            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
-            stack.callback(stop_process, process)
+            commands = (command,) if planner == 'mppi' else command
+            for node_command in commands:
+                process = subprocess.Popen(node_command, stdout=output, stderr=subprocess.STDOUT)
+                stack.callback(stop_process, process)
+                processes.append(process)
             rclpy.init(args=[], context=context)
             stack.callback(context.try_shutdown)
             node = rclpy.create_node('closed_loop_avoidance_eval', context=context)
@@ -464,23 +522,228 @@ def evaluate(name, command, domain_id, log_dir):
             executor = SingleThreadedExecutor(context=context)
             stack.callback(executor.shutdown)
             executor.add_node(node)
-            Simulation(node, executor, process, SCENARIOS[name]).run(result)
+            simulation = Simulation(node, executor, processes, SCENARIOS[name], planner)
+            simulation.run(result, samples)
     except Exception as error:
         result.error = str(error)
         result.termination = 'error'
         result.passed = False
-    if process is not None:
-        result.planner_exit_code = process.returncode
-        if process.returncode != 0 and result.error is None:
-            result.error = f'Planner exited with code {process.returncode}'
-            result.termination = 'error'
-            result.passed = False
+    if processes:
+        result.planner_exit_code = processes[0].returncode
+        for process in processes:
+            if process.returncode != 0 and result.error is None:
+                result.error = process_exit_message(process, planner)
+                result.termination = 'error'
+                result.passed = False
     return asdict(result)
+
+
+def obstacle_outlines(scenario):
+    for box in scenario.boxes:
+        polygon = corners(box.x, box.y, box.width / 2, box.height / 2)
+        yield (*polygon, polygon[0]), 'Static obstacle'
+    if scenario.crossing:
+        for elapsed in (0, 4, 8):
+            circle, = scenario.obstacles(elapsed)
+            polygon = tuple(
+                (circle.x + circle.radius * math.cos(theta),
+                 circle.y + circle.radius * math.sin(theta))
+                for theta in (i * math.tau / 48 for i in range(49))
+            )
+            yield polygon, f'Crossing obstacle at {elapsed} s'
+
+
+def write_png(path, names, planners, samples):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    figure = Figure(figsize=(13, 3 * len(names) + 0.5), layout='constrained')
+    FigureCanvasAgg(figure)
+    grid = figure.add_gridspec(len(names) + 1, 2, height_ratios=[0.13, *([1] * len(names))])
+    figure.suptitle('Closed-loop planner comparison\nCrossing obstacle shown at 0, 4 and 8 s')
+    legend = figure.add_subplot(grid[0, :])
+    legend.set_axis_off()
+    handles = [
+        Line2D([], [], linestyle='--', color='#555555', label='Global plan'),
+        Patch(facecolor='#737373', alpha=0.4, label='Obstacle'),
+        *(Line2D([], [], color=PLANNER_COLORS[planner], label=PLANNER_NAMES[planner])
+          for planner in planners if any(samples[name, planner] for name in names)),
+    ]
+    legend.legend(handles=handles, loc='center', ncol=len(handles), frameon=False)
+    for row, name in enumerate(names, start=1):
+        map_ax = figure.add_subplot(grid[row, 0])
+        speed_ax = figure.add_subplot(grid[row, 1])
+        scenario = SCENARIOS[name]
+        for polygon, label in obstacle_outlines(scenario):
+            map_ax.fill(*zip(*polygon), color='#737373', alpha=0.4)
+            if scenario.crossing:
+                x, y = polygon[0]
+                map_ax.annotate(label.rsplit(' at ', 1)[-1], (x, y), fontsize=8)
+        map_ax.plot(*zip(*scenario.route), '--', color='#555555')
+        for planner in planners:
+            trace = samples[name, planner]
+            if trace:
+                color = PLANNER_COLORS[planner]
+                map_ax.plot([p.x for p in trace], [p.y for p in trace], color=color)
+                speed_ax.plot([p.elapsed for p in trace], [p.vx for p in trace], color=color)
+        map_ax.set(title=name.replace('_', ' '), xlabel='x (m)', ylabel='y (m)', aspect='equal')
+        speed_ax.set(xlabel='Simulation time (s)', ylabel='vx (m/s)')
+        speed_ax.grid(alpha=0.25)
+    figure.savefig(path, dpi=140)
+
+
+def scenario_figure(name, planners, samples):
+    from plotly import graph_objects as go
+    from plotly.subplots import make_subplots
+
+    figure = make_subplots(
+        rows=2, cols=2, specs=[[{'rowspan': 2}, {}], [None, {}]],
+        column_widths=[0.55, 0.45], shared_xaxes=True,
+    )
+    scenario = SCENARIOS[name]
+    for polygon, label in obstacle_outlines(scenario):
+        x, y = zip(*polygon)
+        figure.add_trace(go.Scatter(x=x, y=y, mode='lines', fill='toself', name=label,
+                                    line={'color': '#999999'}, showlegend=False), row=1, col=1)
+        if scenario.crossing:
+            figure.add_annotation(x=x[0], y=y[0], text=label.rsplit(' at ', 1)[-1],
+                                  showarrow=False, xanchor='left', row=1, col=1)
+    x, y = zip(*scenario.route)
+    figure.add_trace(go.Scatter(x=x, y=y, mode='lines', name='Global plan',
+                                line={'color': '#555555', 'dash': 'dash'}), row=1, col=1)
+    for planner in planners:
+        trace = samples[name, planner]
+        if trace:
+            style = {'mode': 'lines', 'name': PLANNER_NAMES[planner], 'legendgroup': planner,
+                     'line': {'color': PLANNER_COLORS[planner]}}
+            elapsed = [p.elapsed for p in trace]
+            hover = 'x %{x:.2f} m, y %{y:.2f} m, t %{customdata:.2f} s'
+            figure.add_trace(go.Scatter(x=[p.x for p in trace], y=[p.y for p in trace],
+                                        customdata=elapsed, hovertemplate=hover,
+                                        **style), row=1, col=1)
+            figure.add_trace(go.Scatter(x=elapsed, y=[p.vx for p in trace],
+                                        showlegend=False, **style), row=1, col=2)
+            figure.add_trace(go.Scatter(x=elapsed, y=[p.wz for p in trace],
+                                        showlegend=False, **style), row=2, col=2)
+    figure.update_xaxes(title_text='x (m)', constrain='domain', row=1, col=1)
+    figure.update_yaxes(title_text='y (m)', scaleanchor='x', row=1, col=1)
+    figure.update_yaxes(title_text='vx (m/s)', row=1, col=2)
+    figure.update_yaxes(title_text='wz (rad/s)', row=2, col=2)
+    figure.update_xaxes(title_text='Simulation time (s)', row=2, col=2)
+    figure.update_layout(template='plotly_white', height=540,
+                         legend={'orientation': 'h', 'y': 1.08}, margin={'t': 45})
+    return figure
+
+
+def comparison_table(name, results):
+    from html import escape
+
+    headings = ('Planner', *(label for _, label in METRIC_COLUMNS))
+    header = ''.join(f'<th scope="col">{escape(label)}</th>' for label in headings)
+    rows = []
+    for result in results:
+        if result['scenario'] != name:
+            continue
+        planner = PLANNER_NAMES[result.get('planner', 'mppi')]
+        cells = [f'<th scope="row">{planner}</th>']
+        for key, _ in METRIC_COLUMNS:
+            value = result[key]
+            display = f'{value:.6f}' if isinstance(value, float) else str(value or '—')
+            cells.append(f'<td>{escape(display)}</td>')
+        rows.append('<tr>' + ''.join(cells) + '</tr>')
+    return (f'<table id="table-{name}" hidden><thead><tr>{header}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
+
+def write_html(path, names, planners, results, samples):
+    from plotly.offline import get_plotlyjs
+
+    options = '\n'.join(
+        f'<option value="{name}">{name.replace("_", " ")}</option>' for name in names
+    )
+    figures = '\n'.join(
+        f'<script type="application/json" id="figure-{name}">'
+        f'{scenario_figure(name, planners, samples).to_json()}</script>' for name in names
+    )
+    tables = '\n'.join(comparison_table(name, results) for name in names)
+    path.write_text(f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Closed-loop planner comparison</title>
+<style>
+body {{font: 15px system-ui, sans-serif; margin: 2rem; color: #262626;}}
+select {{font: inherit; margin-left: .5rem;}}
+.metrics {{overflow-x: auto;}}
+table {{border-collapse: collapse; font-variant-numeric: tabular-nums;}}
+th, td {{padding: .55rem .75rem; border-bottom: 1px solid #ddd; text-align: left;}}
+</style>
+<h1>Closed-loop planner comparison</h1>
+<label for="scenario">Scenario</label><select id="scenario">{options}</select>
+<div id="chart" aria-label="Driven trajectories, forward speed, and yaw rate"></div>
+<div class="metrics">{tables}</div>
+{figures}
+<script>{get_plotlyjs()}</script>
+<script>
+const selector = document.getElementById('scenario');
+function showScenario() {{
+    const name = selector.value;
+    const figure = JSON.parse(document.getElementById('figure-' + name).textContent);
+    Plotly.react('chart', figure.data, figure.layout, {{responsive: true}});
+    document.querySelectorAll('.metrics table').forEach(table => {{
+        table.hidden = table.id !== 'table-' + name;
+    }});
+}}
+selector.addEventListener('change', showScenario);
+showScenario();
+</script>
+</html>
+""", encoding='utf-8')
+
+
+def write_plots(directory, names, planners, results, samples):
+    directory.mkdir(parents=True, exist_ok=True)
+    write_png(directory / 'closed_loop_comparison.png', names, planners, samples)
+    write_html(directory / 'closed_loop_comparison.html', names, planners, results, samples)
+
+
+def planner_command(planner, args):
+    package = PLANNER_NAMES[planner]
+    prefix = Path(get_package_prefix(package))
+    lib = prefix / 'lib' / package
+    share = prefix / 'share' / package
+    if planner == 'mppi':
+        config = args.config or share / 'config' / 'd1m_mppi.yaml'
+        if not config.is_file():
+            raise FileNotFoundError(f'Parameter file missing: {config}')
+        return [
+            str(lib / 'mppi_local_planner_node'), '--ros-args', '--params-file', str(config),
+            '-p', 'output_mode:=cmd_vel', '-p', 'use_sim_time:=true',
+            '-p', 'local_costmap.always_send_full_costmap:=true',
+        ]
+
+    config = share / 'config' / args.local_planner_config
+    safety = share / 'config' / 'navigation_safety.yaml'
+    for path in (config, safety):
+        if not path.is_file():
+            raise FileNotFoundError(f'Parameter file missing: {path}')
+    params = ['--params-file', str(config), '-p', 'use_sim_time:=true']
+    return [
+        [str(lib / 'localPlanner'), '--ros-args', *params, '-p', f'pathFolder:={share / "paths"}'],
+        [str(lib / 'pathFollower'), '--ros-args', *params],
+        [str(lib / 'cmd_vel_guard'), '--ros-args', '--params-file', str(safety), *params],
+    ]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--planner', choices=(*PLANNER_NAMES, 'both'), default='mppi')
     parser.add_argument('--config', type=Path, help='override the installed D1M parameter file')
+    parser.add_argument('--local-planner-config', type=Path, default=Path('d1m.yaml'),
+                        help='local_planner parameter filename in the installed config directory')
+    parser.add_argument('--plot-dir', type=Path, help='write PNG and interactive HTML reports')
     parser.add_argument('--scenarios', nargs='+', default=['all'],
                         help='all, or space- or comma-separated names: ' + ', '.join(SCENARIOS))
     parser.add_argument('--log-dir', type=Path,
@@ -494,31 +757,32 @@ def main():
 
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
     os.environ.pop('ROS_STATIC_PEERS', None)
+    planners = tuple(PLANNER_NAMES) if args.planner == 'both' else (args.planner,)
     results = []
-    summary = {'total': len(names), 'passed': 0, 'scenarios': results}
+    samples = {}
+    summary = {'total': len(names) * len(planners), 'passed': 0, 'scenarios': results}
     try:
-        package = 'mppi_local_planner'
-        prefix = Path(get_package_prefix(package))
-        executable = prefix / 'lib' / package / 'mppi_local_planner_node'
-        config = args.config or prefix / 'share' / package / 'config' / 'd1m_mppi.yaml'
-        if not config.is_file():
-            raise FileNotFoundError(f'Parameter file missing: {config}')
-        log_dir = args.log_dir.resolve() if args.log_dir else None
-        if log_dir is not None:
-            log_dir.mkdir(parents=True, exist_ok=True)
-        command = [
-            str(executable), '--ros-args', '--params-file', str(config),
-            '-p', 'output_mode:=cmd_vel', '-p', 'use_sim_time:=true',
-            '-p', 'local_costmap.always_send_full_costmap:=true',
-        ]
-        domains = random.SystemRandom().sample(range(100, 230), len(names))
-        for name, domain in zip(names, domains):
-            results.append(evaluate(name, command, domain, log_dir))
-    except (LookupError, OSError) as error:
+        commands = {planner: planner_command(planner, args) for planner in planners}
+        domains = iter(random.SystemRandom().sample(range(100, 230), summary['total']))
+        for planner, command in commands.items():
+            log_dir = args.log_dir.resolve() if args.log_dir else None
+            if log_dir is not None:
+                if args.planner == 'both':
+                    log_dir /= planner
+                log_dir.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                trace = samples.setdefault((name, planner), []) if args.plot_dir else None
+                result = evaluate(name, command, next(domains), log_dir, planner, trace)
+                if args.planner != 'mppi':
+                    result['planner'] = planner
+                results.append(result)
+        if args.plot_dir:
+            write_plots(args.plot_dir, names, planners, results, samples)
+    except (ImportError, LookupError, OSError) as error:
         summary['error'] = str(error)
     summary['passed'] = sum(result['passed'] for result in results)
     print(json.dumps(summary, indent=2, allow_nan=False))
-    return 0 if summary['passed'] == summary['total'] else 1
+    return 0 if 'error' not in summary and summary['passed'] == summary['total'] else 1
 
 
 if __name__ == '__main__':
