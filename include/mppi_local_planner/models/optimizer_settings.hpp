@@ -34,6 +34,7 @@ struct OptimizerSettings
   float temperature{0.0f};
   float gamma{0.0f};
   unsigned int batch_size{0u};
+  int deterministic_straight_samples{0};
   unsigned int time_steps{0u};
   unsigned int iteration_count{0u};
   bool shift_control_sequence{false};

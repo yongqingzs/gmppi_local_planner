@@ -14,6 +14,7 @@
 
 #include "mppi_local_planner/optimizer.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -70,6 +71,7 @@ void Optimizer::getParams()
   getParam(s.model_dt, "model_dt", 0.05f);
   getParam(s.time_steps, "time_steps", 56);
   getParam(s.batch_size, "batch_size", 1000);
+  getParam(s.deterministic_straight_samples, "deterministic_straight_samples", 0);
   getParam(s.iteration_count, "iteration_count", 1);
   getParam(s.temperature, "temperature", 0.3f);
   getParam(s.gamma, "gamma", 0.015f);
@@ -274,6 +276,24 @@ void Optimizer::generateNoisedTrajectories()
 {
   noise_generator_.setNoisedControls(state_, control_sequence_);
   noise_generator_.generateNextNoises();
+
+  // Give straight-line progress a range of speeds to compete with noisy turns.
+  const auto & s = settings_;
+  if (s.deterministic_straight_samples > 0 && s.batch_size > 1) {
+    const auto count = std::min(
+      static_cast<unsigned int>(s.deterministic_straight_samples), s.batch_size - 1);
+    const float high_speed = s.constraints.vx_max;
+    const float low_speed = std::clamp(0.4f * high_speed, s.constraints.vx_min, high_speed);
+    for (unsigned int i = 0; i < count; ++i) {
+      const float fraction = count == 1 ? 1.0f : static_cast<float>(i) / (count - 1);
+      const float speed = high_speed - (1.0f - fraction) * (high_speed - low_speed);
+      const auto row = s.batch_size - count + i;
+      xt::view(state_.cvx, row, xt::all()) = speed;
+      xt::view(state_.cvy, row, xt::all()) = 0.0f;
+      xt::view(state_.cwz, row, xt::all()) = 0.0f;
+    }
+  }
+
   updateStateVelocities(state_);
   integrateStateVelocities(generated_trajectories_, state_);
 }

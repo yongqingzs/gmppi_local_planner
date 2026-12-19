@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <chrono>
+#include <cmath>
 #include <thread>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
@@ -164,6 +166,11 @@ public:
   models::ControlSequence & grabControlSequence()
   {
     return control_sequence_;
+  }
+
+  const models::State & getState() const
+  {
+    return state_;
   }
 
   void testupdateStateVels()
@@ -529,6 +536,81 @@ TEST(OptimizerTests, applyControlSequenceConstraintsTests)
   EXPECT_EQ(sequence.vx, -1.0 * xt::ones<float>({50}));
   EXPECT_EQ(sequence.vy, -0.75 * xt::ones<float>({50}));
   EXPECT_EQ(sequence.wz, -2.0 * xt::ones<float>({50}));
+}
+
+TEST(OptimizerTests, DeterministicStraightSamples)
+{
+  constexpr int batch_size = 96;
+  constexpr int straight_samples = 24;
+  constexpr int time_steps = 68;
+  constexpr int straightaway_steps = 40;
+  constexpr double dt = 0.05;
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("straight_samples_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.batch_size", batch_size);
+  node->declare_parameter("mppic.time_steps", time_steps);
+  node->declare_parameter("mppic.deterministic_straight_samples", straight_samples);
+  node->declare_parameter("mppic.motion_model", std::string("D1MTurnFeasible"));
+  node->declare_parameter("mppic.vx_max", 2.2);
+  node->declare_parameter("mppic.vx_std", 0.6);
+  node->declare_parameter("mppic.vy_std", 0.12);
+  node->declare_parameter("mppic.wz_std", 0.8);
+  node->declare_parameter("mppic.temperature", 0.12);
+  node->declare_parameter(
+    "mppic.critics", std::vector<std::string>{"PathFollowCritic", "TwirlingCritic"});
+  node->declare_parameter("mppic.PathFollowCritic.cost_weight", 18.0);
+  node->declare_parameter("mppic.TwirlingCritic.cost_weight", 6.0);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler(node);
+  rclcpp_lifecycle::State lstate;
+  costmap_ros->on_configure(lstate);
+  OptimizerTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  nav_msgs::msg::Path path;
+  for (int i = 0; i <= 80; ++i) {
+    auto point = pose;
+    point.pose.position.x = i * 0.1;
+    path.poses.push_back(point);
+  }
+  const auto & goal = path.poses.back().pose;
+  speed = optimizer.evalControl(pose, speed, path, goal, nullptr).twist;
+
+  const auto & state = optimizer.getState();
+  const auto & trajectories = optimizer.getGeneratedTrajectories();
+  constexpr int first_straight = batch_size - straight_samples;
+  EXPECT_GT(xt::sum(xt::abs(xt::view(state.cwz, first_straight - 1, xt::all())))(), 0.0f);
+  for (int row = first_straight; row < batch_size; ++row) {
+    for (int step = 0; step < time_steps; ++step) {
+      EXPECT_EQ(state.cvy(row, step), 0.0f);
+      EXPECT_EQ(state.cwz(row, step), 0.0f);
+      EXPECT_EQ(trajectories.y(row, step), 0.0f);
+      EXPECT_EQ(trajectories.yaws(row, step), 0.0f);
+    }
+    const float fraction = static_cast<float>(row - first_straight) / (straight_samples - 1);
+    EXPECT_NEAR(state.cvx(row, time_steps - 1), 2.2f * (0.4f + 0.6f * fraction), 1e-6);
+  }
+
+  double yaw = 0.0;
+  double sum_abs_wz = 0.0;
+  for (int step = 0; step < straightaway_steps; ++step) {
+    sum_abs_wz += std::abs(speed.angular.z);
+    pose.pose.position.x += dt * (speed.linear.x * std::cos(yaw) - speed.linear.y * std::sin(yaw));
+    pose.pose.position.y += dt * (speed.linear.x * std::sin(yaw) + speed.linear.y * std::cos(yaw));
+    EXPECT_NEAR(pose.pose.position.y, 0.0, 0.05);
+    yaw += dt * speed.angular.z;
+    pose.pose.orientation.z = std::sin(yaw / 2.0);
+    pose.pose.orientation.w = std::cos(yaw / 2.0);
+    speed = optimizer.evalControl(pose, speed, path, goal, nullptr).twist;
+  }
+  EXPECT_LT(sum_abs_wz / straightaway_steps, 0.05);
+  EXPECT_GT(pose.pose.position.x, 1.0);
 }
 
 TEST(OptimizerTests, updateStateVelocitiesTests)
