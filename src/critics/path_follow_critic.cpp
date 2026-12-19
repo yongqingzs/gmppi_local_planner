@@ -14,8 +14,9 @@
 
 #include "mppi_local_planner/critics/path_follow_critic.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <xtensor/xmath.hpp>
-#include <xtensor/xsort.hpp>
 
 namespace mppi_local_planner::critics
 {
@@ -28,6 +29,7 @@ void PathFollowCritic::initialize()
     threshold_to_consider_,
     "threshold_to_consider", 1.4f);
   getParam(offset_from_furthest_, "offset_from_furthest", 6);
+  getParam(lookahead_distance_, "lookahead_distance", 0.0f);
   getParam(power_, "cost_power", 1);
   getParam(weight_, "cost_weight", 5.0f);
 }
@@ -42,23 +44,34 @@ void PathFollowCritic::score(CriticData & data)
 
   utils::setPathFurthestPointIfNotSet(data);
   utils::setPathCostsIfNotSet(data, costmap_ros_);
-  const size_t path_size = data.path.x.shape(0) - 1;
+  const size_t last_idx = data.path.x.shape(0) - 1;
+  const size_t furthest_idx = *data.furthest_reached_path_point;
 
-  auto offseted_idx = std::min(
-    *data.furthest_reached_path_point + offset_from_furthest_, path_size);
-
-  // Drive to the first valid path point, in case of dynamic obstacles on path
-  // we want to drive past it, not through it
-  bool valid = false;
-  while (!valid && offseted_idx < path_size - 1) {
-    valid = (*data.path_pts_valid)[offseted_idx];
-    if (!valid) {
-      offseted_idx++;
+  size_t target_idx;
+  size_t validity_end;
+  if (lookahead_distance_ > 0.0f) {
+    target_idx = furthest_idx;
+    float distance = 0.0f;
+    while (target_idx < last_idx && distance < lookahead_distance_) {
+      distance += std::hypot(
+        data.path.x(target_idx + 1) - data.path.x(target_idx),
+        data.path.y(target_idx + 1) - data.path.y(target_idx));
+      ++target_idx;
     }
+    validity_end = last_idx;
+  } else {
+    target_idx = std::min(furthest_idx + offset_from_furthest_, last_idx);
+    // The index-based mode stops checking at the penultimate pose.
+    validity_end = last_idx - 1;
   }
 
-  const auto path_x = data.path.x(offseted_idx);
-  const auto path_y = data.path.y(offseted_idx);
+  // Pass blocked points. The final pose has no entry in the path validity cache.
+  while (target_idx < validity_end && !(*data.path_pts_valid)[target_idx]) {
+    ++target_idx;
+  }
+
+  const auto path_x = data.path.x(target_idx);
+  const auto path_y = data.path.y(target_idx);
 
   const auto last_x = xt::view(data.trajectories.x, xt::all(), -1);
   const auto last_y = xt::view(data.trajectories.y, xt::all(), -1);

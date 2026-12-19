@@ -94,6 +94,7 @@ add_library(mppi_local_planner_critics SHARED
   src/critics/obstacles_critic.cpp
   src/critics/cost_critic.cpp
   src/critics/terrain_25d_critic.cpp
+  src/critics/route_progress_critic.cpp
   src/critics/goal_critic.cpp
   src/critics/goal_angle_critic.cpp
   src/critics/path_align_critic.cpp

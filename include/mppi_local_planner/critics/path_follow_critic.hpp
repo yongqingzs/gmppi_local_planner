@@ -24,12 +24,10 @@ namespace mppi_local_planner::critics
 {
 
 /**
- * @class mppi_local_planner::critics::ConstraintCritic
- * @brief Critic objective function for following the path approximately
- * To allow for deviation from path in case of dynamic obstacles. Path Align
- * is what aligns the trajectories to the path more or less precisely, if desireable.
- * A higher weight here with an offset > 1 will accelerate the samples to full speed
- * faster and push the follow point further ahead, creating some shortcutting.
+ * @class mppi_local_planner::critics::PathFollowCritic
+ * @brief Score trajectory endpoints against a target beyond the furthest reached path point
+ * Positive lookahead_distance selects the target by arc length in meters. A nonpositive
+ * value selects the target by offset_from_furthest in path points.
  */
 class PathFollowCritic : public CriticFunction
 {
@@ -40,16 +38,15 @@ public:
   void initialize() override;
 
   /**
-   * @brief Evaluate cost related to robot orientation at goal pose
-   * (considered only if robot near last goal in current plan)
-   *
-   * @param costs [out] add goal angle cost values to this tensor
+   * @brief Score trajectory endpoints against a forward path target
+   * @param data Critic inputs and accumulated trajectory costs
    */
   void score(CriticData & data) override;
 
 protected:
   float threshold_to_consider_{0};
   size_t offset_from_furthest_{0};
+  float lookahead_distance_{0.0f};
 
   unsigned int power_{0};
   float weight_{0};

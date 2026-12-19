@@ -33,6 +33,7 @@
 #include "mppi_local_planner/critics/path_angle_critic.hpp"
 #include "mppi_local_planner/critics/path_follow_critic.hpp"
 #include "mppi_local_planner/critics/prefer_forward_critic.hpp"
+#include "mppi_local_planner/critics/route_progress_critic.hpp"
 #include "mppi_local_planner/critics/twirling_critic.hpp"
 #include "mppi_local_planner/critics/velocity_deadband_critic.hpp"
 #include "utils_test.cpp"  // NOLINT
@@ -1173,6 +1174,176 @@ TEST(CriticTests, PathFollowCritic)
   goal.position.x = 0.15;
   critic.score(data);
   EXPECT_NEAR(xt::sum(costs, immediate)(), 750.0, 1e-2);  // 0.15 * 5 weight * 1000
+}
+
+TEST(CriticTests, PathFollowCriticArcLengthLookahead)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("my_node");
+  node->declare_parameter("critic.lookahead_distance", 1.25);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler(node);
+  rclcpp_lifecycle::State lstate;
+  costmap_ros->on_configure(lstate);
+
+  PathFollowCritic critic;
+  critic.on_configure(node, "mppi", "critic", costmap_ros, &param_handler);
+
+  models::State state;
+  models::Trajectories trajectories;
+  trajectories.reset(1, 2);
+  models::Path path;
+  path.reset(6);
+  path.x = {0.25f, 1.25f, 1.25f, 1.75f, 2.5f, 3.5f};
+  path.y = {0.25f, 0.25f, 1.0f, 1.0f, 1.0f, 1.0f};
+  geometry_msgs::msg::Pose goal;
+  goal.position.x = path.x(5);
+  goal.position.y = path.y(5);
+  trajectories.x(0, 1) = 1.25f;
+  trajectories.y(0, 1) = 1.0f;
+  xt::xtensor<float, 1> costs = xt::zeros<float>({1});
+  float model_dt = 0.1f;
+  CriticData data =
+  {state, trajectories, path, goal, costs, model_dt,
+    false, nullptr, nullptr, std::nullopt, std::nullopt};
+  data.furthest_reached_path_point = 1;
+
+  // The 0.75 m and 0.50 m segments reach the target exactly around the corner.
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 2.5f);
+
+  auto * costmap = costmap_ros->getCostmap();
+  unsigned int mx, my;
+  ASSERT_TRUE(costmap->worldToMap(path.x(3), path.y(3), mx, my));
+  costmap->setCost(mx, my, nav2_costmap_2d::LETHAL_OBSTACLE);
+  data.path_pts_valid.reset();
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 6.25f);
+
+  ASSERT_TRUE(costmap->worldToMap(path.x(4), path.y(4), mx, my));
+  costmap->setCost(mx, my, nav2_costmap_2d::LETHAL_OBSTACLE);
+  data.path_pts_valid.reset();
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 11.25f);
+
+  // Only 1.0 m remains from the new furthest point.
+  data.furthest_reached_path_point = 4;
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 11.25f);
+}
+
+class RouteProgressCriticTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    node->declare_parameter("FollowPath.vx_max", 2.0);
+    critic.on_configure(node, "FollowPath", "FollowPath.RouteProgressCritic", costmap_ros,
+      &param_handler);
+    state.reset(2, 5);
+    trajectories.reset(2, 5);
+    path.reset(4);
+    path.x = {0.0f, 3.0f, 6.0f, 9.0f};
+    goal.position.x = 9.0;
+    goal.orientation.w = 1.0;
+  }
+
+  std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node =
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("route_progress_critic_test");
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros =
+    std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler{node};
+  RouteProgressCritic critic;
+  models::State state;
+  models::Trajectories trajectories;
+  models::Path path;
+  geometry_msgs::msg::Pose goal;
+  xt::xtensor<float, 1> costs = xt::zeros<float>({2});
+  float model_dt = 0.05f;
+  CriticData data{state, trajectories, path, goal, costs, model_dt,
+    false, nullptr, nullptr, std::vector<bool>{true, true, true}, std::nullopt};
+};
+
+TEST_F(RouteProgressCriticTest, PrefersFasterForwardProgress)
+{
+  xt::view(trajectories.x, 0, xt::all()) = xt::linspace<float>(0.0f, 3.0f, 5);
+  xt::view(trajectories.x, 1, xt::all()) = xt::linspace<float>(0.0f, 1.0f, 5);
+  xt::view(state.vx, 0, xt::all()) = 1.5f;
+  xt::view(state.vx, 1, xt::all()) = 0.5f;
+
+  critic.score(data);
+
+  EXPECT_LT(costs(0), costs(1));
+  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 2.0f / 5.5f + 3.5f, 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, DerivesNonpositiveLookaheadFromParentHorizon)
+{
+  node->declare_parameter("AutoRoute.vx_max", 2.5);
+  node->declare_parameter("AutoRoute.time_steps", 10);
+  node->declare_parameter("AutoRoute.model_dt", 0.1);
+  node->declare_parameter("AutoRoute.RouteProgressCritic.lookahead_distance", -1.0);
+  RouteProgressCritic auto_critic;
+  auto_critic.on_configure(
+    node, "AutoRoute", "AutoRoute.RouteProgressCritic", costmap_ros, &param_handler);
+  data.furthest_reached_path_point = 0;
+  trajectories.x.fill(1.0f);
+
+  // The 2.5 m lookahead selects the waypoint at 3 m.
+  auto_critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 8.0f);
+
+  param_handler.start();
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("AutoRoute.RouteProgressCritic.lookahead_distance", 0.0)).successful);
+  costs.fill(0.0f);
+  auto_critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 8.0f);
+}
+
+TEST_F(RouteProgressCriticTest, PrefersStayingOnPathBetweenWaypoints)
+{
+  data.furthest_reached_path_point = 0;
+  trajectories.x = {{1.5f, 2.0f, 2.5f, 3.0f, 3.5f}, {1.5f, 2.0f, 2.5f, 3.0f, 3.5f}};
+  trajectories.y(1, 0) = 1.0f;
+
+  critic.score(data);
+
+  EXPECT_LT(costs(0), costs(1));
+  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 0.35f / 2.0f, 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, PenalizesMeanBackwardVelocityUsingParentLimit)
+{
+  data.furthest_reached_path_point = 0;
+  trajectories.x.fill(3.0f);
+  xt::view(state.vx, 0, xt::all()) = 0.5f;
+  xt::view(state.vx, 1, xt::all()) = xt::xtensor<float, 1>{-0.5f, 0.5f, -0.5f, 0.5f, 0.0f};
+
+  critic.score(data);
+
+  EXPECT_LT(costs(0), costs(1));
+  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 1.5f * 0.2f / 2.0f, 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, PrefersConvergingToGoalPositionAndYaw)
+{
+  state.pose.pose.position.x = 8.8;
+  tf2::Quaternion orientation;
+  orientation.setRPY(0.0, 0.0, M_PI_2);
+  goal.orientation = tf2::toMsg(orientation);
+  trajectories.x = {{8.8f, 8.9f, 9.0f, 9.0f, 9.0f}, {8.8f, 8.8f, 8.8f, 8.8f, 8.8f}};
+  trajectories.yaws(0, 4) = M_PI_2;
+
+  critic.score(data);
+
+  EXPECT_LT(costs(0), costs(1));
+  EXPECT_NEAR(costs(0), 10.0f * 0.06f / 1.4f, 1e-5f);
+  EXPECT_NEAR(costs(1), 10.0f * (0.2f / 1.4f + 0.25f / 2.0f), 1e-5f);
 }
 
 TEST(CriticTests, PathAlignCritic)

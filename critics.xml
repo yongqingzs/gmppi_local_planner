@@ -13,6 +13,10 @@
       <description>mppi critic for terrain traversability and clearance from lethal cells</description>
     </class>
 
+    <class type="mppi_local_planner::critics::RouteProgressCritic" base_class_type="mppi_local_planner::CriticFunction">
+      <description>mppi critic for normalized route progress and goal approach</description>
+    </class>
+
     <class type="mppi_local_planner::critics::GoalCritic" base_class_type="mppi_local_planner::CriticFunction">
       <description>mppi critic for driving towards the goal</description>
     </class>
