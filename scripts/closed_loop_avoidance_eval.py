@@ -39,6 +39,7 @@ NS_PER_SECOND = 1_000_000_000
 DT = STEP_NS / NS_PER_SECOND
 STUCK_STEPS = round(4.0 / DT)
 HALF_LENGTH, HALF_WIDTH = 0.5, 0.235
+CROSSING_X, CROSSING_Y, CROSSING_SPEED, CROSSING_RADIUS = 5.0, -2.2, 0.55, 0.3
 GRID = 0.1
 SENSOR_RANGE = 4.0
 CONTACT_EPSILON = 1e-12
@@ -89,7 +90,8 @@ class Scenario:
 
     def obstacles(self, elapsed):
         if self.crossing:
-            return (*self.boxes, Circle(5.0, -2.2 + 0.55 * elapsed, 0.3))
+            return (*self.boxes, Circle(CROSSING_X, CROSSING_Y + CROSSING_SPEED * elapsed,
+                                        CROSSING_RADIUS))
         return self.boxes
 
 
@@ -233,6 +235,7 @@ class Sample:
     y: float
     vx: float
     wz: float
+    yaw: float = 0.0
 
 
 def orientation(yaw):
@@ -463,7 +466,8 @@ class Simulation:
                 result.mean_abs_lateral_err_m = sum_lateral / step
                 result.path_length_m += math.dist(history[-1], position)
             if samples is not None:
-                samples.append(Sample(elapsed, robot.x, robot.y, robot.vx, robot.wz))
+                samples.append(Sample(elapsed, robot.x, robot.y, robot.vx, robot.wz,
+                                      yaw=robot.yaw))
 
             history.append(position)
             nearest = min(clearance(robot, obstacle) for obstacle in obstacles)
@@ -594,49 +598,6 @@ def write_png(path, names, planners, samples):
     figure.savefig(path, dpi=140)
 
 
-def scenario_figure(name, planners, samples):
-    from plotly import graph_objects as go
-    from plotly.subplots import make_subplots
-
-    figure = make_subplots(
-        rows=2, cols=2, specs=[[{'rowspan': 2}, {}], [None, {}]],
-        column_widths=[0.55, 0.45], shared_xaxes=True,
-    )
-    scenario = SCENARIOS[name]
-    for polygon, label in obstacle_outlines(scenario):
-        x, y = zip(*polygon)
-        figure.add_trace(go.Scatter(x=x, y=y, mode='lines', fill='toself', name=label,
-                                    line={'color': '#999999'}, showlegend=False), row=1, col=1)
-        if scenario.crossing:
-            figure.add_annotation(x=x[0], y=y[0], text=label.rsplit(' at ', 1)[-1],
-                                  showarrow=False, xanchor='left', row=1, col=1)
-    x, y = zip(*scenario.route)
-    figure.add_trace(go.Scatter(x=x, y=y, mode='lines', name='Global plan',
-                                line={'color': '#555555', 'dash': 'dash'}), row=1, col=1)
-    for planner in planners:
-        trace = samples[name, planner]
-        if trace:
-            style = {'mode': 'lines', 'name': PLANNER_NAMES[planner], 'legendgroup': planner,
-                     'line': {'color': PLANNER_COLORS[planner]}}
-            elapsed = [p.elapsed for p in trace]
-            hover = 'x %{x:.2f} m, y %{y:.2f} m, t %{customdata:.2f} s'
-            figure.add_trace(go.Scatter(x=[p.x for p in trace], y=[p.y for p in trace],
-                                        customdata=elapsed, hovertemplate=hover,
-                                        **style), row=1, col=1)
-            figure.add_trace(go.Scatter(x=elapsed, y=[p.vx for p in trace],
-                                        showlegend=False, **style), row=1, col=2)
-            figure.add_trace(go.Scatter(x=elapsed, y=[p.wz for p in trace],
-                                        showlegend=False, **style), row=2, col=2)
-    figure.update_xaxes(title_text='x (m)', constrain='domain', row=1, col=1)
-    figure.update_yaxes(title_text='y (m)', scaleanchor='x', row=1, col=1)
-    figure.update_yaxes(title_text='vx (m/s)', row=1, col=2)
-    figure.update_yaxes(title_text='wz (rad/s)', row=2, col=2)
-    figure.update_xaxes(title_text='Simulation time (s)', row=2, col=2)
-    figure.update_layout(template='plotly_white', height=540,
-                         legend={'orientation': 'h', 'y': 1.08}, margin={'t': 45})
-    return figure
-
-
 def comparison_table(name, results):
     from html import escape
 
@@ -663,42 +624,410 @@ def write_html(path, names, planners, results, samples):
     options = '\n'.join(
         f'<option value="{name}">{name.replace("_", " ")}</option>' for name in names
     )
-    figures = '\n'.join(
-        f'<script type="application/json" id="figure-{name}">'
-        f'{scenario_figure(name, planners, samples).to_json()}</script>' for name in names
-    )
+    timelines = {}
+    for name in names:
+        scenario = SCENARIOS[name]
+        timelines[name] = {
+            'boxes': [asdict(box) for box in scenario.boxes],
+            'crossing': scenario.crossing,
+            'dynamicObstacle': (
+                {'x': CROSSING_X, 'y': CROSSING_Y, 'speed': CROSSING_SPEED,
+                 'radius': CROSSING_RADIUS} if scenario.crossing else None
+            ),
+            'route': scenario.route,
+            'halfLength': HALF_LENGTH,
+            'halfWidth': HALF_WIDTH,
+            'planners': [
+                {'name': PLANNER_NAMES[planner], 'color': PLANNER_COLORS[planner], 'samples': [
+                    [p.elapsed, p.x, p.y, p.yaw, p.vx, p.wz] for p in samples[name, planner]
+                ]}
+                for planner in planners
+            ],
+        }
+    data = json.dumps(timelines, separators=(',', ':'), allow_nan=False).replace('<', '\\u003c')
     tables = '\n'.join(comparison_table(name, results) for name in names)
-    path.write_text(f"""<!doctype html>
+    path.write_text("""<!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Closed-loop planner comparison</title>
 <style>
-body {{font: 15px system-ui, sans-serif; margin: 2rem; color: #262626;}}
-select {{font: inherit; margin-left: .5rem;}}
-.metrics {{overflow-x: auto;}}
-table {{border-collapse: collapse; font-variant-numeric: tabular-nums;}}
-th, td {{padding: .55rem .75rem; border-bottom: 1px solid #ddd; text-align: left;}}
+body {font: 15px system-ui, sans-serif; margin: 2rem; color: #262626;}
+button, select, input {font: inherit;}
+.controls, .readouts {display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem;}
+.timeline {display: flex; flex: 1 1 20rem; align-items: center; gap: .75rem;}
+.timeline input {flex: 1; min-width: 4rem;}
+.timeline output, .readouts {font-variant-numeric: tabular-nums;}
+.timeline output {background: #f1f5f9; padding: .35rem .55rem; white-space: nowrap;}
+.readouts {margin: .85rem 0; min-height: 2rem;}
+.readouts span {background: #f1f5f9; border-inline-start: .25rem solid; padding: .35rem .55rem;}
+.views {display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 1rem;}
+#map {display: block; width: 100%; height: 440px; outline: 1px solid #d8dce1;}
+.chart-panel {position: relative; min-width: 0;}
+#chart {height: 440px;}
+#cursor-track {position: absolute; pointer-events: none;}
+#cursor {position: absolute; inset-block: 0; width: 1px; background: #334155;}
+.metrics {overflow-x: auto;}
+table {border-collapse: collapse; font-variant-numeric: tabular-nums;}
+th, td {padding: .55rem .75rem; border-bottom: 1px solid #ddd; text-align: left;}
+@media (max-width: 850px) {
+    body {margin: 1rem;}
+    .views {grid-template-columns: minmax(0, 1fr);}
+    #map {height: 350px;}
+}
 </style>
+</head>
+<body>
 <h1>Closed-loop planner comparison</h1>
-<label for="scenario">Scenario</label><select id="scenario">{options}</select>
-<div id="chart" aria-label="Driven trajectories, forward speed, and yaw rate"></div>
+<div class="controls">
+""" f"""
+    <label for="scenario">Scenario</label>
+    <select id="scenario">{options}</select>
+""" """
+    <button id="play" type="button">Play</button>
+    <button id="reset" type="button">Reset</button>
+    <label for="speed">Speed</label>
+    <select id="speed">
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="2">2×</option>
+    </select>
+    <div class="timeline">
+        <input id="time" type="range" min="0" max="0" value="0" step="any"
+               aria-label="Simulation time">
+        <output id="clock" for="time"></output>
+    </div>
+</div>
+<div id="readouts" class="readouts"></div>
+<div class="views">
+    <canvas id="map" aria-label="Top-down view of robots, route, and obstacles"></canvas>
+    <div class="chart-panel">
+        <div id="chart" aria-label="Forward speed and yaw rate over simulation time"></div>
+        <div id="cursor-track" aria-hidden="true"><div id="cursor"></div></div>
+    </div>
+</div>
+<h2>Comparison metrics</h2>
+""" f"""
 <div class="metrics">{tables}</div>
-{figures}
+<script type="application/json" id="timelines">{data}</script>
 <script>{get_plotlyjs()}</script>
+""" """
 <script>
+'use strict';
+const timelines = JSON.parse(document.getElementById('timelines').textContent);
 const selector = document.getElementById('scenario');
-function showScenario() {{
-    const name = selector.value;
-    const figure = JSON.parse(document.getElementById('figure-' + name).textContent);
-    Plotly.react('chart', figure.data, figure.layout, {{responsive: true}});
-    document.querySelectorAll('.metrics table').forEach(table => {{
-        table.hidden = table.id !== 'table-' + name;
-    }});
-}}
+const play = document.getElementById('play');
+const speed = document.getElementById('speed');
+const slider = document.getElementById('time');
+const clock = document.getElementById('clock');
+const readouts = document.getElementById('readouts');
+const canvas = document.getElementById('map');
+const ctx = canvas.getContext('2d');
+const cursor = document.getElementById('cursor');
+const chartMargin = {l: 62, r: 20, t: 12, b: 48};
+document.getElementById('cursor-track').style.inset =
+    [chartMargin.t, chartMargin.r, chartMargin.b, chartMargin.l].map(n => n + 'px').join(' ');
+
+let scenario, bounds, badges;
+let duration = 0;
+let t = 0;
+let frame = null;
+let previousFrame;
+
+function dynamicCircle(time) {
+    const {x, y, speed, radius} = scenario.dynamicObstacle;
+    return {x, y: y + speed * time, radius};
+}
+
+function mapBounds() {
+    const points = [...scenario.route];
+    for (const {x, y, width, height} of scenario.boxes) {
+        points.push([x - width / 2, y - height / 2], [x + width / 2, y + height / 2]);
+    }
+    if (scenario.crossing) {
+        for (const {x, y, radius} of [dynamicCircle(0), dynamicCircle(duration)]) {
+            points.push([x - radius, y - radius], [x + radius, y + radius]);
+        }
+    }
+    for (const planner of scenario.planners) {
+        for (const [, x, y] of planner.samples) points.push([x, y]);
+    }
+    const xs = points.map(([x]) => x);
+    const ys = points.map(([, y]) => y);
+    const padding = Math.hypot(scenario.halfLength, scenario.halfWidth) + 0.4;
+    return [Math.min(...xs) - padding, Math.max(...xs) + padding,
+            Math.min(...ys) - padding, Math.max(...ys) + padding];
+}
+
+function poseAt(samples, time) {
+    let lo = 0;
+    let hi = samples.length - 1;
+    if (time <= samples[lo][0]) return {pose: samples[lo], index: lo};
+    if (time >= samples[hi][0]) return {pose: samples[hi], index: hi};
+    while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (samples[mid][0] <= time) lo = mid;
+        else hi = mid;
+    }
+    const a = samples[lo];
+    const b = samples[hi];
+    const fraction = (time - a[0]) / (b[0] - a[0]);
+    const turn = b[3] - a[3];
+    const pose = a.map((value, i) => value + fraction * (b[i] - value));
+    pose[3] = a[3] + fraction * Math.atan2(Math.sin(turn), Math.cos(turn));
+    return {pose, index: lo};
+}
+
+function rectangle(x, y, length, width, c = 1, s = 0) {
+    return [[-length, -width], [length, -width], [length, width], [-length, width]]
+        .map(([u, v]) => [x + c * u - s * v, y + s * u + c * v]);
+}
+
+function pointToSegment([x, y], [ax, ay], [bx, by]) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const fraction = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) /
+        (dx * dx + dy * dy)));
+    return Math.hypot(x - ax - fraction * dx, y - ay - fraction * dy);
+}
+
+function minimumClearance([, x, y, yaw], circle) {
+    // Match the evaluation's oriented footprint and Euclidean separation.
+    const {halfLength, halfWidth, boxes} = scenario;
+    const c = Math.cos(yaw);
+    const s = Math.sin(yaw);
+    const epsilon = 1e-12;
+    let minimum = Infinity;
+    if (circle) {
+        const dx = circle.x - x;
+        const dy = circle.y - y;
+        const u = Math.max(Math.abs(c * dx + s * dy) - halfLength, 0);
+        const v = Math.max(Math.abs(-s * dx + c * dy) - halfWidth, 0);
+        const gap = Math.hypot(u, v) - circle.radius;
+        minimum = gap > epsilon ? gap : 0;
+    }
+    const footprint = rectangle(x, y, halfLength, halfWidth, c, s);
+    for (const box of boxes) {
+        const axes = [[1, 0], [0, 1], [c, s], [-s, c]];
+        const separated = axes.some(([u, v]) => {
+            const robotRadius = halfLength * Math.abs(u * c + v * s) +
+                                halfWidth * Math.abs(-u * s + v * c);
+            const boxRadius = (Math.abs(u) * box.width + Math.abs(v) * box.height) / 2;
+            return Math.abs((box.x - x) * u + (box.y - y) * v) >
+                robotRadius + boxRadius + epsilon;
+        });
+        if (!separated) return 0;
+
+        const obstacle = rectangle(box.x, box.y, box.width / 2, box.height / 2);
+        for (const [vertices, polygon] of [[footprint, obstacle], [obstacle, footprint]]) {
+            for (const point of vertices) {
+                polygon.forEach((a, i) => {
+                    minimum = Math.min(minimum, pointToSegment(point, a, polygon[(i + 1) % 4]));
+                });
+            }
+        }
+    }
+    return minimum;
+}
+
+function strokeLine(points, color, width, dash = []) {
+    ctx.beginPath();
+    ctx.moveTo(...points[0]);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(...points[i]);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash);
+    ctx.stroke();
+    ctx.setLineDash([]);
+}
+
+function drawMap(states, circle) {
+    const {clientWidth: width, clientHeight: height} = canvas;
+    if (!width || !height) return;
+    const ratio = window.devicePixelRatio || 1;
+    const pixelsWide = Math.round(width * ratio);
+    const pixelsHigh = Math.round(height * ratio);
+    if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
+        canvas.width = pixelsWide;
+        canvas.height = pixelsHigh;
+    }
+    const [left, right, bottom, top] = bounds;
+    const scale = Math.min(width / (right - left), height / (top - bottom));
+    const pixel = 1 / scale;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(scale, -scale);
+    ctx.translate(-(left + right) / 2, -(bottom + top) / 2);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (let x = Math.ceil(left); x < right; x++) {
+        strokeLine([[x, bottom], [x, top]], '#e9edf1', pixel);
+    }
+    for (let y = Math.ceil(bottom); y < top; y++) {
+        strokeLine([[left, y], [right, y]], '#e9edf1', pixel);
+    }
+    for (const {x, y, width, height} of scenario.boxes) {
+        ctx.fillStyle = '#848b94';
+        ctx.fillRect(x - width / 2, y - height / 2, width, height);
+    }
+    if (circle) {
+        const start = dynamicCircle(0);
+        const end = dynamicCircle(duration);
+        strokeLine([[start.x, start.y], [end.x, end.y]], '#c78295', pixel,
+                   [5 * pixel, 5 * pixel]);
+    }
+    strokeLine(scenario.route, '#4b5563', 2 * pixel, [6 * pixel, 5 * pixel]);
+
+    for (const {planner, state} of states) {
+        if (!state) continue;
+        ctx.globalAlpha = 0.23;
+        strokeLine(planner.path, planner.color, 2 * pixel);
+        ctx.globalAlpha = 1;
+        strokeLine([...planner.path.slice(0, state.index + 1), state.pose.slice(1, 3)],
+                   planner.color, 2.5 * pixel);
+    }
+    if (circle) {
+        ctx.beginPath();
+        ctx.arc(circle.x, circle.y, circle.radius, 0, 2 * Math.PI);
+        ctx.fillStyle = '#a33a56';
+        ctx.fill();
+    }
+    states.forEach(({planner, state}, i) => {
+        if (!state) return;
+        const [, x, y, yaw] = state.pose;
+        const {halfLength, halfWidth} = scenario;
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(yaw);
+        ctx.globalAlpha = 0.18;
+        ctx.fillStyle = planner.color;
+        ctx.fillRect(-halfLength, -halfWidth, 2 * halfLength, 2 * halfWidth);
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = planner.color;
+        ctx.lineWidth = 2.5 * pixel;
+        if (i > 0) ctx.setLineDash([5 * pixel, 3 * pixel]);
+        ctx.strokeRect(-halfLength, -halfWidth, 2 * halfLength, 2 * halfWidth);
+        const tip = halfLength + 0.2;
+        strokeLine([[0, 0], [tip, 0], [tip - 0.17, 0.12]], planner.color, 2.5 * pixel,
+                   i > 0 ? [5 * pixel, 3 * pixel] : []);
+        strokeLine([[tip, 0], [tip - 0.17, -0.12]], planner.color, 2.5 * pixel);
+        ctx.restore();
+    });
+}
+
+function drawCharts() {
+    const traces = scenario.planners.filter(planner => planner.samples.length).flatMap(planner => {
+        const common = {x: planner.samples.map(sample => sample[0]), type: 'scatter',
+                        mode: 'lines', name: planner.name, line: {color: planner.color}};
+        return [
+            {...common, y: planner.samples.map(sample => sample[4])},
+            {...common, y: planner.samples.map(sample => sample[5]), xaxis: 'x2', yaxis: 'y2'}
+        ];
+    });
+    const xAxis = {range: [0, duration || 1], fixedrange: true};
+    Plotly.react('chart', traces, {
+        margin: chartMargin, showlegend: false,
+        xaxis: {...xAxis, showticklabels: false},
+        xaxis2: {...xAxis, anchor: 'y2', title: 'Simulation time (s)'},
+        yaxis: {domain: [0.56, 1], title: 'vx (m/s)', fixedrange: true},
+        yaxis2: {domain: [0, 0.44], title: 'wz (rad/s)', fixedrange: true}
+    }, {responsive: true, displayModeBar: false});
+}
+
+function render() {
+    const timeLabel = 't = ' + t.toFixed(2) + ' s / ' + duration.toFixed(2) + ' s';
+    slider.value = t;
+    clock.value = timeLabel;
+    slider.setAttribute('aria-valuetext', timeLabel);
+    cursor.style.left = (duration ? 100 * t / duration : 0) + '%';
+    const circle = scenario.crossing ? dynamicCircle(t) : null;
+    const states = scenario.planners.map(planner => ({
+        planner, state: planner.samples.length ? poseAt(planner.samples, t) : null
+    }));
+    states.forEach(({planner, state}, i) => {
+        let label = planner.name + ' · No samples';
+        if (state) {
+            const [elapsed, , , , vx, wz] = state.pose;
+            const gap = minimumClearance(state.pose, circle);
+            const distance = Number.isFinite(gap) ? gap.toFixed(3) + ' m' : '—';
+            label = planner.name + ' · vx ' + vx.toFixed(2) + ' m/s · wz ' +
+                    wz.toFixed(2) + ' rad/s · clearance ' + distance;
+            if (t > elapsed && state.index === planner.samples.length - 1) {
+                label += ' · Final pose at ' + elapsed.toFixed(2) + ' s';
+            }
+        }
+        if (badges[i].textContent !== label) badges[i].textContent = label;
+    });
+    drawMap(states, circle);
+}
+
+function pause() {
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    play.textContent = 'Play';
+}
+
+function advance(now) {
+    t = Math.min(duration, t + Math.max(0, now - previousFrame) * Number(speed.value) / 1000);
+    previousFrame = now;
+    render();
+    if (t < duration) frame = requestAnimationFrame(advance);
+    else pause();
+}
+
+function showScenario() {
+    pause();
+    scenario = timelines[selector.value];
+    t = 0;
+    duration = Math.max(0, ...scenario.planners.map(planner => planner.samples.at(-1)?.[0] ?? 0));
+    slider.max = duration;
+    slider.disabled = play.disabled = duration === 0;
+    for (const planner of scenario.planners) {
+        planner.path = planner.samples.map(sample => sample.slice(1, 3));
+    }
+    bounds = mapBounds();
+    badges = scenario.planners.map(planner => {
+        const badge = document.createElement('span');
+        badge.style.borderColor = planner.color;
+        return badge;
+    });
+    readouts.replaceChildren(...badges);
+    document.querySelectorAll('.metrics table').forEach(table => {
+        table.hidden = table.id !== 'table-' + selector.value;
+    });
+    drawCharts();
+    render();
+}
+
 selector.addEventListener('change', showScenario);
+play.addEventListener('click', () => {
+    if (frame !== null) {
+        pause();
+        return;
+    }
+    if (t >= duration) t = 0;
+    play.textContent = 'Pause';
+    previousFrame = performance.now();
+    frame = requestAnimationFrame(advance);
+});
+document.getElementById('reset').addEventListener('click', () => {
+    pause();
+    t = 0;
+    render();
+});
+slider.addEventListener('input', () => {
+    t = Number(slider.value);
+    previousFrame = performance.now();
+    render();
+});
+speed.addEventListener('change', () => { previousFrame = performance.now(); });
 showScenario();
+new ResizeObserver(render).observe(canvas);
 </script>
+</body>
 </html>
 """, encoding='utf-8')
 
