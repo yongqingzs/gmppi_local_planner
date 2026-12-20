@@ -68,7 +68,7 @@ mppi_local_planner_node:
       regenerate_noises: true
       vx_max: 2.2
       vx_min: -0.25
-      vy_max: 0.25
+      vy_max: 0.5
       wz_max: 1.5
       ax_max: 1.2
       ax_min: -1.6
@@ -81,12 +81,12 @@ mppi_local_planner_node:
       max_vertical_distance: 1.2
       D1MTurnFeasible:
         lateral_zero_above_speed: 1.0
-        max_lateral_speed: 0.25
+        max_lateral_speed: 0.5
         yaw_forward_speed_samples: [0.0, 1.0, 2.0]
         yaw_rate_samples: [1.5, 1.0, 0.5]
         stair_mode_enabled: false
         stair_max_forward_speed: 1.0
-        stair_max_lateral_speed: 0.5
+        stair_max_lateral_speed: 0.0
         stair_max_yaw_rate: 1.0
       critics: [Terrain25DCritic, RouteProgressCritic, TwirlingCritic]
       Terrain25DCritic:
