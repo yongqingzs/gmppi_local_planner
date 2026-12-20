@@ -195,6 +195,33 @@ TEST_P(TerrainLocalCostmapLayerTest, ClearsOnReset)
   EXPECT_FALSE(layer_->isCurrent());
 }
 
+TEST_P(TerrainLocalCostmapLayerTest, BoundsLatestTransformFallbackByCloudTimestamp)
+{
+  tf_->setUsingDedicatedThread(false);
+  const auto stamp = node_->now() - rclcpp::Duration::from_seconds(0.35);
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.stamp = stamp;
+  transform.header.frame_id = "map";
+  transform.child_frame_id = "horizon";
+  transform.transform.translation.x = 0.5;
+  transform.transform.rotation.w = 1.0;
+  ASSERT_TRUE(tf_->setTransform(transform, "odom", false));
+
+  auto nearby = makeCloud("horizon", {{1.0f, 0.0f, 0.0f, 0.0f}});
+  nearby->header.stamp = stamp + rclcpp::Duration::from_seconds(0.1);
+  layer_->receiveCloud(nearby);
+  costmap_->updateMap(0.5, 0.0, 0.0);
+  EXPECT_TRUE(layer_->isCurrent());
+  EXPECT_EQ(masterCost(1.5, 0.0), LETHAL_OBSTACLE);
+
+  auto distant = makeCloud("horizon", {{1.0f, 0.0f, 0.0f, 0.0f}});
+  distant->header.stamp = stamp + rclcpp::Duration::from_seconds(0.3);
+  layer_->receiveCloud(distant);
+  costmap_->updateMap(0.5, 0.0, 0.0);
+  EXPECT_FALSE(layer_->isCurrent());
+  EXPECT_EQ(layer_->projectedStamp(), 0);
+}
+
 TEST_P(TerrainLocalCostmapLayerTest, ProjectsPendingObservationAndReusesStableGrid)
 {
   EXPECT_FALSE(layer_->hasPendingObservation());

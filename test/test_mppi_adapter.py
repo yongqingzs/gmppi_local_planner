@@ -13,7 +13,7 @@ import unittest
 
 from builtin_interfaces.msg import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
+from geometry_msgs.msg import PoseStamped, Twist
 from inspection_interfaces.srv import LocalPlannerConfigure, NavigationTask
 from nav_msgs.msg import Odometry, Path as NavPath
 from rcl_interfaces.msg import SetParametersResult
@@ -24,20 +24,19 @@ from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py.point_cloud2 import create_cloud
 from std_msgs.msg import Bool, Header, Int32, String, UInt8
-from tf2_ros import StaticTransformBroadcaster
 import yaml
 
 
 class Adapter:
     """Publish deterministic robot inputs while spinning service and topic callbacks."""
 
-    def __init__(self, process, time_steps, rotated_pose=False):
-        """Create publishers, observers and a static robot transform."""
+    def __init__(self, process, time_steps, rotated_pose=False, *, odom_frame='map'):
+        """Create publishers and observers."""
         self.process = process
         self.time_steps = time_steps
+        self.odom_frame = odom_frame
         self.x, self.y, self.z, self.yaw = (
             (1.0, -0.5, 0.3, math.pi / 2) if rotated_pose else (0.0, 0.0, 0.0, 0.0))
-        self.map_offset_x = 0.4 if rotated_pose else 0.0
         self.node = rclpy.create_node('mppi_adapter_integration')
         self.odom = self.node.create_publisher(
             Odometry, '/odometry_horizon', qos_profile_sensor_data)
@@ -72,28 +71,12 @@ class Adapter:
         ]:
             self.node.create_subscription(
                 message, topic, lambda msg, key=attr: setattr(self, key, msg), qos)
-        self.tf = StaticTransformBroadcaster(self.node)
-        transforms = []
-        for parent, child in [('map', 'world'), ('world', 'horizon')]:
-            transform = TransformStamped()
-            transform.header.frame_id = parent
-            transform.child_frame_id = child
-            if child == 'world':
-                transform.transform.translation.x = self.map_offset_x
-                transform.transform.rotation.w = 1.0
-            else:
-                transform.transform.translation.x = self.x
-                transform.transform.translation.y = self.y
-                transform.transform.translation.z = self.z
-                transform.transform.rotation.z = math.sin(self.yaw / 2)
-                transform.transform.rotation.w = math.cos(self.yaw / 2)
-            transforms.append(transform)
-        self.tf.sendTransform(transforms)
 
     def pulse(self):
         """Refresh the synthetic odometry, terrain and localization heartbeat."""
-        header = Header(stamp=self.node.get_clock().now().to_msg(), frame_id='world')
-        odom = Odometry(header=header, child_frame_id='horizon')
+        header = Header(stamp=self.node.get_clock().now().to_msg(), frame_id='map')
+        odom_header = Header(stamp=header.stamp, frame_id=self.odom_frame)
+        odom = Odometry(header=odom_header, child_frame_id='horizon')
         odom.pose.pose.position.x = self.x
         odom.pose.pose.position.y = self.y
         odom.pose.pose.position.z = self.z
@@ -124,12 +107,13 @@ class Adapter:
         if self.active_lease is not None:
             self.lease.publish(self.active_lease)
 
-    def wait(self, predicate, duration=6.0):
-        """Spin and pulse until the expected state is observed."""
+    def wait(self, predicate, duration=6.0, *, publish_inputs=True):
+        """Spin until the expected state is observed, optionally refreshing inputs."""
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             assert self.process.poll() is None, 'Adapter exited during integration test'
-            self.pulse()
+            if publish_inputs:
+                self.pulse()
             rclpy.spin_once(self.node, timeout_sec=0.02)
             if predicate():
                 return True
@@ -171,7 +155,7 @@ class Adapter:
             pose = PoseStamped(header=plan.header)
             pose.pose.orientation.z = math.sin(self.yaw / 2)
             pose.pose.orientation.w = math.cos(self.yaw / 2)
-            pose.pose.position.x = self.map_offset_x + self.x + i / 10.0 * math.cos(self.yaw)
+            pose.pose.position.x = self.x + i / 10.0 * math.cos(self.yaw)
             pose.pose.position.y = self.y + i / 10.0 * math.sin(self.yaw)
             pose.pose.position.z = self.z
             plan.poses.append(pose)
@@ -200,7 +184,7 @@ class Adapter:
 
 
 @contextmanager
-def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel'):
+def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_frame='map'):
     """Start the real executable in an isolated DDS domain."""
     os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
@@ -220,13 +204,18 @@ def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel'):
             stdout=output, stderr=subprocess.STDOUT,
             env={**os.environ, 'ROS_LOG_DIR': str(tmp_path)},
         )
-        harness = Adapter(process, time_steps, rotated_pose=output_mode == 'path')
+        harness = Adapter(
+            process, time_steps, rotated_pose=output_mode == 'path', odom_frame=odom_frame)
         try:
-            assert harness.wait(lambda: harness.state is not None), log.read_text()
+            assert harness.wait(
+                lambda: harness.state is not None, publish_inputs=False), log.read_text()
             frequency = harness.call(
                 GetParameters, '/mppi_local_planner_node/local_costmap/get_parameters',
                 GetParameters.Request(names=['update_frequency']))
             assert frequency.values[0].double_value == 0.0
+            for topic in ('/tf', '/tf_static'):
+                assert harness.node.count_subscribers(topic) == 0, topic
+                assert harness.node.count_publishers(topic) == 0, topic
             yield harness
         finally:
             harness.node.destroy_node()
@@ -419,13 +408,15 @@ class TestMppiAdapter(unittest.TestCase):
     def test_navigation_services_and_stop(self):
         """Exercise the services and independent motion stop paths."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            with run_adapter(Path(directory)) as adapter:
+            with run_adapter(Path(directory), odom_frame='world') as adapter:
                 check_navigation_services_and_stop(adapter)
 
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            with run_adapter(Path(directory), gait_switch=True, output_mode='path') as adapter:
+            with run_adapter(
+                    Path(directory), gait_switch=True, output_mode='path',
+                    odom_frame='world') as adapter:
                 def has_preview():
                     return (adapter.path and len(adapter.path.poses) == adapter.time_steps + 1
                             and adapter.preview == adapter.path.poses[0].header)
@@ -477,7 +468,9 @@ class TestMppiAdapter(unittest.TestCase):
                                  (1, 1, 1))
                 self.assertTrue(goal['final_approach'])
                 self.assertEqual(goal['terminal_pose']['frame_id'], 'world')
-                self.assertAlmostEqual(goal['terminal_pose']['position'][0], adapter.x)
+                terminal = plan.poses[-1].pose.position
+                self.assertEqual(goal['terminal_pose']['position'],
+                                 [terminal.x, terminal.y, terminal.z])
                 self.assertEqual(adapter.state.data, 1)
                 assert_no_velocity_publisher()
 

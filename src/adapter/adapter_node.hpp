@@ -163,7 +163,7 @@ private:
   std::unique_ptr<nav2_util::NodeThread> costmap_thread_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
   std::shared_ptr<TerrainLocalCostmapLayer> terrain_layer_;
-  rclcpp::TimerBase::SharedPtr startup_, control_;
+  rclcpp::TimerBase::SharedPtr control_;
 
   double frequency_, odom_timeout_, terrain_timeout_, plan_timeout_, health_timeout_,
     guard_timeout_;

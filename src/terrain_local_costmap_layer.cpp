@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/layered_costmap.hpp"
 #include "pluginlib/class_list_macros.hpp"
@@ -274,18 +275,28 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
   const bool robot_relative = cloud_frame == robot_base_frame_ || cloud_frame == "horizon";
   auto cloud_to_global = tf2::Transform::getIdentity();
   double robot_z = 0.0;
-  const auto timeout = rclcpp::Duration::from_seconds(transform_tolerance_);
+  const auto tolerance = rclcpp::Duration::from_seconds(transform_tolerance_);
+  const auto timeout = tf_->isUsingDedicatedThread() ? tolerance : rclcpp::Duration(0, 0);
   try {
     if (cloud_frame != global_frame) {
       const rclcpp::Time stamp(cloud.header.stamp, clock_->get_clock_type());
-      tf2::fromMsg(
-        tf_->lookupTransform(global_frame, cloud_frame, stamp, timeout).transform, cloud_to_global);
+      geometry_msgs::msg::TransformStamped transform;
+      try {
+        transform = tf_->lookupTransform(global_frame, cloud_frame, stamp, timeout);
+      } catch (const tf2::ExtrapolationException &) {
+        transform = tf_->lookupTransform(global_frame, cloud_frame, tf2::TimePointZero);
+        const rclcpp::Time latest(transform.header.stamp, clock_->get_clock_type());
+        if (std::abs((stamp - latest).nanoseconds()) > tolerance.nanoseconds()) {
+          throw;
+        }
+      }
+      tf2::fromMsg(transform.transform, cloud_to_global);
     }
     if (!robot_relative && robot_base_frame_ != global_frame) {
       // updateBounds receives the robot's latest x/y from Nav2. Use the latest z as well.
       robot_z = tf_->lookupTransform(
-        global_frame, robot_base_frame_, tf2::TimePointZero,
-        tf2::durationFromSec(transform_tolerance_)).transform.translation.z;
+        global_frame, robot_base_frame_, rclcpp::Time(0, 0, clock_->get_clock_type()),
+        timeout).transform.translation.z;
     }
   } catch (const tf2::TransformException & error) {
     RCLCPP_WARN_THROTTLE(

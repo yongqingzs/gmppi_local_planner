@@ -5,9 +5,11 @@
 #include <cmath>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "adapter_node.hpp"
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "mppi_local_planner/terrain_local_costmap_layer.hpp"
 #include "nav2_util/node_thread.hpp"
@@ -27,21 +29,37 @@ public:
   using nav2_costmap_2d::Costmap2DROS::Costmap2DROS;
 
 protected:
-  nav2_util::CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override
+  nav2_util::CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override
   {
-    const bool synchronous = get_parameter("update_frequency").as_double() == 0.0;
-    if (synchronous) {
-      // Release start()'s wait so plugins and publishers activate before the first update.
-      initialized_ = true;
-    }
-    const auto result = nav2_costmap_2d::Costmap2DROS::on_activate(state);
-    if (synchronous) {
-      initialized_ = false;
-      if (result == nav2_util::CallbackReturn::SUCCESS) {
-        updateMap();
-      }
+    const auto result = nav2_costmap_2d::Costmap2DROS::on_configure(state);
+    tf_listener_.reset();
+    if (tf_buffer_) {
+      tf_buffer_->setUsingDedicatedThread(false);
     }
     return result;
+  }
+
+  nav2_util::CallbackReturn on_activate(const rclcpp_lifecycle::State &) override
+  {
+    footprint_pub_->on_activate();
+    costmap_publisher_->on_activate();
+    for (auto & publisher : layer_publishers_) {
+      publisher->on_activate();
+    }
+
+    // Nav2 waits for a robot transform during activation and for a map update in start().
+    // Odometry callbacks can only populate the buffer after the adapter starts spinning.
+    initialized_ = true;
+    start();
+    initialized_ = false;
+    map_update_thread_shutdown_ = false;
+    map_update_thread_ = std::make_unique<std::thread>(
+      [this, frequency = map_update_frequency_]() {mapUpdateLoop(frequency);});
+    dyn_params_handler = add_on_set_parameters_callback(
+      [this](const std::vector<rclcpp::Parameter> & parameters) {
+        return dynamicParametersCallback(parameters);
+      });
+    return nav2_util::CallbackReturn::SUCCESS;
   }
 };
 }  // namespace
@@ -128,6 +146,7 @@ AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::St
       rclcpp::Parameter("width", 8), rclcpp::Parameter("height", 8),
       rclcpp::Parameter("resolution", 0.1),
       rclcpp::Parameter("update_frequency", 0.0),
+      rclcpp::Parameter("transform_tolerance", 0.0),
       rclcpp::Parameter("footprint",
         "[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]"),
       rclcpp::Parameter("footprint_padding", 0.0),
@@ -173,6 +192,39 @@ template<typename Message, typename Callback>
 void AdapterNode::subscribe(const std::string & topic, const rclcpp::QoS & qos, Callback callback)
 {
   subscriptions_.push_back(create_subscription<Message>(topic, qos, std::move(callback)));
+}
+
+void AdapterNode::observeOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message)
+{
+  const auto stamp = stampNs(message->header.stamp);
+  const auto & pose = message->pose.pose;
+  if (!validPose(pose) || !validTwist(message->twist.twist) || message->header.frame_id.empty()) {
+    odom_.reset();
+    if (active_) {
+      suspend("invalid_odom");
+    }
+    return;
+  }
+  if (stamp > odom_stamp_ && stamp > reset_stamp_ && freshStamp(stamp, odom_timeout_)) {
+    // /odometry_horizon gives the robot pose in the planning world coordinates.
+    geometry_msgs::msg::TransformStamped transform;
+    transform.header.stamp = message->header.stamp;
+    transform.header.frame_id = frame_;
+    transform.child_frame_id = base_;
+    transform.transform.translation.x = pose.position.x;
+    transform.transform.translation.y = pose.position.y;
+    transform.transform.translation.z = pose.position.z;
+    transform.transform.rotation = pose.orientation;
+    tf_->setTransform(transform, "odom", false);
+    if (base_ != "horizon") {
+      transform.child_frame_id = "horizon";
+      tf_->setTransform(transform, "odom", false);
+    }
+
+    odom_stamp_ = stamp;
+    odom_ = std::move(message);
+    odom_received_ = Clock::now();
+  }
 }
 
 void AdapterNode::createInterfaces()

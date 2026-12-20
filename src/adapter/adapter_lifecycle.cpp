@@ -48,19 +48,9 @@ void AdapterNode::start()
   if (configure().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
     throw std::runtime_error("MPPI adapter configuration failed");
   }
-  startup_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
-        std::string error;
-        if (!tf_->canTransform(frame_, base_, tf2::TimePointZero, &error)) {
-          RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000, "Waiting for TF %s -> %s",
-        frame_.c_str(), base_.c_str());
-          return;
-        }
-        startup_->cancel();
-        if (activate().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
-          throw std::runtime_error("MPPI adapter activation failed");
-        }
-  });
+  if (activate().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+    throw std::runtime_error("MPPI adapter activation failed");
+  }
 }
 
 AdapterNode::CallbackReturn AdapterNode::on_activate(const rclcpp_lifecycle::State & state)

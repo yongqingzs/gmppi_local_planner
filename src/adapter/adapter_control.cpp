@@ -34,12 +34,9 @@ void AdapterNode::tick()
   }
 
   Pose pose;
-  pose.header = odom_->header;
+  pose.header.stamp = odom_->header.stamp;
+  pose.header.frame_id = frame_;
   pose.pose = odom_->pose.pose;
-  if (!transformPose(pose, frame_)) {
-    suspend("pose_transform");
-    return;
-  }
 
   auto * map = costmap_->getCostmap();
   costmap_->updateMap();
@@ -89,9 +86,8 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
   }
   const double goal_distance = distance(pose.pose.position, goal.pose.position);
   Pose follower_goal = goal;
-  if (path_output_ && !transformPose(follower_goal, odom_->header.frame_id)) {
-    suspend("follower_goal_transform");
-    return;
+  if (path_output_) {
+    follower_goal.header.frame_id = odom_->header.frame_id;
   }
   const double final_approach_distance = path_output_ ?
     std::max(final_enter_, goal_checker_.xy) : final_enter_;

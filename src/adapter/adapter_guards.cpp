@@ -264,25 +264,6 @@ bool AdapterNode::acceptPlan(const Path & path)
   return true;
 }
 
-void AdapterNode::observeOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message)
-{
-  const auto stamp = stampNs(message->header.stamp);
-  if (!validPose(message->pose.pose) || !validTwist(message->twist.twist) ||
-    message->header.frame_id.empty())
-  {
-    odom_.reset();
-    if (active_) {
-      suspend("invalid_odom");
-    }
-    return;
-  }
-  if (stamp > odom_stamp_ && stamp > reset_stamp_ && freshStamp(stamp, odom_timeout_)) {
-    odom_stamp_ = stamp;
-    odom_ = std::move(message);
-    odom_received_ = Clock::now();
-  }
-}
-
 void AdapterNode::invalidateInputs(int64_t barrier)
 {
   reset_stamp_ = std::max(reset_stamp_, barrier);
