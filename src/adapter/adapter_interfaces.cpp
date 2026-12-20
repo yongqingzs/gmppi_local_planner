@@ -3,9 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include "adapter_node.hpp"
@@ -22,47 +22,77 @@ namespace mppi_local_planner::adapter
 namespace
 {
 constexpr std::string_view prefix = "local_costmap.";
-
-class SynchronousCostmap2DROS : public nav2_costmap_2d::Costmap2DROS
-{
-public:
-  using nav2_costmap_2d::Costmap2DROS::Costmap2DROS;
-
-protected:
-  nav2_util::CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override
-  {
-    const auto result = nav2_costmap_2d::Costmap2DROS::on_configure(state);
-    tf_listener_.reset();
-    if (tf_buffer_) {
-      tf_buffer_->setUsingDedicatedThread(false);
-    }
-    return result;
-  }
-
-  nav2_util::CallbackReturn on_activate(const rclcpp_lifecycle::State &) override
-  {
-    footprint_pub_->on_activate();
-    costmap_publisher_->on_activate();
-    for (auto & publisher : layer_publishers_) {
-      publisher->on_activate();
-    }
-
-    // Nav2 waits for a robot transform during activation and for a map update in start().
-    // Odometry callbacks can only populate the buffer after the adapter starts spinning.
-    initialized_ = true;
-    start();
-    initialized_ = false;
-    map_update_thread_shutdown_ = false;
-    map_update_thread_ = std::make_unique<std::thread>(
-      [this, frequency = map_update_frequency_]() {mapUpdateLoop(frequency);});
-    dyn_params_handler = add_on_set_parameters_callback(
-      [this](const std::vector<rclcpp::Parameter> & parameters) {
-        return dynamicParametersCallback(parameters);
-      });
-    return nav2_util::CallbackReturn::SUCCESS;
-  }
-};
 }  // namespace
+
+nav2_util::CallbackReturn SynchronousCostmap2DROS::on_configure(
+  const rclcpp_lifecycle::State & state)
+{
+  const auto result = nav2_costmap_2d::Costmap2DROS::on_configure(state);
+  tf_listener_.reset();
+  if (tf_buffer_) {
+    tf_buffer_->setUsingDedicatedThread(false);
+  }
+  return result;
+}
+
+nav2_util::CallbackReturn SynchronousCostmap2DROS::on_activate(const rclcpp_lifecycle::State &)
+{
+  footprint_pub_->on_activate();
+  costmap_publisher_->on_activate();
+  for (auto & publisher : layer_publishers_) {
+    publisher->on_activate();
+  }
+
+  // Nav2 waits for a robot transform during activation and for a map update in start().
+  // Odometry callbacks can only populate the buffer after the adapter starts spinning.
+  initialized_ = true;
+  start();
+  initialized_ = false;
+  dyn_params_handler = add_on_set_parameters_callback(
+    [this](const std::vector<rclcpp::Parameter> & parameters) {
+      return dynamicParametersCallback(parameters);
+    });
+  return nav2_util::CallbackReturn::SUCCESS;
+}
+
+nav2_util::CallbackReturn SynchronousCostmap2DROS::on_deactivate(const rclcpp_lifecycle::State &)
+{
+  remove_on_set_parameters_callback(dyn_params_handler.get());
+  dyn_params_handler.reset();
+  stop();
+
+  footprint_pub_->on_deactivate();
+  costmap_publisher_->on_deactivate();
+  for (auto & publisher : layer_publishers_) {
+    publisher->on_deactivate();
+  }
+  return nav2_util::CallbackReturn::SUCCESS;
+}
+
+void SynchronousCostmap2DROS::syncAndPublish()
+{
+  std::lock_guard<std::mutex> lock(_dynamic_parameter_mutex);
+  updateMap();
+  if (publish_cycle_.nanoseconds() <= 0 || !layered_costmap_->isInitialized()) {
+    return;
+  }
+
+  unsigned int x0, y0, xn, yn;
+  layered_costmap_->getBounds(&x0, &xn, &y0, &yn);
+  costmap_publisher_->updateBounds(x0, xn, y0, yn);
+  for (auto & publisher : layer_publishers_) {
+    publisher->updateBounds(x0, xn, y0, yn);
+  }
+
+  const auto current_time = now();
+  if (current_time >= last_publish_ + publish_cycle_ || current_time < last_publish_) {
+    costmap_publisher_->publishCostmap();
+    for (auto & publisher : layer_publishers_) {
+      publisher->publishCostmap();
+    }
+    last_publish_ = current_time;
+  }
+}
 
 AdapterNode::AdapterNode()
 : LifecycleNode("mppi_local_planner_node", rclcpp::NodeOptions(), false)

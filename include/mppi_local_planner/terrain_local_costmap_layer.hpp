@@ -29,6 +29,7 @@ public:
   // Stamp of the nonempty observation last projected into the rolling grid.
   int64_t projectedStamp();
   bool hasPendingObservation();
+  bool isObservationClear();
   void matchSize() override;
   void reset() override;
   bool isClearable() override {return true;}
@@ -61,7 +62,7 @@ private:
   // The Costmap2D mutex protects the observation and cell data.
   Cloud::ConstSharedPtr latest_cloud_;
   bool has_projected_{false};
-  int64_t projected_observation_stamp_{0};
+  bool clear_observation_{false};
   int64_t projected_stamp_{0};
   rclcpp::Time observation_stamp_{0, 0, RCL_ROS_TIME};
   rclcpp::Time localization_reset_stamp_{0, 0, RCL_ROS_TIME};

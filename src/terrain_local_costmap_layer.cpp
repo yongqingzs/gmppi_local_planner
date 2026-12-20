@@ -153,6 +153,7 @@ void TerrainLocalCostmapLayer::receiveCloud(Cloud::ConstSharedPtr cloud)
   }
   observation_stamp_ = observation_stamp;
   latest_cloud_ = std::move(cloud);
+  has_projected_ = false;
 }
 
 void TerrainLocalCostmapLayer::receiveReset(const Header & message)
@@ -176,8 +177,13 @@ int64_t TerrainLocalCostmapLayer::projectedStamp()
 bool TerrainLocalCostmapLayer::hasPendingObservation()
 {
   std::lock_guard<mutex_t> lock(*getMutex());
-  return latest_cloud_ &&
-         (!has_projected_ || observation_stamp_.nanoseconds() != projected_observation_stamp_);
+  return latest_cloud_ && !has_projected_;
+}
+
+bool TerrainLocalCostmapLayer::isObservationClear()
+{
+  std::lock_guard<mutex_t> lock(*getMutex());
+  return clear_observation_;
 }
 
 void TerrainLocalCostmapLayer::matchSize()
@@ -185,7 +191,7 @@ void TerrainLocalCostmapLayer::matchSize()
   std::lock_guard<mutex_t> lock(*getMutex());
   nav2_costmap_2d::CostmapLayer::matchSize();
   has_projected_ = false;
-  projected_observation_stamp_ = 0;
+  clear_observation_ = false;
   projected_stamp_ = 0;
 }
 
@@ -194,7 +200,7 @@ void TerrainLocalCostmapLayer::reset()
   std::lock_guard<mutex_t> lock(*getMutex());
   latest_cloud_.reset();
   has_projected_ = false;
-  projected_observation_stamp_ = 0;
+  clear_observation_ = false;
   projected_stamp_ = 0;
   if (costmap_) {
     resetMaps();
@@ -216,7 +222,6 @@ void TerrainLocalCostmapLayer::updateBounds(
     (clock_->now() - observation_stamp_).seconds() > observation_timeout_;
   useExtraBounds(min_x, min_y, max_x, max_y);
   if (latest_cloud_ && !observation_expired && has_projected_ && current_ &&
-    projected_observation_stamp_ == observation_stamp_.nanoseconds() &&
     origin_x_ == master.getOriginX() && origin_y_ == master.getOriginY())
   {
     return;
@@ -235,20 +240,20 @@ void TerrainLocalCostmapLayer::updateBounds(
     latest_cloud_.reset();
     current_ = false;
     has_projected_ = false;
-    projected_observation_stamp_ = 0;
+    clear_observation_ = false;
     projected_stamp_ = 0;
     return;
   }
 
   current_ = projectCloud(*latest_cloud_, robot_x, robot_y);
   has_projected_ = current_;
-  projected_observation_stamp_ = current_ ? observation_stamp_.nanoseconds() : 0;
   projected_stamp_ = current_ && latest_cloud_->width && latest_cloud_->height &&
-    !latest_cloud_->data.empty() ? projected_observation_stamp_ : 0;
+    !latest_cloud_->data.empty() ? observation_stamp_.nanoseconds() : 0;
 }
 
 bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x, double robot_y)
 {
+  clear_observation_ = false;
   if (cloud.width == 0 || cloud.height == 0) {
     return true;
   }
@@ -326,6 +331,8 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
   }
 
   const auto range_squared = max_range_ * max_range_;
+  bool all_clear = true;
+  bool evaluated_point = false;
   for (std::size_t row = 0; row < cloud.height; ++row) {
     for (std::size_t col = 0; col < cloud.width; ++col) {
       const auto * point = cloud.data.data() + row * cloud.row_step + col * point_step;
@@ -343,13 +350,16 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
       const float point_x = read(x, *x_field);
       const float point_y = read(y, *y_field);
       const float point_z = read(z, *z_field);
+      const float point_intensity = intensity_field ? read(intensity, *intensity_field) : 0.0f;
       const auto cost = intensity_field ?
-        intensityToCost(read(intensity, *intensity_field), obstacle_threshold_, cost_threshold_) :
+        intensityToCost(point_intensity, obstacle_threshold_, cost_threshold_) :
         nav2_costmap_2d::LETHAL_OBSTACLE;
 
+      all_clear = all_clear && std::isfinite(point_intensity);
       if (cost == nav2_costmap_2d::NO_INFORMATION ||
         !std::isfinite(point_x) || !std::isfinite(point_y) || !std::isfinite(point_z))
       {
+        all_clear = false;
         continue;
       }
 
@@ -361,6 +371,8 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
         continue;
       }
 
+      evaluated_point = true;
+      all_clear = all_clear && cost == nav2_costmap_2d::FREE_SPACE;
       unsigned int mx, my;
       if (worldToMap(world.x(), world.y(), mx, my)) {
         const auto previous = getCost(mx, my);
@@ -369,6 +381,7 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
       }
     }
   }
+  clear_observation_ = all_clear && evaluated_point;
   return true;
 }
 

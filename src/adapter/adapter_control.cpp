@@ -39,8 +39,9 @@ void AdapterNode::tick()
   pose.pose = odom_->pose.pose;
 
   auto * map = costmap_->getCostmap();
-  costmap_->updateMap();
+  costmap_->syncAndPublish();
 
+  bool clear_preview;
   {
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
     projected_stamp_ = terrain_layer_->projectedStamp();
@@ -51,6 +52,7 @@ void AdapterNode::tick()
       suspend("terrain_costmap_stale");
       return;
     }
+    clear_preview = terrain_layer_->isObservationClear();
   }
   geometry_msgs::msg::PolygonStamped footprint;
   footprint.header = pose.header;
@@ -58,10 +60,10 @@ void AdapterNode::tick()
     pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation),
     costmap_->getRobotFootprint(), footprint);
   footprint_->publish(footprint);
-  runControl(pose, time);
+  runControl(pose, time, clear_preview);
 }
 
-void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
+void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool clear_preview)
 {
   Path plan;
   if (!transformPlan(pose, plan)) {
@@ -85,13 +87,18 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     }
   }
   const double goal_distance = distance(pose.pose.position, goal.pose.position);
+  const double vertical_distance = std::abs(goal.pose.position.z - pose.pose.position.z);
+  const double max_vertical_distance =
+    get_parameter("FollowPath.max_vertical_distance").as_double();
+  goal_checker_.max_vertical_distance = max_vertical_distance;
+  const bool within_vertical_distance = vertical_distance <= max_vertical_distance;
   Pose follower_goal = goal;
   if (path_output_) {
     follower_goal.header.frame_id = odom_->header.frame_id;
   }
   const double final_approach_distance = path_output_ ?
     std::max(final_enter_, goal_checker_.xy) : final_enter_;
-  publishGoal(follower_goal, goal_distance <= final_approach_distance);
+  publishGoal(follower_goal, within_vertical_distance && goal_distance <= final_approach_distance);
   if (goal_checker_.isGoalReached(pose.pose, goal.pose, odom_->twist.twist)) {
     finishMotion();
     return;
@@ -141,7 +148,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
     deviation_since_ = {};
   }
 
-  if (goal_checker_.position_only && goal_distance <= final_enter_) {
+  if (goal_checker_.position_only && within_vertical_distance && goal_distance <= final_enter_) {
     plan.poses.back().pose.orientation = pose.pose.orientation;
   }
   controller_.setPlan(plan);
@@ -201,7 +208,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time)
   if (turn_preview_) {
     turn_preview_->publish(optimal.poses.front().header);
   }
-  if (clear_preview_ && policy_ != "stop") {
+  if (clear_preview_ && policy_ != "stop" && clear_preview) {
     clear_preview_->publish(optimal.poses.front().header);
   }
   local_path_->publish(optimal);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <array>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <string>
@@ -52,6 +53,9 @@ Cloud::SharedPtr makeCloud(
       "z", 1, Field::FLOAT32);
   }
   modifier.resize(points.size());
+  if (points.empty()) {
+    return cloud;
+  }
 
   sensor_msgs::PointCloud2Iterator<float> x(*cloud, "x"), y(*cloud, "y"), z(*cloud, "z");
   for (const auto & point : points) {
@@ -195,6 +199,64 @@ TEST_P(TerrainLocalCostmapLayerTest, ClearsOnReset)
   EXPECT_FALSE(layer_->isCurrent());
 }
 
+TEST_P(TerrainLocalCostmapLayerTest, CertifiesOnlyClearEvaluatedTerrain)
+{
+  const auto stamp = node_->now();
+  const auto project = [&](const std::vector<std::array<float, 4>> & points) {
+      auto cloud = makeCloud("map", points);
+      cloud->header.stamp = stamp;
+      layer_->receiveCloud(cloud);
+      costmap_->updateMap(0.0, 0.0, 0.0);
+      return layer_->isObservationClear();
+    };
+  const std::array<float, 4> free_point{1.0f, 0.0f, 2.0f, 1.0f};
+  const std::array<float, 4> out_of_range{4.5f, 0.0f, 2.0f, 0.0f};
+  const std::array<float, 4> out_of_height{1.0f, 0.0f, 3.5f, 0.0f};
+  const auto nan = std::numeric_limits<float>::quiet_NaN();
+  const auto inf = std::numeric_limits<float>::infinity();
+
+  EXPECT_FALSE(layer_->isObservationClear());
+  EXPECT_TRUE(project({free_point, {4.0f, 0.0f, 3.0f, 1.0f}}));
+  EXPECT_FALSE(project({free_point, {2.0f, 0.0f, 2.0f, 0.0f}}));
+  EXPECT_FALSE(project({free_point, {2.0f, 0.0f, 2.0f, 0.2f}}));
+  EXPECT_FALSE(project({free_point, {2.0f, 0.0f, 2.0f, 0.999f}}));
+  EXPECT_FALSE(project({free_point, {nan, 0.0f, 3.5f, 1.0f}}));
+  EXPECT_FALSE(project({free_point, {4.5f, 0.0f, 2.0f, nan}}));
+  EXPECT_FALSE(project({free_point, {4.5f, 0.0f, 2.0f, inf}}));
+  EXPECT_TRUE(project({free_point, out_of_range, out_of_height}));
+  EXPECT_FALSE(project({out_of_range, out_of_height}));
+  EXPECT_FALSE(project({}));
+}
+
+TEST_P(TerrainLocalCostmapLayerTest, InvalidatesClearObservation)
+{
+  const auto project_free = [this]() {
+      layer_->receiveCloud(makeCloud("map", {{1.0f, 0.0f, 2.0f, 1.0f}}));
+      costmap_->updateMap(0.0, 0.0, 0.0);
+      return layer_->isObservationClear();
+    };
+
+  ASSERT_TRUE(project_free());
+  layer_->matchSize();
+  EXPECT_FALSE(layer_->isObservationClear());
+
+  ASSERT_TRUE(project_free());
+  layer_->reset();
+  EXPECT_FALSE(layer_->isObservationClear());
+
+  ASSERT_TRUE(project_free());
+  auto malformed = makeCloud("map", {{1.0f, 0.0f, 2.0f, 1.0f}});
+  malformed->data.clear();
+  layer_->receiveCloud(malformed);
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->isObservationClear());
+
+  ASSERT_TRUE(project_free());
+  rclcpp::sleep_for(std::chrono::milliseconds(550));
+  costmap_->updateMap(0.0, 0.0, 0.0);
+  EXPECT_FALSE(layer_->isObservationClear());
+}
+
 TEST_P(TerrainLocalCostmapLayerTest, BoundsLatestTransformFallbackByCloudTimestamp)
 {
   tf_->setUsingDedicatedThread(false);
@@ -286,6 +348,7 @@ TEST_P(TerrainLocalCostmapLayerTest, TransformsBodyCloudWithoutIntensity)
     "horizon", {{0.0f, 0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 1.5f, 0.0f}}, false));
   costmap_->updateMap(0.0, 0.0, 0.0);
   EXPECT_TRUE(layer_->isCurrent());
+  EXPECT_FALSE(layer_->isObservationClear());
   EXPECT_EQ(masterCost(1.0, 0.0), LETHAL_OBSTACLE);
   EXPECT_EQ(masterCost(2.0, 0.0), FREE_SPACE);
 }

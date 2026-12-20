@@ -26,6 +26,7 @@ bool AdapterNode::ArrivalChecker::isGoalReached(
   const Twist &)
 {
   return distance(pose.position, goal.position) <= xy &&
+         std::abs(goal.position.z - pose.position.z) <= max_vertical_distance &&
          (position_only ||
          std::abs(yawError(tf2::getYaw(goal.orientation), tf2::getYaw(pose.orientation))) <= yaw);
 }

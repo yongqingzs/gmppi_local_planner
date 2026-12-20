@@ -21,6 +21,7 @@
 #include "inspection_interfaces/srv/navigation_task.hpp"
 #include "mppi_local_planner/controller.hpp"
 #include "nav2_core/goal_checker.hpp"
+#include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "rcl_interfaces/srv/set_parameters.hpp"
@@ -44,6 +45,19 @@ class TerrainLocalCostmapLayer;
 
 namespace mppi_local_planner::adapter
 {
+
+class SynchronousCostmap2DROS : public nav2_costmap_2d::Costmap2DROS
+{
+public:
+  using nav2_costmap_2d::Costmap2DROS::Costmap2DROS;
+
+  void syncAndPublish();
+
+protected:
+  nav2_util::CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override;
+  nav2_util::CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override;
+  nav2_util::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & state) override;
+};
 
 class AdapterNode final : public rclcpp_lifecycle::LifecycleNode
 {
@@ -70,6 +84,7 @@ private:
   struct ArrivalChecker final : nav2_core::GoalChecker
   {
     double xy{0.1}, yaw{0.08726646};
+    double max_vertical_distance{1.2};
     bool position_only{false};
 
     void initialize(
@@ -151,7 +166,7 @@ private:
   static void field(Status & status, const std::string & key, const std::string & value);
 
   void tick();
-  void runControl(const Pose & pose, Clock::time_point time);
+  void runControl(const Pose & pose, Clock::time_point time, bool clear_preview);
   void transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal);
   void publishCommand(Twist twist, double goal_distance);
   void stop();
@@ -159,7 +174,7 @@ private:
 
   MPPIController controller_;
   ArrivalChecker goal_checker_;
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_;
+  std::shared_ptr<SynchronousCostmap2DROS> costmap_;
   std::unique_ptr<nav2_util::NodeThread> costmap_thread_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
   std::shared_ptr<TerrainLocalCostmapLayer> terrain_layer_;

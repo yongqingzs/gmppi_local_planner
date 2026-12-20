@@ -15,6 +15,7 @@ from builtin_interfaces.msg import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import PoseStamped, Twist
 from inspection_interfaces.srv import LocalPlannerConfigure, NavigationTask
+from nav2_msgs.msg import Costmap, CostmapUpdate
 from nav_msgs.msg import Odometry, Path as NavPath
 from rcl_interfaces.msg import SetParametersResult
 from rcl_interfaces.srv import GetParameters, SetParameters, SetParametersAtomically
@@ -53,6 +54,7 @@ class Adapter:
         self.block = self.replan = self.preview = self.clear_preview = None
         self.sequence = 0
         self.obstacle = False
+        self.side_obstacle = False
         self.active_plan = None
         self.active_lease = None
 
@@ -83,10 +85,13 @@ class Adapter:
         odom.pose.pose.orientation.z = math.sin(self.yaw / 2)
         odom.pose.pose.orientation.w = math.cos(self.yaw / 2)
         self.odom.publish(odom)
-        points = [(0.0, 2.0, 0.0, 1.0)]
+        points = [(0.0, 2.0, self.z, 1.0)]
         if self.obstacle:
             points.append((self.x + 1.5 * math.cos(self.yaw),
                            self.y + 1.5 * math.sin(self.yaw), self.z, 0.0))
+        if self.side_obstacle:
+            points.append((self.x + 2.0 * math.sin(self.yaw),
+                           self.y - 2.0 * math.cos(self.yaw), self.z, 0.0))
         fields = [
             PointField(name=name, offset=i * 4, datatype=PointField.FLOAT32, count=1)
             for i, name in enumerate(('x', 'y', 'z', 'intensity'))
@@ -410,6 +415,64 @@ class TestMppiAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), odom_frame='world') as adapter:
                 check_navigation_services_and_stop(adapter)
+
+    def test_clear_preview_requires_clear_terrain(self):
+        """Keep publishing rollouts while withholding clear previews for an off-route obstacle."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path') as adapter:
+                costmap_has_obstacle = False
+
+                def observe_costmap(message):
+                    nonlocal costmap_has_obstacle
+                    costmap_has_obstacle = 254 in message.data
+
+                topic = '/mppi_local_planner_node/costmap_raw'
+                adapter.node.create_subscription(Costmap, topic, observe_costmap, 5)
+                adapter.node.create_subscription(
+                    CostmapUpdate, topic + '_updates', observe_costmap, 5)
+
+                def has_clear_preview():
+                    return (adapter.path and adapter.path.poses
+                            and adapter.clear_preview == adapter.path.poses[0].header)
+
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(has_clear_preview))
+
+                adapter.side_obstacle = True
+                self.assertTrue(adapter.wait(lambda: costmap_has_obstacle))
+                previous_preview = adapter.preview
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.preview != previous_preview and adapter.path.poses
+                    and adapter.preview == adapter.path.poses[0].header))
+                previous_clear = adapter.clear_preview
+                self.assertFalse(adapter.wait(
+                    lambda: adapter.clear_preview != previous_clear, duration=0.35))
+                self.assertEqual(adapter.state.data, 1)
+                self.assertNotEqual(adapter.clear_preview, adapter.path.poses[0].header)
+
+                adapter.side_obstacle = False
+                self.assertTrue(adapter.wait(has_clear_preview))
+
+    def test_arrival_requires_matching_floor(self):
+        """Keep running until vertical separation is within the FollowPath tolerance."""
+        for goal_z in (3.0, -3.0):
+            with self.subTest(goal_z=goal_z), tempfile.TemporaryDirectory(
+                    dir=Path.cwd()) as directory:
+                with run_adapter(Path(directory)) as adapter:
+                    plan = adapter.make_plan(0)
+                    plan.poses[-1].pose.position.z = goal_z
+                    adapter.configure(1, plan=plan)
+                    adapter.active_plan = plan
+                    self.assertTrue(adapter.wait(lambda: adapter.goal is not None))
+                    self.assertFalse(json.loads(adapter.goal.data)['final_approach'])
+                    self.assertEqual(adapter.state.data, 1)
+                    self.assertFalse(adapter.wait(lambda: adapter.state.data == 2, duration=0.35))
+
+                    adapter.z = goal_z * 2.0 / 3.0
+                    self.assertTrue(adapter.wait(lambda: adapter.state.data == 2))
+                    self.assertTrue(json.loads(adapter.goal.data)['final_approach'])
 
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""
