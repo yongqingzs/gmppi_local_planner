@@ -474,6 +474,24 @@ class TestMppiAdapter(unittest.TestCase):
                     self.assertTrue(adapter.wait(lambda: adapter.state.data == 2))
                     self.assertTrue(json.loads(adapter.goal.data)['final_approach'])
 
+    def test_path_output_uses_same_floor_follower_goal(self):
+        """Publish the last reachable-height waypoint when the terminal pose is overhead."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', odom_frame='world') as adapter:
+                plan = adapter.make_plan(10)
+                terminal_plan = adapter.make_plan(0)
+                terminal_plan.poses[-1].pose.position.z += 3.0
+                adapter.configure(1, plan=terminal_plan, planner_only=True)
+                adapter.active_plan = plan
+
+                self.assertTrue(adapter.wait(lambda: adapter.goal is not None))
+                goal = json.loads(adapter.goal.data)
+                waypoint = plan.poses[-1].pose.position
+                self.assertFalse(goal['final_approach'])
+                self.assertEqual(goal['terminal_pose']['frame_id'], 'world')
+                self.assertEqual(goal['terminal_pose']['position'],
+                                 [waypoint.x, waypoint.y, waypoint.z])
+
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -481,7 +499,7 @@ class TestMppiAdapter(unittest.TestCase):
                     Path(directory), gait_switch=True, output_mode='path',
                     odom_frame='world') as adapter:
                 def has_preview():
-                    return (adapter.path and len(adapter.path.poses) == adapter.time_steps + 1
+                    return (adapter.path and len(adapter.path.poses) >= 2
                             and adapter.preview == adapter.path.poses[0].header)
 
                 def empty_path():
@@ -522,9 +540,12 @@ class TestMppiAdapter(unittest.TestCase):
                 start = path.poses[0].pose
                 self.assertAlmostEqual(start.position.x, 0.0)
                 self.assertAlmostEqual(start.position.y, 0.0)
-                self.assertAlmostEqual(start.orientation.w, 1.0)
+                second = path.poses[1].pose.position
+                self.assertAlmostEqual(2 * math.atan2(start.orientation.z, start.orientation.w),
+                                       math.atan2(second.y, second.x))
                 self.assertTrue(all(point.pose.position.z == 0.0 for point in path.poses))
-                self.assertGreater(path.poses[-1].pose.position.x, 0.05)
+                self.assertAlmostEqual(path.poses[-1].pose.position.x, 1.0, delta=0.05)
+                self.assertTrue(10 <= len(path.poses) <= 17)
                 self.assertTrue(adapter.wait(lambda: adapter.goal is not None))
                 goal = json.loads(adapter.goal.data)
                 self.assertEqual((goal['schema_version'], goal['task_id'], goal['segment_id']),

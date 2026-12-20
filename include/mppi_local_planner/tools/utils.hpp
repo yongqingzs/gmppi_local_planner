@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <limits>
 #include <memory>
@@ -217,18 +219,34 @@ inline models::Path toTensor(const nav_msgs::msg::Path & path)
   return result;
 }
 
+inline bool exceedsVerticalGoalTolerance(double difference, double limit)
+{
+  // Fast-math assumes std::isfinite is always true. Check the IEEE 754 exponent directly.
+  static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == sizeof(std::uint64_t));
+  std::uint64_t bits;
+  std::memcpy(&bits, &limit, sizeof(bits));
+  constexpr std::uint64_t exponent_mask = 0x7ff0000000000000ULL;
+  const bool finite = (bits & exponent_mask) != exponent_mask;
+  return finite && std::abs(difference) > limit;
+}
+
 /**
  * @brief Check if the robot pose is within the Goal Checker's tolerances to goal
- * @param global_checker Pointer to the goal checker
+ * @param goal_checker Pointer to the goal checker
  * @param robot Pose of robot
  * @param goal Goal pose
+ * @param max_vertical_distance Maximum allowed vertical separation, if finite
  * @return bool If robot is within goal checker tolerances to the goal
  */
 inline bool withinPositionGoalTolerance(
   nav2_core::GoalChecker * goal_checker,
   const geometry_msgs::msg::Pose & robot,
-  const geometry_msgs::msg::Pose & goal)
+  const geometry_msgs::msg::Pose & goal,
+  double max_vertical_distance = std::numeric_limits<double>::infinity())
 {
+  if (exceedsVerticalGoalTolerance(robot.position.z - goal.position.z, max_vertical_distance)) {
+    return false;
+  }
   if (goal_checker) {
     geometry_msgs::msg::Pose pose_tolerance;
     geometry_msgs::msg::Twist velocity_tolerance;
@@ -254,13 +272,18 @@ inline bool withinPositionGoalTolerance(
  * @param pose_tolerance Pose tolerance to use
  * @param robot Pose of robot
  * @param goal Goal pose
+ * @param max_vertical_distance Maximum allowed vertical separation, if finite
  * @return bool If robot is within tolerance to the goal
  */
 inline bool withinPositionGoalTolerance(
   float pose_tolerance,
   const geometry_msgs::msg::Pose & robot,
-  const geometry_msgs::msg::Pose & goal)
+  const geometry_msgs::msg::Pose & goal,
+  double max_vertical_distance = std::numeric_limits<double>::infinity())
 {
+  if (exceedsVerticalGoalTolerance(robot.position.z - goal.position.z, max_vertical_distance)) {
+    return false;
+  }
   const double & dist_sq =
     std::pow(goal.position.x - robot.position.x, 2) +
     std::pow(goal.position.y - robot.position.y, 2);

@@ -1346,6 +1346,27 @@ TEST_F(RouteProgressCriticTest, PrefersConvergingToGoalPositionAndYaw)
   EXPECT_NEAR(costs(1), 10.0f * (0.2f / 1.4f + 0.25f / 2.0f), 1e-5f);
 }
 
+TEST_F(RouteProgressCriticTest, ScoresRouteForGoalOnAnotherFloor)
+{
+  state.pose.pose.position = goal.position;
+  goal.position.z = 3.0;
+  trajectories.x.fill(9.0f);
+  xt::view(state.vx, 1, xt::all()) = -1.0f;
+
+  critic.score(data);
+
+  ASSERT_TRUE(data.furthest_reached_path_point.has_value());
+  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 1.5f / 2.0f, 1e-5f);
+
+  goal.position.z = 0.5;
+  costs.fill(0.0f);
+  data.furthest_reached_path_point.reset();
+  critic.score(data);
+
+  EXPECT_FALSE(data.furthest_reached_path_point.has_value());
+  EXPECT_NEAR(costs(0), costs(1), 1e-5f);
+}
+
 TEST(CriticTests, PathAlignCritic)
 {
   // Standard preamble

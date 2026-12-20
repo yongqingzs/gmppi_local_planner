@@ -167,6 +167,7 @@ private:
 
   void tick();
   void runControl(const Pose & pose, Clock::time_point time, bool clear_preview);
+  void prepareFollowerPath(Path & path, const Pose & goal, bool final_approach);
   void transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal);
   void publishCommand(Twist twist, double goal_distance);
   void stop();

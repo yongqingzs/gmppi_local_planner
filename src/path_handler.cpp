@@ -49,7 +49,7 @@ void PathHandler::initialize(
       const double distance = param.as_double();
       max_robot_pose_search_dist_ = distance < 0.0 ? horizon_search_dist : distance;
     });
-  getParam(max_vertical_distance_, "max_vertical_distance", 1.2);
+  getParam(max_vertical_distance_, "max_vertical_distance", 1.2, ParameterType::DynamicShared);
   getParam(prune_distance_, "prune_distance", 1.5);
   getParam(transform_tolerance_, "transform_tolerance", 0.1);
   getParam(enforce_path_inversion_, "enforce_path_inversion", false);

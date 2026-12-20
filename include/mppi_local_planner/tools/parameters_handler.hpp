@@ -32,7 +32,7 @@ namespace mppi_local_planner
 /**
  * @class Parameter Type enum
  */
-enum class ParameterType { Dynamic, Static };
+enum class ParameterType { Dynamic, Static, DynamicShared };
 
 /**
  * @class mppi_local_planner::ParametersHandler
@@ -102,7 +102,7 @@ public:
     * @param name Name of parameter
     */
   template<typename T>
-  void setDynamicParamCallback(T & setting, const std::string & name);
+  void setDynamicParamCallback(T & setting, const std::string & name, bool shared = false);
 
   /**
     * @brief Get mutex lock for changing parameters
@@ -209,8 +209,8 @@ void ParametersHandler::getParam(
 
   setParam<ParamT>(setting, name, node);
 
-  if (param_type == ParameterType::Dynamic) {
-    setDynamicParamCallback(setting, name);
+  if (param_type != ParameterType::Static) {
+    setDynamicParamCallback(setting, name, param_type == ParameterType::DynamicShared);
   }
 }
 
@@ -224,9 +224,11 @@ void ParametersHandler::setParam(
 }
 
 template<typename T>
-void ParametersHandler::setDynamicParamCallback(T & setting, const std::string & name)
+void ParametersHandler::setDynamicParamCallback(
+  T & setting, const std::string & name, bool shared)
 {
-  if (get_param_callbacks_.find(name) != get_param_callbacks_.end()) {
+  const auto existing = get_param_callbacks_.find(name);
+  if (existing != get_param_callbacks_.end() && !shared) {
     return;
   }
 
@@ -238,7 +240,15 @@ void ParametersHandler::setDynamicParamCallback(T & setting, const std::string &
       }
     };
 
-  addDynamicParamCallback(name, callback);
+  if (existing == get_param_callbacks_.end()) {
+    addDynamicParamCallback(name, callback);
+  } else {
+    addDynamicParamCallback(
+      name, [previous = existing->second, callback](const rclcpp::Parameter & param) {
+        previous(param);
+        callback(param);
+      });
+  }
 
   if (verbose_) {
     RCLCPP_INFO(logger_, "Dynamic Parameter added %s", name.c_str());

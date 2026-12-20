@@ -180,6 +180,23 @@ TEST(UtilsTests, WithTolTests)
   EXPECT_FALSE(withinPositionGoalTolerance(goal_checker, pose, goal));
 }
 
+TEST(UtilsTests, PositionGoalToleranceChecksVerticalDistanceWhenProvided)
+{
+  geometry_msgs::msg::Pose robot;
+  auto goal = robot;
+  TestGoalChecker goal_checker;
+
+  goal.position.z = 3.0;
+  EXPECT_FALSE(withinPositionGoalTolerance(0.25f, robot, goal, 1.2));
+  EXPECT_FALSE(withinPositionGoalTolerance(&goal_checker, robot, goal, 1.2));
+  EXPECT_TRUE(withinPositionGoalTolerance(0.25f, robot, goal));
+  EXPECT_TRUE(withinPositionGoalTolerance(&goal_checker, robot, goal));
+
+  goal.position.z = 0.5;
+  EXPECT_TRUE(withinPositionGoalTolerance(0.25f, robot, goal, 1.2));
+  EXPECT_TRUE(withinPositionGoalTolerance(&goal_checker, robot, goal, 1.2));
+}
+
 TEST(UtilsTests, AnglesTests)
 {
   // Test angle normalization by creating insane angles

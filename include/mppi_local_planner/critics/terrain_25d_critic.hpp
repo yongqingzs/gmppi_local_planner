@@ -41,6 +41,7 @@ private:
   float clearance_weight_;
   float stair_clearance_scale_;
   float near_goal_distance_;
+  double max_vertical_distance_;
   bool consider_footprint_;
   int trajectory_point_step_;
   int power_;

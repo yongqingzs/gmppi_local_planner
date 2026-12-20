@@ -5,9 +5,12 @@
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include "adapter_node.hpp"
 #include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "nav2_costmap_2d/cost_values.hpp"
 
 namespace mppi_local_planner::adapter
 {
@@ -73,17 +76,13 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool cle
   trimPlan(pose, plan);
   Pose goal = plan.poses.back();
   const auto & policy = follower_policy_ ? follower_policy_ : planner_policy_;
-  if (policy && !policy->terminal_pose.header.frame_id.empty()) {
+  const bool has_terminal_pose = policy && !policy->terminal_pose.header.frame_id.empty();
+  if (has_terminal_pose) {
     goal = policy->terminal_pose;
     goal.header.stamp = pose.header.stamp;
     if (!transformPose(goal, frame_)) {
       suspend("terminal_pose_transform");
       return;
-    }
-    if (distance(goal.pose.position, plan.poses.back().pose.position) <= 0.05) {
-      plan.poses.back() = goal;
-    } else {
-      plan.poses.push_back(goal);
     }
   }
   const double goal_distance = distance(pose.pose.position, goal.pose.position);
@@ -94,11 +93,26 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool cle
   const bool within_vertical_distance = vertical_distance <= max_vertical_distance;
   Pose follower_goal = goal;
   if (path_output_) {
+    if (!within_vertical_distance) {
+      const auto same_level = std::find_if(
+        plan.poses.rbegin(), plan.poses.rend(), [&](const Pose & point) {
+          return std::abs(point.pose.position.z - pose.pose.position.z) <= max_vertical_distance;
+        });
+      follower_goal = same_level != plan.poses.rend() ? *same_level : plan.poses.back();
+    }
     follower_goal.header.frame_id = odom_->header.frame_id;
+  }
+  if (has_terminal_pose) {
+    if (distance(goal.pose.position, plan.poses.back().pose.position) <= 0.05) {
+      plan.poses.back() = goal;
+    } else {
+      plan.poses.push_back(goal);
+    }
   }
   const double final_approach_distance = path_output_ ?
     std::max(final_enter_, goal_checker_.xy) : final_enter_;
-  publishGoal(follower_goal, within_vertical_distance && goal_distance <= final_approach_distance);
+  const bool final_approach = within_vertical_distance && goal_distance <= final_approach_distance;
+  publishGoal(follower_goal, final_approach);
   if (goal_checker_.isGoalReached(pose.pose, goal.pose, odom_->twist.twist)) {
     finishMotion();
     return;
@@ -180,6 +194,7 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool cle
       if (rollout.shape()[0] == 0) {
         throw std::runtime_error("empty MPPI trajectory");
       }
+      prepareFollowerPath(optimal, goal, final_approach);
       transformRolloutToBody(optimal, pose, goal);
     }
   } catch (const std::exception & error) {
@@ -217,6 +232,98 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool cle
   }
 }
 
+void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final_approach)
+{
+  if (path.poses.empty()) {
+    return;
+  }
+
+  constexpr double collision_step = 0.05;
+  constexpr double sample_spacing = 0.08;
+  const auto interpolate = [](const auto & start, const auto & end, double fraction) {
+      auto point = start;
+      point.x += fraction * (end.x - start.x);
+      point.y += fraction * (end.y - start.y);
+      point.z += fraction * (end.z - start.z);
+      return point;
+    };
+  auto * map = costmap_->getCostmap();
+  std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+  const auto is_clear = [map](const auto & point) {
+      unsigned int x, y;
+      return map->worldToMap(point.x, point.y, x, y) &&
+             map->getCost(x, y) < nav2_costmap_2d::LETHAL_OBSTACLE;
+    };
+  const auto & tail = path.poses.back().pose.position;
+  const auto & target = goal.pose.position;
+  const double gap = distance(tail, target);
+  if (final_approach && gap > collision_step) {
+    const auto steps = static_cast<std::size_t>(std::ceil(gap / collision_step));
+    std::size_t i = 0;
+    for (; i < steps; ++i) {
+      if (!is_clear(interpolate(tail, target, static_cast<double>(i) / steps))) {
+        break;
+      }
+    }
+    if (i == steps && is_clear(target)) {
+      path.poses.push_back(goal);
+    }
+  }
+
+  std::vector<double> arc_lengths(path.poses.size(), 0.0);
+  for (std::size_t i = 1; i < path.poses.size(); ++i) {
+    arc_lengths[i] = arc_lengths[i - 1] +
+      distance(path.poses[i - 1].pose.position, path.poses[i].pose.position);
+  }
+  const double length = arc_lengths.back();
+  if (length == 0.0) {
+    return;
+  }
+
+  const auto segments = std::max<std::size_t>(1, std::lround(length / sample_spacing));
+  std::vector<Pose> resampled;
+  resampled.reserve(segments + 1);
+  resampled.push_back(path.poses.front());
+  std::size_t end = 1;
+  for (std::size_t i = 1; i < segments; ++i) {
+    const double arc = length * i / segments;
+    while (arc_lengths[end] < arc) {
+      ++end;
+    }
+    const double fraction = (arc - arc_lengths[end - 1]) /
+      (arc_lengths[end] - arc_lengths[end - 1]);
+    auto sample = path.poses[end - 1];
+    sample.pose.position = interpolate(sample.pose.position, path.poses[end].pose.position,
+        fraction);
+    resampled.push_back(sample);
+  }
+  resampled.push_back(path.poses.back());
+
+  auto smoothed = resampled;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (std::size_t i = 1; i + 1 < resampled.size(); ++i) {
+      const auto midpoint = interpolate(
+        resampled[i - 1].pose.position, resampled[i + 1].pose.position, 0.5);
+      const auto point = interpolate(resampled[i].pose.position, midpoint, 0.25);
+      smoothed[i].pose.position = is_clear(point) ? point : resampled[i].pose.position;
+    }
+    resampled.swap(smoothed);
+  }
+  lock.unlock();
+
+  for (std::size_t i = 0; i < resampled.size(); ++i) {
+    const std::size_t start = std::min(i, resampled.size() - 2);
+    const auto & from = resampled[start].pose.position;
+    const auto & to = resampled[start + 1].pose.position;
+    if (from.x != to.x || from.y != to.y) {
+      tf2::Quaternion heading;
+      heading.setRPY(0, 0, std::atan2(to.y - from.y, to.x - from.x));
+      resampled[i].pose.orientation = tf2::toMsg(heading);
+    }
+  }
+  path.poses = std::move(resampled);
+}
+
 void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal)
 {
   const double yaw = tf2::getYaw(robot.pose.orientation);
@@ -224,6 +331,7 @@ void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const 
   const double sin_yaw = std::sin(yaw);
   // Without segment configuration, the follower reads terminal yaw from the path.
   const bool align_to_goal = !planner_policy_ &&
+    std::abs(robot.pose.position.z - goal.pose.position.z) <= goal_checker_.max_vertical_distance &&
     distance(robot.pose.position, goal.pose.position) <= 0.5;
   const double goal_yaw = tf2::getYaw(goal.pose.orientation);
   path.header.frame_id = body_frame;

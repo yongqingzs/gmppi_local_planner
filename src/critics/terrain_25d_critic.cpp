@@ -39,6 +39,10 @@ void Terrain25DCritic::initialize()
   getParam(trajectory_point_step_, "trajectory_point_step", 2);
   getParam(power_, "cost_power", 1);
   getParam(near_goal_distance_, "near_goal_distance", 0.5f);
+
+  auto getParentParam = parameters_handler_->getParamGetter(parent_name_);
+  getParentParam(max_vertical_distance_, "max_vertical_distance", 1.2,
+      ParameterType::DynamicShared);
 }
 
 void Terrain25DCritic::computeClearance(
@@ -91,7 +95,8 @@ void Terrain25DCritic::score(CriticData & data)
   const float margin = clearance_margin_ *
     (d1m_model && d1m_model->isStairMode() ? stair_clearance_scale_ : 1.0f);
   const bool score_clearance = margin > 0.0f && clearance_weight_ > 0.0f &&
-    !utils::withinPositionGoalTolerance(near_goal_distance_, data.state.pose.pose, data.goal);
+    !utils::withinPositionGoalTolerance(
+    near_goal_distance_, data.state.pose.pose, data.goal, max_vertical_distance_);
   if (score_clearance) {
     computeClearance(costmap, margin);
   }

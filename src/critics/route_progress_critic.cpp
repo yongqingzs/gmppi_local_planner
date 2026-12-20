@@ -41,6 +41,8 @@ void RouteProgressCritic::initialize()
 
   auto getParentParam = parameters_handler_->getParamGetter(parent_name_);
   getParentParam(vx_max_, "vx_max", 2.2f);
+  getParentParam(max_vertical_distance_, "max_vertical_distance", 1.2,
+      ParameterType::DynamicShared);
   int time_steps;
   float model_dt;
   getParentParam(time_steps, "time_steps", 50, ParameterType::Static);
@@ -62,8 +64,9 @@ void RouteProgressCritic::score(CriticData & data)
   }
 
   const auto & pose = data.state.pose.pose;
-  auto cost = utils::withinPositionGoalTolerance(goal_approach_distance_, pose, data.goal) ?
-    scoreGoal(data) : scoreRoute(data);
+  const bool near_goal = utils::withinPositionGoalTolerance(
+    goal_approach_distance_, pose, data.goal, max_vertical_distance_);
+  auto cost = near_goal ? scoreGoal(data) : scoreRoute(data);
   cost *= weight_;
   if (power_ > 1u) {
     data.costs += xt::pow(cost, power_);
