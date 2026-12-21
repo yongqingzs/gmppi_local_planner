@@ -120,11 +120,11 @@ void Terrain25DCritic::score(CriticData & data)
   const auto * d1m_model =
     dynamic_cast<const D1MTurnFeasibleMotionModel *>(data.motion_model.get());
   const float v = std::max(0.0f, static_cast<float>(data.state.speed.linear.x));
-  const float base_margin = std::min(clearance_margin_, 0.45f);
-  const float max_margin = std::max(clearance_margin_, 1.05f);
+  const float base_margin = std::max(0.0f, clearance_margin_);
+  const float max_margin = base_margin + 0.28f;
   const float margin = d1m_model && d1m_model->isStairMode() ?
-    clearance_margin_ * stair_clearance_scale_ :
-    std::clamp(base_margin + 0.30f * v, base_margin, max_margin);
+    base_margin * stair_clearance_scale_ :
+    std::clamp(base_margin + 0.18f * v, base_margin, max_margin);
   const bool score_clearance = margin > 0.0f && clearance_weight_ > 0.0f &&
     !utils::withinPositionGoalTolerance(
     near_goal_distance_, data.state.pose.pose, data.goal, max_vertical_distance_);

@@ -60,11 +60,11 @@ mppi_local_planner_node:
       time_steps: 50
       model_dt: 0.05
       temperature: 0.25
-      gamma: 0.06
+      gamma: 0.08
       # Negative standard deviations use the velocity limits below.
       vx_std: 0.45
       vy_std: 0.20
-      wz_std: 0.85
+      wz_std: 0.70
       regenerate_noises: true
       vx_max: 2.2
       vx_min: -0.25
@@ -96,15 +96,15 @@ mppi_local_planner_node:
         critical_cost: 250.0
         collision_cost: 1000000.0
         terrain_cost_weight: 4.0
-        clearance_margin: 0.65
-        clearance_weight: 7.0
+        clearance_margin: 0.42
+        clearance_weight: 5.5
         stair_clearance_scale: 0.25
         near_goal_distance: 0.5
       RouteProgressCritic:
         cost_weight: 50.0
         # Non-positive lookahead uses the forward rollout distance.
         lookahead_distance: -1.0
-        path_align_weight: 0.15
+        path_align_weight: 0.25
         goal_approach_distance: 1.4
         goal_angle_weight: 0.25
         backward_penalty: 1.5

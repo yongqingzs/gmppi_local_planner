@@ -422,8 +422,10 @@ bool AdapterNode::replaceWithTurnGuide(
       std::abs(desired_yaw_error) < aligned_yaw_error;
     const bool recovered_rollout = rollout_length >= 0.70 && !short_retreat &&
       front_clear && (guide_yaw_err < 0.44 || rollout_init_yaw_err < 0.44);
+    const bool escaped_aligned = front_clear && guide_yaw_err < aligned_yaw_error &&
+      rollout_length >= 0.35 && !short_retreat;
     turn_guide_exit_count_ = recovered_rollout ? turn_guide_exit_count_ + 1 : 0;
-    if (aligned || turn_guide_exit_count_ >= 2) {
+    if (aligned || escaped_aligned || turn_guide_exit_count_ >= 2) {
       turn_guide_active_ = false;
       turn_guide_exit_count_ = 0;
       return false;
@@ -662,13 +664,12 @@ void AdapterNode::prepareFollowerPath(
         return distance(a.pose.position, origin) < distance(b.pose.position, origin);
       });
     const auto previous_lengths = cumulativeLengths(closest, previous.end());
-    if (previous_lengths.at(previous_lengths.size() - 1) >= 0.75 * resampled_length) {
-      constexpr double alpha = 0.55;
+    if (previous_lengths.at(previous_lengths.size() - 1) >= 0.60 * resampled_length) {
       constexpr double max_deviation = 0.40;
-      auto blended = resampled;
+      std::vector<geometry_msgs::msg::Point> prior(resampled.size());
       double arc = 0.0;
+      double max_dev = 0.0;
       std::size_t next = 1;
-      bool continuous = true;
       for (std::size_t i = 1; i < resampled.size(); ++i) {
         const auto & current = resampled[i].pose.position;
         arc += distance(resampled[i - 1].pose.position, current);
@@ -676,23 +677,25 @@ void AdapterNode::prepareFollowerPath(
           ++next;
         }
         // Compare against the previous endpoint once its remaining arc length runs out.
-        auto prior = closest[next - 1].pose.position;
+        prior[i] = closest[next - 1].pose.position;
         if (next < previous_lengths.size()) {
           const double fraction = (arc - previous_lengths[next - 1]) /
             (previous_lengths[next] - previous_lengths[next - 1]);
-          prior = interpolate(prior, closest[next].pose.position, fraction);
+          prior[i] = interpolate(prior[i], closest[next].pose.position, fraction);
         }
-        if (distance(current, prior) >= max_deviation) {
-          continuous = false;
-          break;
-        }
-        const auto point = interpolate(prior, current, alpha);
-        if (is_clear(point)) {
-          blended[i].pose.position = point;
-        }
+        max_dev = std::max(max_dev, distance(current, prior[i]));
       }
+      const bool continuous = max_dev < max_deviation;
       if (continuous) {
-        resampled.swap(blended);
+        const double fraction = std::clamp((max_dev - 0.10) / (0.22 - 0.10), 0.0, 1.0);
+        const double alpha = 0.45 + fraction * (0.75 - 0.45);
+        for (std::size_t i = 1; i < resampled.size(); ++i) {
+          auto & current = resampled[i].pose.position;
+          const auto point = interpolate(prior[i], current, alpha);
+          if (is_clear(point)) {
+            current = point;
+          }
+        }
       }
     }
   }

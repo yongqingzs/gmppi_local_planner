@@ -757,20 +757,28 @@ TEST_F(Terrain25DCriticTest, NormalizesSoftTerrainOverSampledHorizon)
   EXPECT_FLOAT_EQ(costs(1), 12.0f);
 }
 
-TEST_F(Terrain25DCriticTest, IncreasesClearanceWithForwardSpeed)
+TEST_F(Terrain25DCriticTest, IncreasesConfiguredClearanceWithForwardSpeedUpToCap)
 {
   ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.consider_footprint", false))
     .successful);
-  setCost(0.0, 0.85, nav2_costmap_2d::LETHAL_OBSTACLE);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_margin", 0.28))
+    .successful);
+  setCost(0.0, 0.40, nav2_costmap_2d::LETHAL_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_FLOAT_EQ(costs(0), 0.0f);
+
+  state.speed.linear.x = 1.0;
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_NEAR(costs(0), 18.0f * std::pow(1.0f - 0.40f / 0.46f, 2), 1e-5f);
 
   state.speed.linear.x = 2.0;
   costs.fill(0.0f);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
-  EXPECT_GT(costs(0), 0.0f);
+  EXPECT_NEAR(costs(0), 18.0f * std::pow(1.0f - 0.40f / 0.56f, 2), 1e-5f);
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 

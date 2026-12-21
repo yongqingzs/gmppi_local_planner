@@ -599,7 +599,7 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertAlmostEqual(end.y, 0.24 * math.sin(math.pi / 3))
 
     def test_path_output_turn_guide_latches_around_close_obstacle(self):
-        """Enter from a short forward rollout and hold the open heading as a wall moves."""
+        """Hold the open heading as a wall moves, then exit once facing the detour."""
         overrides = {
             'FollowPath.time_steps': 20, 'FollowPath.vx_min': 0.45,
             'FollowPath.vx_max': 0.45, 'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
@@ -637,6 +637,12 @@ class TestMppiAdapter(unittest.TestCase):
                     self.assertEqual(len(path.poses), 4)
                     self.assertLessEqual(arc_length(path), 0.17)
                     self.assertAlmostEqual(guide_heading(path), initial_heading)
+
+                # Keep the original route blocked and face the latched detour.
+                adapter.yaw += initial_heading
+                path = adapter.next_path()
+                self.assertAlmostEqual(arc_length(path), 0.45, places=5)
+                self.assertAlmostEqual(guide_heading(path), 0.0, places=5)
 
     def test_path_output_turn_guide_detects_front_right_obstacle(self):
         """Shorten and steer the guide when the front-right corridor is blocked."""
@@ -964,41 +970,81 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(
                     lambda: adapter.path and arc_length(adapter.path) > 0.35))
 
-    def test_path_output_blends_small_changes_and_bypasses_large_jumps(self):
-        """Blend nearby rollouts in world coordinates and keep a sudden side switch."""
-        # Coast straight so odometry yaw sets a deterministic world-frame rollout.
+    def test_path_output_braking_corridor_limits_curved_detour(self):
+        """Shorten a curved rollout when the straight-ahead corridor is blocked."""
         overrides = {
             'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
-            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.az_max': 0.0,
             'FollowPath.Terrain25DCritic.enabled': 'false',
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
                 plan = adapter.make_plan()
                 adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
-                adapter.vx = 1.0
                 adapter.active_plan = plan
-                yaw = adapter.yaw
+                adapter.vx = 1.0
+                adapter.wz = 0.9
                 baseline = adapter.next_path()
-                length = arc_length(baseline)
-                self.assertAlmostEqual(length, 1.0, places=5)
+                self.assertGreater(arc_length(baseline), 0.95)
+                self.assertGreater(baseline.poses[-1].pose.position.y, 0.35)
+                # Cover both sides of the sampled lateral offset at a costmap cell boundary.
+                adapter.terrain_obstacles = [
+                    adapter.body_point(0.87, lateral) for lateral in (-0.17, -0.13)
+                ]
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and adapter.path.poses
+                    and adapter.preview == adapter.path.poses[0].header
+                    and adapter.preview != adapter.clear_preview
+                    and 0.40 <= arc_length(adapter.path) <= 0.52))
 
-                change = 0.12
-                adapter.yaw = yaw + change
-                blended = adapter.next_path()
-                start = blended.poses[0].pose.position
-                self.assertAlmostEqual(start.x, 0.0)
-                self.assertAlmostEqual(start.y, 0.0)
-                end = blended.poses[-1].pose.position
-                self.assertAlmostEqual(
-                    end.x, length * (0.55 + 0.45 * math.cos(change)), places=5)
-                self.assertAlmostEqual(end.y, -0.45 * length * math.sin(change), places=5)
+    def test_path_output_adapts_blending_to_maximum_deviation(self):
+        """Use the maximum rollout deviation to select the blend for every point."""
+        # Coast straight so odometry yaw sets a deterministic world-frame rollout.
+        overrides = {
+            'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        cases = ((0.10, 0.45), (0.16, 0.60), (0.22, 0.75), (0.30, 0.75), (0.50, 1.0))
+        for deviation, alpha in cases:
+            with self.subTest(deviation=deviation), tempfile.TemporaryDirectory() as directory:
+                with run_adapter(
+                        Path(directory), output_mode='path', overrides=overrides) as adapter:
+                    plan = adapter.make_plan()
+                    adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                    adapter.vx = 1.0
+                    adapter.active_plan = plan
+                    length = arc_length(adapter.next_path())
+                    self.assertAlmostEqual(length, 1.0, places=5)
 
-                # Simulate a rollout switching sides to avoid a point on its former heading.
-                adapter.terrain_obstacles = [adapter.body_point(0.9, 0.0)]
-                adapter.yaw = yaw - 0.55
+                    change = 2 * math.asin(deviation / (2 * length))
+                    adapter.yaw += change
+                    path = adapter.next_path()
+                    for i, sample in enumerate(path.poses):
+                        arc = length * i / (len(path.poses) - 1)
+                        point = sample.pose.position
+                        self.assertAlmostEqual(
+                            point.x, arc * (alpha + (1 - alpha) * math.cos(change)), places=5)
+                        self.assertAlmostEqual(
+                            point.y, -(1 - alpha) * arc * math.sin(change), places=5)
+
+    def test_path_output_blends_with_shorter_previous_path(self):
+        """Reuse a previous path covering 65 percent of the current rollout."""
+        overrides = {
+            'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.active_plan = plan
+                adapter.vx = 0.65
+                self.assertAlmostEqual(arc_length(adapter.next_path()), 0.65, places=5)
+
+                adapter.vx = 1.0
                 end = adapter.next_path().poses[-1].pose.position
-                self.assertAlmostEqual(end.x, length, places=5)
+                self.assertAlmostEqual(end.x, 0.65 + 0.75 * (1.0 - 0.65), places=5)
                 self.assertAlmostEqual(end.y, 0.0, places=5)
 
     def test_path_output_optimizer_failure_recovers_with_turn_guide(self):
@@ -1021,12 +1067,12 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(
                     lambda: adapter.path and adapter.path.header.stamp == stamp
                     and len(adapter.path.poses) == 4
-                    and adapter.preview == adapter.path.poses[0].header,
+                    and adapter.preview == adapter.path.poses[0].header
+                    and adapter.state.data == 1,
                     odom_stamp=stamp))
                 self.assertIn('Optimizer fail to compute path',
                               (Path(directory) / 'adapter.log').read_text())
                 self.assertEqual(adapter.path.header.frame_id, 'horizon')
-                self.assertEqual(adapter.state.data, 1)
                 self.assertAlmostEqual(arc_length(adapter.path), 0.24)
                 end = adapter.path.poses[-1].pose
                 self.assertAlmostEqual(end.position.x, 0.0)
