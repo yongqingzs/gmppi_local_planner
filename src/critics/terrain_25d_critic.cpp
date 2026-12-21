@@ -153,7 +153,7 @@ void Terrain25DCritic::score(CriticData & data)
   const bool recovering = evaluate(
     current.position.x, current.position.y, tf2::getYaw(current.orientation)).collided;
   // Match CostCritic's bounded escape window for a footprint already in collision.
-  constexpr float escape_window = 0.25f;
+  constexpr float escape_window = 0.30f;
   const size_t point_step = recovering ? 1 : std::max(1, trajectory_point_step_);
   const float inverse_steps = 1.0f / static_cast<float>(steps);
   bool all_collide = true;

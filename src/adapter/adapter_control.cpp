@@ -179,6 +179,9 @@ void AdapterNode::runControl(
   const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
   Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview)
 {
+  if (final_approach) {
+    turn_guide_active_ = false;
+  }
   controller_.setPlan(plan);
   suspended_ = false;
   Twist twist;
@@ -255,54 +258,72 @@ void AdapterNode::runControl(
 
 bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan)
 {
-  constexpr double short_rollout_length = 0.35;
+  const double rollout_limit = turn_guide_active_ ? 0.65 : 0.35;
   double rollout_length = 0.0;
   for (std::size_t i = 1; i < path.poses.size(); ++i) {
     rollout_length += distance(path.poses[i - 1].pose.position, path.poses[i].pose.position);
-    if (rollout_length >= short_rollout_length) {
+    if (rollout_length >= rollout_limit) {
+      turn_guide_active_ = false;
       return false;
     }
   }
 
   const auto & origin = robot.pose.position;
   const double robot_yaw = tf2::getYaw(robot.pose.orientation);
-  const double delta_rollout = yawError(tf2::getYaw(path.poses.back().pose.orientation), robot_yaw);
-  double desired_heading = robot_yaw + delta_rollout;
-  if (std::abs(delta_rollout) < 0.25) {
-    constexpr double lookahead = 1.0;
-    auto target = origin;
-    double remaining = lookahead;
-    for (const auto & point : plan.poses) {
-      const auto & next = point.pose.position;
-      const double segment = distance(target, next);
-      if (segment >= remaining) {
-        target.x += remaining / segment * (next.x - target.x);
-        target.y += remaining / segment * (next.y - target.y);
-        break;
-      }
-      remaining -= segment;
-      target = next;
+  constexpr double lookahead = 1.0;
+  auto target = origin;
+  double remaining = lookahead;
+  for (const auto & point : plan.poses) {
+    const auto & next = point.pose.position;
+    const double segment = distance(target, next);
+    if (segment >= remaining) {
+      target.x += remaining / segment * (next.x - target.x);
+      target.y += remaining / segment * (next.y - target.y);
+      break;
     }
-    if (distance(origin, target) < 1e-6) {
+    remaining -= segment;
+    target = next;
+  }
+
+  double desired_heading;
+  if (distance(origin, target) >= 1e-6) {
+    desired_heading = std::atan2(target.y - origin.y, target.x - origin.x);
+  } else {
+    const double delta_rollout =
+      yawError(tf2::getYaw(path.poses.back().pose.orientation), robot_yaw);
+    if (std::abs(delta_rollout) < 0.25) {
       return false;
     }
-    desired_heading = std::atan2(target.y - origin.y, target.x - origin.x);
+    desired_heading = robot_yaw + delta_rollout;
   }
-  if (std::abs(yawError(desired_heading, robot_yaw)) < 0.35) {
+
+  constexpr double aligned_yaw_error = 0.20;
+  const double yaw_limit = turn_guide_active_ ? aligned_yaw_error : 0.35;
+  if (std::abs(yawError(desired_heading, robot_yaw)) < yaw_limit) {
+    turn_guide_active_ = false;
     return false;
+  }
+
+  double guide_heading = desired_heading;
+  if (turn_guide_active_ &&
+    std::abs(yawError(desired_heading, turn_guide_heading_)) > 1.0 &&
+    std::abs(yawError(turn_guide_heading_, robot_yaw)) >= aligned_yaw_error)
+  {
+    guide_heading = turn_guide_heading_;
   }
 
   constexpr double min_length = 0.16;
   constexpr double max_length = 0.24;
   constexpr std::size_t guide_points = 4;
-  const double dx = std::cos(desired_heading);
-  const double dy = std::sin(desired_heading);
+  const double dx = std::cos(guide_heading);
+  const double dy = std::sin(guide_heading);
   auto * map = costmap_->getCostmap();
   double length = max_length;
   {
     std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
     unsigned int start_x, start_y;
     if (!map->worldToMap(origin.x, origin.y, start_x, start_y)) {
+      turn_guide_active_ = false;
       return false;
     }
     int x = static_cast<int>(start_x);
@@ -319,10 +340,14 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     double entry = 0.0;
     while (entry <= max_length) {
       if (x < 0 || y < 0 || static_cast<unsigned int>(x) >= map->getSizeInCellsX() ||
-        static_cast<unsigned int>(y) >= map->getSizeInCellsY() ||
-        map->getCost(x, y) >= nav2_costmap_2d::LETHAL_OBSTACLE)
+        static_cast<unsigned int>(y) >= map->getSizeInCellsY())
       {
+        turn_guide_active_ = false;
+        return false;
+      }
+      if (map->getCost(x, y) >= nav2_costmap_2d::LETHAL_OBSTACLE) {
         if (entry <= min_length) {
+          turn_guide_active_ = false;
           return false;
         }
         length = std::max(min_length, entry - 0.001);
@@ -341,7 +366,7 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   }
 
   tf2::Quaternion heading;
-  heading.setRPY(0, 0, desired_heading);
+  heading.setRPY(0, 0, guide_heading);
   auto sample = robot;
   sample.pose.orientation = tf2::toMsg(heading);
   path.poses.clear();
@@ -351,6 +376,8 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     sample.pose.position.y = origin.y + arc * dy;
     path.poses.push_back(sample);
   }
+  turn_guide_active_ = true;
+  turn_guide_heading_ = guide_heading;
   return true;
 }
 
@@ -518,6 +545,7 @@ void AdapterNode::publishCommand(Twist twist, double goal_distance)
 
 void AdapterNode::stop()
 {
+  turn_guide_active_ = false;
   last_planned_odom_stamp_ns_.reset();
   force_replan_tick_ = true;
   if (cmd_) {

@@ -156,10 +156,10 @@ class Adapter:
             assert response.success, response.message
         return request
 
-    def make_plan(self, steps=30, *, reverse=False):
+    def make_plan(self, steps=30, *, heading_offset=0.0):
         """Create a straight reference plan with 0.1 m waypoint spacing."""
         plan = NavPath(header=Header(frame_id='map'))
-        heading = self.yaw + math.pi if reverse else self.yaw
+        heading = self.yaw + heading_offset
         for i in range(steps + 1):
             pose = PoseStamped(header=plan.header)
             pose.pose.orientation.z = math.sin(heading / 2)
@@ -343,7 +343,6 @@ class TestMppiAdapter(unittest.TestCase):
     """Black-box tests for the standalone adapter and D1M profile."""
 
     # A 0.4 s horizon at the configured segment speed is too short to cover 0.35 m.
-    # Limit yaw so the short rollout uses the cropped plan's heading.
     short_rollout = {'FollowPath.time_steps': 8, 'FollowPath.wz_max': 0.4}
 
     def test_cmd_smoothing_alpha_d1m_default(self):
@@ -540,7 +539,7 @@ class TestMppiAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(
                     Path(directory), output_mode='path', overrides=self.short_rollout) as adapter:
-                plan = adapter.make_plan(reverse=True)
+                plan = adapter.make_plan(heading_offset=math.pi)
                 adapter.configure(1, plan=plan, planner_only=True)
                 adapter.active_plan = plan
                 self.assertTrue(adapter.wait(lambda: adapter.path and adapter.path.poses))
@@ -568,12 +567,107 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertGreaterEqual(length, 0.16 - 1e-9)
                 check_turn_guide(length)
 
+    def test_path_output_turn_guide_hysteresis(self):
+        """Retain the guide until rollout length or heading crosses its exit threshold."""
+        # Fix forward speed over a 1 s horizon.
+        overrides = {
+            'FollowPath.time_steps': 20, 'FollowPath.vx_min': 0.25,
+            'FollowPath.vx_max': 0.25, 'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                start_yaw = adapter.yaw
+                plan = adapter.make_plan(heading_offset=math.pi)
+                adapter.configure(1, plan=plan, planner_only=True)
+
+                def set_speed(speed):
+                    response = adapter.call(
+                        SetParametersAtomically,
+                        '/mppi_local_planner_node/set_parameters_atomically',
+                        SetParametersAtomically.Request(parameters=[
+                            Parameter(name, value=speed).to_parameter_msg()
+                            for name in ('FollowPath.vx_min', 'FollowPath.vx_max')
+                        ]))
+                    self.assertTrue(response.result.successful, response.result.reason)
+
+                def check_length(expected):
+                    stamp = adapter.node.get_clock().now().to_msg()
+                    self.assertTrue(adapter.wait(
+                        lambda: adapter.path and adapter.path.poses
+                        and adapter.path.header.stamp == stamp, odom_stamp=stamp))
+                    length = sum(
+                        math.hypot(start.pose.position.x - end.pose.position.x,
+                                   start.pose.position.y - end.pose.position.y)
+                        for start, end in zip(adapter.path.poses, adapter.path.poses[1:]))
+                    self.assertAlmostEqual(length, expected, places=5)
+
+                adapter.active_plan = plan
+                check_length(0.24)
+                set_speed(0.45)
+                check_length(0.24)
+
+                adapter.yaw = start_yaw + math.pi - 0.27
+                check_length(0.24)
+                adapter.yaw = start_yaw + math.pi - 0.15
+                check_length(0.45)
+                adapter.yaw = start_yaw
+                check_length(0.45)
+
+                set_speed(0.25)
+                check_length(0.24)
+                set_speed(0.68)
+                check_length(0.68)
+                set_speed(0.45)
+                check_length(0.45)
+
+    def test_path_output_turn_guide_prefers_plan_direction(self):
+        """Follow the plan despite opposite rollout yaw and retain the active heading."""
+        # With one sample and fixed noise, the optimizer produces yaw independently of the plan.
+        # Keep translation below rollout position precision so the raw yaw is published.
+        overrides = {
+            'controller_frequency': 40.0, 'FollowPath.time_steps': 2, 'FollowPath.model_dt': 0.4,
+            'FollowPath.batch_size': 1, 'FollowPath.regenerate_noises': 'false',
+            'FollowPath.vx_min': 0.0, 'FollowPath.vx_max': 1e-9, 'FollowPath.vy_max': 0.0,
+            'FollowPath.wz_std': 2.0, 'FollowPath.az_max': 100.0,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+
+                def tail_yaw():
+                    orientation = adapter.path.poses[-1].pose.orientation
+                    return 2 * math.atan2(orientation.z, orientation.w)
+
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == 3
+                    and abs(tail_yaw()) >= 0.25))
+                plan_heading = math.copysign(math.pi / 2, -tail_yaw())
+
+                def follows_guide():
+                    return (adapter.path and len(adapter.path.poses) == 4
+                            and math.isclose(tail_yaw(), plan_heading)
+                            and math.isclose(adapter.path.poses[-1].pose.position.y,
+                                             0.24 * math.sin(plan_heading)))
+
+                adapter.active_plan = adapter.make_plan(heading_offset=plan_heading)
+                self.assertTrue(adapter.wait(follows_guide))
+                adapter.active_plan = adapter.make_plan(heading_offset=-plan_heading)
+                stamp = adapter.node.get_clock().now().to_msg()
+                self.assertTrue(adapter.wait(
+                    lambda: follows_guide() and adapter.path.header.stamp == stamp,
+                    odom_stamp=stamp))
+                self.assertFalse(adapter.wait(
+                    lambda: adapter.path.header.stamp != stamp and not follows_guide(),
+                    duration=0.3))
+
     def test_path_output_keeps_short_rollout_in_final_approach(self):
         """Extend the rollout to the nearby terminal pose during final approach."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(
                     Path(directory), output_mode='path', overrides=self.short_rollout) as adapter:
-                plan = adapter.make_plan(8, reverse=True)
+                plan = adapter.make_plan(8, heading_offset=math.pi)
                 adapter.configure(1, plan=plan, planner_only=True)
                 adapter.active_plan = plan
                 self.assertTrue(adapter.wait(lambda: adapter.path and adapter.path.poses))

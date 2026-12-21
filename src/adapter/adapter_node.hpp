@@ -197,6 +197,8 @@ private:
   bool require_health_, guard_enabled_, guard_fail_closed_, snapshots_, gait_switch_,
     cruise_switch_;
   bool path_output_{false}, controller_configured_{false};
+  bool turn_guide_active_{false};
+  double turn_guide_heading_{0.0};
   int64_t last_path_stamp_{0};
   std::optional<int64_t> last_planned_odom_stamp_ns_;
   bool force_replan_tick_{true};
