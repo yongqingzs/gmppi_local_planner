@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -208,6 +209,7 @@ private:
   std::optional<int64_t> last_planned_odom_stamp_ns_;
   Path last_valid_world_path_;
   bool last_valid_was_turn_guide_{false};
+  double last_clamped_length_{std::numeric_limits<double>::infinity()};
   std::optional<Clock::time_point> fallback_since_;
   bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};

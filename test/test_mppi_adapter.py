@@ -668,6 +668,40 @@ class TestMppiAdapter(unittest.TestCase):
                 end = adapter.path.poses[-1].pose.position
                 self.assertAlmostEqual(math.atan2(end.y, end.x), math.pi / 6)
 
+    def test_path_output_turn_guide_extends_after_alignment(self):
+        """Extend the guide along a clear detour once the robot faces it."""
+        overrides = {
+            'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.vx = 0.25  # Keep the rollout below the guide's exit threshold.
+                adapter.terrain_obstacles = [
+                    adapter.body_point(0.60, i * 0.025) for i in range(-20, 18)
+                ]
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.plan.publish(plan)
+                short_guide = adapter.next_path()
+                self.assertEqual(len(short_guide.poses), 4)
+                self.assertLessEqual(arc_length(short_guide), 0.24 + 1e-6)
+                end = short_guide.poses[-1].pose.position
+                turn = math.atan2(end.y, end.x)
+                self.assertGreater(abs(turn), 0.35)
+
+                adapter.yaw += turn
+                aligned_guide = adapter.next_path()
+                length = arc_length(aligned_guide)
+                self.assertGreater(length, 0.24)
+                self.assertLessEqual(length, 0.75 + 1e-6)
+                self.assertEqual(len(aligned_guide.poses), math.floor(length / 0.08 + 0.5) + 1)
+                for i, sample in enumerate(aligned_guide.poses):
+                    self.assertAlmostEqual(sample.pose.position.x,
+                                           i * length / (len(aligned_guide.poses) - 1))
+                    self.assertAlmostEqual(sample.pose.position.y, 0.0)
+
     def test_path_output_turn_guide_steers_short_retreat_into_open_side(self):
         """Replace a short retreat with a guide around the blocked plan heading."""
         # Hold the measured reverse speed over the 1.60 s prediction horizon.
@@ -970,6 +1004,53 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(
                     lambda: adapter.path and arc_length(adapter.path) > 0.35))
 
+    def test_path_output_braking_corridor_recovers_gradually(self):
+        """Apply a new clamp immediately and release it by at most 0.45 m per tick."""
+        overrides = {
+            'FollowPath.time_steps': 40, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                costmap_has_obstacle = False
+
+                def observe_costmap(message):
+                    nonlocal costmap_has_obstacle
+                    costmap_has_obstacle = 254 in message.data
+
+                topic = '/mppi_local_planner_node/costmap_raw'
+                adapter.node.create_subscription(Costmap, topic, observe_costmap, 5)
+                adapter.node.create_subscription(
+                    CostmapUpdate, topic + '_updates', observe_costmap, 5)
+
+                plan = adapter.make_plan(45)
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.vx = 1.0
+                adapter.plan.publish(plan)
+                baseline = adapter.next_path()
+                full_length = arc_length(baseline)
+                self.assertGreater(full_length, 1.8)
+
+                # Wait for each map change with the previous odometry stamp held fixed.
+                adapter.terrain_obstacles = [
+                    adapter.body_point(forward, lateral)
+                    for forward in (0.89, 0.91) for lateral in (0.13, 0.17)
+                ]
+                self.assertTrue(adapter.wait(
+                    lambda: costmap_has_obstacle, odom_stamp=baseline.header.stamp))
+                shortened = adapter.next_path()
+                short_length = arc_length(shortened)
+                self.assertAlmostEqual(short_length, 0.50, delta=0.051)
+
+                adapter.terrain_obstacles = []
+                self.assertTrue(adapter.wait(
+                    lambda: not costmap_has_obstacle, odom_stamp=shortened.header.stamp))
+                for tick in range(1, 5):
+                    length = arc_length(adapter.next_path())
+                    self.assertAlmostEqual(length, min(full_length, short_length + 0.45 * tick),
+                                           delta=0.06)
+
     def test_path_output_braking_corridor_limits_curved_detour(self):
         """Shorten a curved rollout when the straight-ahead corridor is blocked."""
         overrides = {
@@ -998,7 +1079,7 @@ class TestMppiAdapter(unittest.TestCase):
                     and 0.40 <= arc_length(adapter.path) <= 0.52))
 
     def test_path_output_adapts_blending_to_maximum_deviation(self):
-        """Use the maximum rollout deviation to select the blend for every point."""
+        """Use the maximum rollout deviation when the entire path overlaps."""
         # Coast straight so odometry yaw sets a deterministic world-frame rollout.
         overrides = {
             'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
@@ -1012,12 +1093,13 @@ class TestMppiAdapter(unittest.TestCase):
                         Path(directory), output_mode='path', overrides=overrides) as adapter:
                     plan = adapter.make_plan()
                     adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
-                    adapter.vx = 1.0
-                    adapter.active_plan = plan
-                    length = arc_length(adapter.next_path())
-                    self.assertAlmostEqual(length, 1.0, places=5)
+                    adapter.vx = 1.01
+                    adapter.plan.publish(plan)
+                    self.assertAlmostEqual(arc_length(adapter.next_path()), 1.01, places=5)
 
+                    length = 1.0
                     change = 2 * math.asin(deviation / (2 * length))
+                    adapter.vx = 1.0
                     adapter.yaw += change
                     path = adapter.next_path()
                     for i, sample in enumerate(path.poses):
@@ -1029,7 +1111,7 @@ class TestMppiAdapter(unittest.TestCase):
                             point.y, -(1 - alpha) * arc * math.sin(change), places=5)
 
     def test_path_output_blends_with_shorter_previous_path(self):
-        """Reuse a previous path covering 65 percent of the current rollout."""
+        """Blend through the tail when the previous path covers 57 percent of the rollout."""
         overrides = {
             'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
             'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
@@ -1038,13 +1120,13 @@ class TestMppiAdapter(unittest.TestCase):
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
                 plan = adapter.make_plan()
                 adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
-                adapter.active_plan = plan
-                adapter.vx = 0.65
-                self.assertAlmostEqual(arc_length(adapter.next_path()), 0.65, places=5)
+                adapter.vx = 0.50
+                adapter.plan.publish(plan)
+                self.assertAlmostEqual(arc_length(adapter.next_path()), 0.50, places=5)
 
-                adapter.vx = 1.0
+                adapter.vx = 0.88
                 end = adapter.next_path().poses[-1].pose.position
-                self.assertAlmostEqual(end.x, 0.65 + 0.75 * (1.0 - 0.65), places=5)
+                self.assertAlmostEqual(end.x, 0.50 + 0.75 * (0.88 - 0.50), places=5)
                 self.assertAlmostEqual(end.y, 0.0, places=5)
 
     def test_path_output_optimizer_failure_recovers_with_turn_guide(self):

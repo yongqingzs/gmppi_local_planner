@@ -21,6 +21,7 @@ namespace
 {
 constexpr auto body_frame = "horizon";
 constexpr double no_final_yaw_path_marker = 98.0;  // pathFollower position-only marker
+constexpr double turn_guide_ray_range = 0.85;
 
 bool isHardObstacle(unsigned char cost)
 {
@@ -189,6 +190,7 @@ void AdapterNode::runControl(
   if (final_approach) {
     turn_guide_active_ = false;
     turn_guide_exit_count_ = 0;
+    last_clamped_length_ = std::numeric_limits<double>::infinity();
   }
   controller_.setPlan(plan);
   suspended_ = false;
@@ -250,6 +252,9 @@ void AdapterNode::runControl(
     }
     world_path = optimal;
     transformRolloutToBody(optimal, pose, goal, true);
+  }
+  if (turn_guide) {
+    last_clamped_length_ = std::numeric_limits<double>::infinity();
   }
   monitorMotion(pose, route, true, time);
   if (state_ != RUNNING || (event_ && event_->waiting)) {
@@ -348,13 +353,13 @@ bool AdapterNode::replaceWithTurnGuide(
       return max_range;
     };
 
-  constexpr double ray_range = 0.85;
   constexpr double front_offsets[] = {-0.26, -0.13, 0.0, 0.13, 0.26};
   constexpr double turn_offsets[] = {-0.22, 0.0, 0.22};
-  const auto corridorClearLength = [&](double heading, const auto & offsets) {
+  const auto corridorClearLength = [&](
+    double heading, const auto & offsets, double max_range = turn_guide_ray_range) {
       const double dx = std::cos(heading);
       const double dy = std::sin(heading);
-      double clearance = ray_range;
+      double clearance = max_range;
       const auto cast = [&](double lateral) {
           clearance = rayClearLength(
             origin.x - lateral * dy, origin.y + lateral * dx, dx, dy, clearance);
@@ -477,7 +482,7 @@ bool AdapterNode::replaceWithTurnGuide(
           best_clearance = clearances[i];
         }
       }
-      if (best_clearance >= ray_range) {
+      if (best_clearance >= turn_guide_ray_range) {
         break;
       }
     }
@@ -487,7 +492,7 @@ bool AdapterNode::replaceWithTurnGuide(
     desired_yaw_error * wz < 0.0)
   {
     const double continuing_heading = robot_yaw + std::copysign(0.8, wz);
-    if (corridorClearLength(continuing_heading, turn_offsets) >= ray_range) {
+    if (corridorClearLength(continuing_heading, turn_offsets) >= turn_guide_ray_range) {
       guide_heading = continuing_heading;
     }
   }
@@ -498,6 +503,11 @@ bool AdapterNode::replaceWithTurnGuide(
   const double dx = std::cos(guide_heading);
   const double dy = std::sin(guide_heading);
   const double clearance = corridorClearLength(guide_heading, turn_offsets);
+  const bool aligned_with_guide = turn_guide_active_ && front_clear &&
+    std::abs(current_vx) < 0.35 &&
+    std::abs(yawError(guide_heading, robot_yaw)) < aligned_yaw_error;
+  const double aligned_clearance = aligned_with_guide ?
+    corridorClearLength(guide_heading, front_offsets, 1.20) : 0.0;
   lock.unlock();
   if (clearance <= min_length) {
     if (!before_rollout) {
@@ -506,8 +516,13 @@ bool AdapterNode::replaceWithTurnGuide(
     }
     return false;
   }
-  const double length = front_clearance < 0.75 ? min_length :
+  double length = front_clearance < 0.75 ? min_length :
     std::clamp(clearance - 0.001, min_length, max_length);
+  std::size_t point_count = guide_points;
+  if (aligned_clearance >= 0.80) {
+    length = std::clamp(aligned_clearance - 0.15, max_length, 0.75);
+    point_count = std::max(guide_points, static_cast<std::size_t>(std::lround(length / 0.08)) + 1);
+  }
 
   tf2::Quaternion heading;
   heading.setRPY(0, 0, guide_heading);
@@ -518,8 +533,8 @@ bool AdapterNode::replaceWithTurnGuide(
     turn_guide_exit_count_ = 0;
   }
   path.poses.clear();
-  for (std::size_t i = 0; i < guide_points; ++i) {
-    const double arc = length * i / (guide_points - 1);
+  for (std::size_t i = 0; i < point_count; ++i) {
+    const double arc = length * i / (point_count - 1);
     sample.pose.position.x = origin.x + arc * dx;
     sample.pose.position.y = origin.y + arc * dy;
     path.poses.push_back(sample);
@@ -580,6 +595,12 @@ void AdapterNode::prepareFollowerPath(
       }
     }
   }
+  if (final_approach) {
+    last_clamped_length_ = std::numeric_limits<double>::infinity();
+  } else if (std::isfinite(last_clamped_length_) && max_length > last_clamped_length_) {
+    constexpr double max_length_growth_per_tick = 0.45;
+    max_length = std::min(max_length, last_clamped_length_ + max_length_growth_per_tick);
+  }
   const auto & tail = path.poses.back().pose.position;
   const auto & target = goal.pose.position;
   const double gap = distance(tail, target);
@@ -607,6 +628,7 @@ void AdapterNode::prepareFollowerPath(
   const auto arc_lengths = cumulativeLengths(path.poses.begin(), path.poses.end());
   const double length = arc_lengths.at(arc_lengths.size() - 1);
   if (length == 0.0) {
+    last_clamped_length_ = std::numeric_limits<double>::infinity();
     return;
   }
 
@@ -640,18 +662,22 @@ void AdapterNode::prepareFollowerPath(
     resampled.swap(smoothed);
   }
   resampled.front().pose.position = robot.pose.position;
-  double resampled_length = 0.0;
-  for (std::size_t i = 1; i < resampled.size(); ++i) {
-    const auto & start = resampled[i - 1].pose.position;
+  auto resampled_lengths = cumulativeLengths(resampled.begin(), resampled.end());
+  const double raw_length = resampled_lengths.at(resampled_lengths.size() - 1);
+  if (std::isfinite(max_length) && max_length < raw_length) {
+    const auto cutoff = std::lower_bound(
+      resampled_lengths.begin(), resampled_lengths.end(), max_length);
+    const auto i = static_cast<std::size_t>(cutoff - resampled_lengths.begin());
+    const double fraction = (max_length - resampled_lengths[i - 1]) /
+      (resampled_lengths[i] - resampled_lengths[i - 1]);
     auto & end_point = resampled[i].pose.position;
-    const double segment = distance(start, end_point);
-    if (resampled_length + segment >= max_length) {
-      end_point = interpolate(start, end_point, (max_length - resampled_length) / segment);
-      resampled.resize(i + 1);
-      resampled_length = max_length;
-      break;
-    }
-    resampled_length += segment;
+    end_point = interpolate(resampled[i - 1].pose.position, end_point, fraction);
+    resampled.resize(i + 1);
+    resampled_lengths.resize(i + 1);
+    resampled_lengths.at(resampled_lengths.size() - 1) = max_length;
+    last_clamped_length_ = max_length;
+  } else {
+    last_clamped_length_ = std::numeric_limits<double>::infinity();
   }
 
   const auto & previous = last_valid_world_path_.poses;
@@ -664,7 +690,9 @@ void AdapterNode::prepareFollowerPath(
         return distance(a.pose.position, origin) < distance(b.pose.position, origin);
       });
     const auto previous_lengths = cumulativeLengths(closest, previous.end());
-    if (previous_lengths.at(previous_lengths.size() - 1) >= 0.60 * resampled_length) {
+    const double previous_length = previous_lengths.at(previous_lengths.size() - 1);
+    const double resampled_length = resampled_lengths.at(resampled_lengths.size() - 1);
+    if (previous_length >= 0.55 * resampled_length) {
       constexpr double max_deviation = 0.40;
       std::vector<geometry_msgs::msg::Point> prior(resampled.size());
       double arc = 0.0;
@@ -850,6 +878,7 @@ void AdapterNode::stop()
   turn_guide_exit_count_ = 0;
   last_valid_world_path_ = Path{};
   last_valid_was_turn_guide_ = false;
+  last_clamped_length_ = std::numeric_limits<double>::infinity();
   fallback_since_.reset();
   last_planned_odom_stamp_ns_.reset();
   force_replan_tick_ = true;
