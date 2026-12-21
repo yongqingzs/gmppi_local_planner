@@ -704,6 +704,23 @@ TEST_F(Terrain25DCriticTest, NormalizesSoftTerrainOverSampledHorizon)
   EXPECT_FLOAT_EQ(costs(1), 12.0f);
 }
 
+TEST_F(Terrain25DCriticTest, IncreasesClearanceWithForwardSpeed)
+{
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.consider_footprint", false))
+    .successful);
+  setCost(0.0, 0.85, nav2_costmap_2d::LETHAL_OBSTACLE);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 0.0f);
+
+  state.speed.linear.x = 2.0;
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_GT(costs(0), 0.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+}
+
 TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardCollisions)
 {
   node->declare_parameter("mppi.D1MTurnFeasible.stair_mode_enabled", false);
@@ -721,6 +738,7 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
 
   motion_model->setStairMode(true);
+  state.speed.linear.x = 2.0;
   costs.fill(0.0f);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);

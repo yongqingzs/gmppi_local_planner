@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -20,6 +21,12 @@ namespace
 {
 constexpr auto body_frame = "horizon";
 constexpr double no_final_yaw_path_marker = 98.0;  // pathFollower position-only marker
+
+bool isHardObstacle(unsigned char cost)
+{
+  return cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+         cost == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+}
 }  // namespace
 
 void AdapterNode::tick()
@@ -186,6 +193,7 @@ void AdapterNode::runControl(
   suspended_ = false;
   Twist twist;
   Path optimal;
+  Path world_path;
   try {
     twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
     if (!path_output_ && !validTwist(twist)) {
@@ -213,14 +221,19 @@ void AdapterNode::runControl(
       }
       const bool turn_guide = !final_approach && replaceWithTurnGuide(optimal, pose, plan);
       if (!turn_guide) {
-        prepareFollowerPath(optimal, goal, final_approach);
+        prepareFollowerPath(optimal, pose, goal, odom_->twist.twist.linear.x, final_approach);
       }
+      world_path = optimal;
       transformRolloutToBody(optimal, pose, goal, turn_guide);
     }
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
+    const bool used_fallback = path_output_ && !final_approach &&
+      publishFallbackPath(pose, goal, time);
     monitorMotion(pose, route, false, time);
-    stop();
+    if (!used_fallback) {
+      stop();
+    }
     return;
   }
   monitorMotion(pose, route, true, time);
@@ -228,32 +241,39 @@ void AdapterNode::runControl(
     suspend("motion_monitor");
     return;
   }
-  auto stamp = now();
+  fallback_since_.reset();
+  publishLocalPath(optimal, clear_preview);
   if (path_output_) {
-    // The follower uses the first pose stamp as the preview token.
-    last_path_stamp_ = std::max(stamp.nanoseconds(), last_path_stamp_ + 1);
-    stamp = rclcpp::Time(last_path_stamp_, stamp.get_clock_type());
-  }
-  optimal.header.stamp = path_output_ ? odom_->header.stamp :
-    static_cast<builtin_interfaces::msg::Time>(stamp);
-  for (auto & point : optimal.poses) {
-    point.header.frame_id = optimal.header.frame_id;
-    point.header.stamp = stamp;
-  }
-  if (turn_preview_) {
-    turn_preview_->publish(optimal.poses.front().header);
-  }
-  if (clear_preview_ && policy_ != "stop" && clear_preview) {
-    clear_preview_->publish(optimal.poses.front().header);
-  }
-  local_path_->publish(optimal);
-  if (path_output_) {
+    last_valid_world_path_ = std::move(world_path);
     last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
     force_replan_tick_ = false;
   }
   if (cmd_) {
     publishCommand(twist, goal_distance);
   }
+}
+
+void AdapterNode::publishLocalPath(Path & path, bool clear_preview)
+{
+  auto stamp = now();
+  if (path_output_) {
+    // The follower uses the first pose stamp as the preview token.
+    last_path_stamp_ = std::max(stamp.nanoseconds(), last_path_stamp_ + 1);
+    stamp = rclcpp::Time(last_path_stamp_, stamp.get_clock_type());
+  }
+  path.header.stamp = path_output_ ? odom_->header.stamp :
+    static_cast<builtin_interfaces::msg::Time>(stamp);
+  for (auto & point : path.poses) {
+    point.header.frame_id = path.header.frame_id;
+    point.header.stamp = stamp;
+  }
+  if (turn_preview_) {
+    turn_preview_->publish(path.poses.front().header);
+  }
+  if (clear_preview_ && policy_ != "stop" && clear_preview) {
+    clear_preview_->publish(path.poses.front().header);
+  }
+  local_path_->publish(path);
 }
 
 bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan)
@@ -381,7 +401,8 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   return true;
 }
 
-void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final_approach)
+void AdapterNode::prepareFollowerPath(
+  Path & path, const Pose & robot, const Pose & goal, double current_vx, bool final_approach)
 {
   if (path.poses.empty()) {
     return;
@@ -403,6 +424,34 @@ void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final
       return map->worldToMap(point.x, point.y, x, y) &&
              map->getCost(x, y) < nav2_costmap_2d::LETHAL_OBSTACLE;
     };
+  double max_length = std::numeric_limits<double>::infinity();
+  if (!final_approach && current_vx > 0.6) {
+    const auto & origin = robot.pose.position;
+    const double yaw = tf2::getYaw(robot.pose.orientation);
+    const double cosine = std::cos(yaw);
+    const double sine = std::sin(yaw);
+    const double braking_distance = current_vx * current_vx / (2.0 * 1.6);
+    constexpr double corridor_start = 0.50;
+    constexpr int corridor_steps = 42;  // 0.05 m steps through 2.60 m
+    constexpr double offsets[] = {-0.30, -0.15, 0.0, 0.15, 0.30};
+    for (int i = 0; i <= corridor_steps; ++i) {
+      const double forward = corridor_start + i * collision_step;
+      const auto blocked = [&](double lateral) {
+          unsigned int x, y;
+          return map->worldToMap(
+            origin.x + forward * cosine - lateral * sine,
+            origin.y + forward * sine + lateral * cosine, x, y) &&
+                 isHardObstacle(map->getCost(x, y));
+        };
+      if (std::any_of(std::begin(offsets), std::end(offsets), blocked)) {
+        const double clear_distance = std::max(0.0, forward - corridor_start);
+        if (clear_distance < braking_distance + 0.45) {
+          max_length = std::max(0.65, clear_distance + 0.25);
+        }
+        break;
+      }
+    }
+  }
   const auto & tail = path.poses.back().pose.position;
   const auto & target = goal.pose.position;
   const double gap = distance(tail, target);
@@ -460,6 +509,19 @@ void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final
   }
   lock.unlock();
 
+  double resampled_length = 0.0;
+  for (std::size_t i = 1; i < resampled.size(); ++i) {
+    const auto & start = resampled[i - 1].pose.position;
+    auto & end_point = resampled[i].pose.position;
+    const double segment = distance(start, end_point);
+    if (resampled_length + segment >= max_length) {
+      end_point = interpolate(start, end_point, (max_length - resampled_length) / segment);
+      resampled.resize(i + 1);
+      break;
+    }
+    resampled_length += segment;
+  }
+
   for (std::size_t i = 0; i < resampled.size(); ++i) {
     const std::size_t start = std::min(i, resampled.size() - 2);
     const auto & from = resampled[start].pose.position;
@@ -471,6 +533,66 @@ void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final
     }
   }
   path.poses = std::move(resampled);
+}
+
+bool AdapterNode::publishFallbackPath(
+  const Pose & robot, const Pose & goal, Clock::time_point time)
+{
+  const auto & poses = last_valid_world_path_.poses;
+  if (poses.empty()) {
+    return false;
+  }
+  if (!fallback_since_) {
+    fallback_since_ = time;
+  }
+  if (elapsed(time, *fallback_since_) > 0.15) {
+    return false;
+  }
+
+  const auto & origin = robot.pose.position;
+  const auto closest = std::min_element(poses.begin(), poses.end(), [&](const Pose & a,
+      const Pose & b) {
+        return distance(a.pose.position, origin) < distance(b.pose.position, origin);
+    });
+  Path prefix;
+  prefix.header = last_valid_world_path_.header;
+  double length = 0.0;
+  {
+    auto * map = costmap_->getCostmap();
+    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+    const auto & footprint = costmap_->getRobotFootprint();
+    const auto is_clear = [map](double wx, double wy) {
+        unsigned int x, y;
+        return map->worldToMap(wx, wy, x, y) && !isHardObstacle(map->getCost(x, y));
+      };
+    for (auto point = closest; point != poses.end(); ++point) {
+      const auto & position = point->pose.position;
+      const double segment = point == closest ? 0.0 :
+        distance((point - 1)->pose.position, position);
+      if (length + segment > 0.80 || !is_clear(position.x, position.y)) {
+        break;
+      }
+      const double yaw = tf2::getYaw(point->pose.orientation);
+      const double cosine = std::cos(yaw);
+      const double sine = std::sin(yaw);
+      if (std::any_of(footprint.begin(), footprint.end(), [&](const auto & corner) {
+          return !is_clear(
+            position.x + corner.x * cosine - corner.y * sine,
+            position.y + corner.x * sine + corner.y * cosine);
+        }))
+      {
+        break;
+      }
+      length += segment;
+      prefix.poses.push_back(*point);
+    }
+  }
+  if (prefix.poses.size() < 2 || length < 0.25) {
+    return false;
+  }
+  transformRolloutToBody(prefix, robot, goal, false);
+  publishLocalPath(prefix, false);
+  return true;
 }
 
 void AdapterNode::transformRolloutToBody(
@@ -546,6 +668,8 @@ void AdapterNode::publishCommand(Twist twist, double goal_distance)
 void AdapterNode::stop()
 {
   turn_guide_active_ = false;
+  last_valid_world_path_ = Path{};
+  fallback_since_.reset();
   last_planned_odom_stamp_ns_.reset();
   force_replan_tick_ = true;
   if (cmd_) {

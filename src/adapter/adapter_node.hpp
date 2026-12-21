@@ -170,9 +170,12 @@ private:
     const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
     Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
   bool replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan);
-  void prepareFollowerPath(Path & path, const Pose & goal, bool final_approach);
+  void prepareFollowerPath(
+    Path & path, const Pose & robot, const Pose & goal, double current_vx, bool final_approach);
+  bool publishFallbackPath(const Pose & robot, const Pose & goal, Clock::time_point time);
   void transformRolloutToBody(
     Path & path, const Pose & robot, const Pose & goal, bool turn_guide);
+  void publishLocalPath(Path & path, bool clear_preview);
   void publishCommand(Twist twist, double goal_distance);
   void stop();
   void suspend(const char * reason = nullptr);
@@ -201,6 +204,8 @@ private:
   double turn_guide_heading_{0.0};
   int64_t last_path_stamp_{0};
   std::optional<int64_t> last_planned_odom_stamp_ns_;
+  Path last_valid_world_path_;
+  std::optional<Clock::time_point> fallback_since_;
   bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};
   bool guard_stop_{false}, stairs_{false}, final_phase_{false}, restoring_{false};

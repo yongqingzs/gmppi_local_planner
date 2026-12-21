@@ -22,6 +22,7 @@ from rcl_interfaces.srv import GetParameters, SetParameters, SetParametersAtomic
 import rclpy
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile
+from rclpy.time import Time as RosTime
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py.point_cloud2 import create_cloud
 from std_msgs.msg import Bool, Header, Int32, String, UInt8
@@ -38,6 +39,7 @@ class Adapter:
         self.odom_frame = odom_frame
         self.x, self.y, self.z, self.yaw = (
             (1.0, -0.5, 0.3, math.pi / 2) if rotated_pose else (0.0, 0.0, 0.0, 0.0))
+        self.vx = 0.0
         self.node = rclpy.create_node('mppi_adapter_integration')
         self.odom = self.node.create_publisher(
             Odometry, '/odometry_horizon', qos_profile_sensor_data)
@@ -86,6 +88,7 @@ class Adapter:
         odom.pose.pose.position.z = self.z
         odom.pose.pose.orientation.z = math.sin(self.yaw / 2)
         odom.pose.pose.orientation.w = math.cos(self.yaw / 2)
+        odom.twist.twist.linear.x = self.vx
         self.odom.publish(odom)
         points = [(0.0, 2.0, self.z, 1.0)]
         points.extend((x, y, self.z, 0.0) for x, y in self.terrain_obstacles)
@@ -139,11 +142,12 @@ class Adapter:
         finally:
             self.node.destroy_client(client)
 
-    def configure(self, segment, follower_first=True, plan=None, planner_only=False):
+    def configure(self, segment, follower_first=True, plan=None, planner_only=False,
+                  *, speed_limit=0.35):
         """Send the segment to the selected configuration services."""
         request = LocalPlannerConfigure.Request(
             task_id=1, segment_id=segment, arrival_mode='coarse', reset_task_state=segment == 1,
-            terminal_xy_tolerance=0.2, terminal_yaw_tolerance=0.3, speed_limit_mps=0.35,
+            terminal_xy_tolerance=0.2, terminal_yaw_tolerance=0.3, speed_limit_mps=speed_limit,
             terminal_pose=(plan or self.make_plan()).poses[-1],
         )
         services = ['/local_planner/configure']
@@ -170,6 +174,11 @@ class Adapter:
             plan.poses.append(pose)
         return plan
 
+    def body_point(self, forward, lateral):
+        """Convert a body-relative terrain sample to world coordinates."""
+        return (self.x + forward * math.cos(self.yaw) - lateral * math.sin(self.yaw),
+                self.y + forward * math.sin(self.yaw) + lateral * math.cos(self.yaw))
+
     def atomic(self, name, **values):
         """Send one atomic policy update."""
         request = SetParametersAtomically.Request(parameters=[
@@ -190,6 +199,12 @@ class Adapter:
         """Check for motion with the complete configured MPPI rollout."""
         return (self.moving() and self.path is not None and
                 len(self.path.poses) == self.time_steps + 1)
+
+
+def arc_length(path):
+    """Measure the planar arc length of a published path."""
+    positions = [sample.pose.position for sample in path.poses]
+    return sum(math.hypot(b.x - a.x, b.y - a.y) for a, b in zip(positions, positions[1:]))
 
 
 @contextmanager
@@ -723,6 +738,104 @@ class TestMppiAdapter(unittest.TestCase):
                 first_rollout = rollout_stamps.index(first_stamp)
                 self.assertEqual(
                     rollout_stamps[first_rollout:], [first_stamp, newer_stamp, newer_stamp])
+
+    def test_path_output_braking_corridor(self):
+        """Shorten a high-speed path only when an obstacle is within braking range."""
+        # Isolate follower path limiting from MPPI's own obstacle avoidance.
+        overrides = {'FollowPath.Terrain25DCritic.enabled': 'false'}
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan(45)
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.vx = 2.0
+                adapter.active_plan = plan
+
+                def full_path():
+                    return (adapter.path and arc_length(adapter.path) > 2.6
+                            and adapter.path.poses[-1].pose.position.x > 2.5
+                            and abs(adapter.path.poses[-1].pose.position.y) < 0.15)
+
+                self.assertTrue(adapter.wait(full_path))
+                adapter.terrain_obstacles = [
+                    adapter.body_point(forward, 0.15) for forward in (1.71, 1.73)
+                ]
+
+                def limited_path():
+                    return (adapter.path and len(adapter.path.poses) >= 2
+                            and adapter.preview == adapter.path.poses[0].header
+                            and adapter.clear_preview != adapter.preview
+                            and 1.40 <= arc_length(adapter.path) <= 1.55)
+
+                self.assertTrue(adapter.wait(limited_path))
+                adapter.terrain_obstacles = []
+                self.assertTrue(adapter.wait(full_path))
+
+                adapter.terrain_obstacles = [
+                    adapter.body_point(forward, 0.15) for forward in (0.66, 0.68)
+                ]
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and abs(arc_length(adapter.path) - 0.65) < 1e-6))
+                adapter.vx = 0.6
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and arc_length(adapter.path) > 1.1))
+
+    def test_path_output_optimizer_failure_fallback(self):
+        """Reuse a safe prefix briefly and stop on expiry or a blocked prefix."""
+        overrides = {'FollowPath.retry_attempt_limit': 0}
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                paths = []
+                adapter.node.create_subscription(NavPath, '/local_path', paths.append, 20)
+                plan = adapter.make_plan(45)
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.vx = 2.2
+                adapter.active_plan = plan
+
+                def full_path():
+                    return adapter.path and arc_length(adapter.path) > 2.6
+
+                def place_wall(forward):
+                    adapter.terrain_obstacles = [
+                        adapter.body_point(forward + depth * 0.025, side * 0.025)
+                        for depth in range(4) for side in range(-60, 61)
+                    ]
+
+                def empty_path():
+                    return adapter.path and not adapter.path.poses
+
+                self.assertTrue(adapter.wait(full_path))
+                paths.clear()
+                # The front footprint hits this wall during fresh high-speed rollouts.
+                # The cached prefix still has enough clearance to reach 0.80 m.
+                place_wall(1.45)
+
+                def has_fallback():
+                    return (adapter.path and 0.25 <= arc_length(adapter.path) <= 0.80
+                            and adapter.preview == adapter.path.poses[0].header
+                            and adapter.clear_preview != adapter.preview)
+
+                self.assertTrue(adapter.wait(has_fallback))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                self.assertTrue(adapter.wait(empty_path))
+                self.assertTrue(adapter.wait(lambda: any(not path.poses for path in paths)))
+                first_short = next(i for i, path in enumerate(paths)
+                                   if 0.25 <= arc_length(path) <= 0.80)
+                first_stop = next(i for i, path in enumerate(paths) if not path.poses)
+                self.assertLess(first_short, first_stop)
+                start = RosTime.from_msg(paths[first_short].poses[0].header.stamp)
+                stop = RosTime.from_msg(paths[first_stop].header.stamp)
+                # The 20 Hz controller observes expiry on its next control tick.
+                self.assertAlmostEqual((stop - start).nanoseconds / 1e9, 0.175, delta=0.065)
+                self.assertEqual(adapter.state.data, 1)
+
+                adapter.terrain_obstacles = []
+                self.assertTrue(adapter.wait(full_path))
+                paths.clear()
+                place_wall(0.62)
+                self.assertTrue(adapter.wait(empty_path))
+                self.assertTrue(adapter.wait(lambda: any(not path.poses for path in paths)))
+                first_stop = next(i for i, path in enumerate(paths) if not path.poses)
+                self.assertTrue(all(arc_length(path) > 2.6 for path in paths[:first_stop]))
 
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""

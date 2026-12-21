@@ -22,7 +22,7 @@
 namespace mppi_local_planner::critics
 {
 
-/// Scores hard obstacles, continuous terrain costs, and distance to lethal cells.
+/// Scores hard obstacles, continuous terrain costs, and speed-dependent clearance.
 class Terrain25DCritic : public CriticFunction
 {
 public:
