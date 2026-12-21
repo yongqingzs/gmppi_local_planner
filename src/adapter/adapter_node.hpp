@@ -206,6 +206,7 @@ private:
   int64_t last_path_stamp_{0};
   std::optional<int64_t> last_planned_odom_stamp_ns_;
   Path last_valid_world_path_;
+  bool last_valid_was_turn_guide_{false};
   std::optional<Clock::time_point> fallback_since_;
   bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};

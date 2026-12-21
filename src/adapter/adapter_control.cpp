@@ -195,6 +195,7 @@ void AdapterNode::runControl(
   Twist twist;
   Path optimal;
   Path world_path;
+  bool turn_guide = false;
   try {
     twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
     if (!path_output_ && !validTwist(twist)) {
@@ -220,7 +221,7 @@ void AdapterNode::runControl(
       if (rollout.shape()[0] == 0) {
         throw std::runtime_error("empty MPPI trajectory");
       }
-      const bool turn_guide = !final_approach && replaceWithTurnGuide(optimal, pose, plan);
+      turn_guide = !final_approach && replaceWithTurnGuide(optimal, pose, plan);
       if (!turn_guide) {
         prepareFollowerPath(optimal, pose, goal, odom_->twist.twist.linear.x, final_approach);
       }
@@ -247,6 +248,7 @@ void AdapterNode::runControl(
   publishLocalPath(optimal, clear_preview);
   if (path_output_) {
     last_valid_world_path_ = std::move(world_path);
+    last_valid_was_turn_guide_ = turn_guide;
     last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
     force_replan_tick_ = false;
   }
@@ -292,15 +294,14 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   const bool short_retreat = body_end_x < 0.05 && rollout_length < 0.50;
   auto * map = costmap_->getCostmap();
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
-  const auto rayClearLength = [map, &origin](double heading, double max_range) {
-      unsigned int start_x, start_y;
-      if (!map->worldToMap(origin.x, origin.y, start_x, start_y)) {
+  const auto rayClearLength = [map](
+    double start_x, double start_y, double dx, double dy, double max_range) {
+      unsigned int mx, my;
+      if (!map->worldToMap(start_x, start_y, mx, my)) {
         return 0.0;
       }
-      int x = static_cast<int>(start_x);
-      int y = static_cast<int>(start_y);
-      const double dx = std::cos(heading);
-      const double dy = std::sin(heading);
+      int x = static_cast<int>(mx);
+      int y = static_cast<int>(my);
       const double resolution = map->getResolution();
       const auto cell_exit = [resolution](int cell, double grid_origin, double start, double dir) {
           if (std::abs(dir) < 1e-12) {
@@ -318,8 +319,8 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
         {
           return std::max(0.0, entry);
         }
-        const double exit_x = cell_exit(x, map->getOriginX(), origin.x, dx);
-        const double exit_y = cell_exit(y, map->getOriginY(), origin.y, dy);
+        const double exit_x = cell_exit(x, map->getOriginX(), start_x, dx);
+        const double exit_y = cell_exit(y, map->getOriginY(), start_y, dy);
         entry = std::min(exit_x, exit_y);
         if (exit_x <= exit_y) {
           x += dx > 0.0 ? 1 : -1;
@@ -332,7 +333,28 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     };
 
   constexpr double ray_range = 0.85;
-  const double front_clearance = rayClearLength(robot_yaw, ray_range);
+  constexpr double front_offsets[] = {-0.26, -0.13, 0.0, 0.13, 0.26};
+  constexpr double turn_offsets[] = {-0.22, 0.0, 0.22};
+  const auto corridorClearLength = [&](double heading, const auto & offsets) {
+      const double dx = std::cos(heading);
+      const double dy = std::sin(heading);
+      double clearance = ray_range;
+      const auto cast = [&](double lateral) {
+          clearance = rayClearLength(
+            origin.x - lateral * dy, origin.y + lateral * dx, dx, dy, clearance);
+        };
+      cast(offsets[0]);
+      for (std::size_t i = 1; i < std::size(offsets); ++i) {
+        // Fill gaps between the fixed offsets so a single occupied cell can be detected.
+        const double width = offsets[i] - offsets[i - 1];
+        const int steps = std::ceil(width / map->getResolution());
+        for (int step = 1; step <= steps; ++step) {
+          cast(offsets[i - 1] + width * step / steps);
+        }
+      }
+      return clearance;
+    };
+  const double front_clearance = corridorClearLength(robot_yaw, front_offsets);
   const double current_vx = odom_ ? odom_->twist.twist.linear.x : 0.0;
   const bool needs_guide = rollout_length < 0.35 || short_retreat ||
     (front_clearance < 0.70 && rollout_length < 0.50 && std::abs(current_vx) < 0.25);
@@ -360,7 +382,7 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     tf2::getYaw(path.poses.back().pose.orientation);
   constexpr double aligned_yaw_error = 0.20;
   const double desired_yaw_error = yawError(desired_heading, robot_yaw);
-  const bool desired_blocked = rayClearLength(desired_heading, ray_range) < 0.80;
+  const bool desired_blocked = corridorClearLength(desired_heading, turn_offsets) < 0.80;
   const double latched_yaw_error = yawError(turn_guide_heading_, robot_yaw);
   if (turn_guide_active_) {
     const auto first_moving_pose = std::find_if(
@@ -389,7 +411,7 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   const double wz = odom_ ? odom_->twist.twist.angular.z : 0.0;
   const bool turning = std::abs(wz) > 0.35;
   const bool retain_heading = turn_guide_active_ &&
-    rayClearLength(turn_guide_heading_, ray_range) >= 0.75;
+    corridorClearLength(turn_guide_heading_, turn_offsets) >= 0.75;
   double guide_heading = desired_heading;
   if (retain_heading) {
     guide_heading = turn_guide_heading_;
@@ -413,8 +435,8 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     for (const double offset : offsets) {
       const double left = desired_heading + offset;
       const double right = desired_heading - offset;
-      const double left_clearance = rayClearLength(left, ray_range);
-      const double right_clearance = rayClearLength(right, ray_range);
+      const double left_clearance = corridorClearLength(left, turn_offsets);
+      const double right_clearance = corridorClearLength(right, turn_offsets);
       const bool prefer_left = preferred_turn == 0.0 ?
         left_clearance >= right_clearance : preferred_turn > 0.0;
       const double headings[] = {prefer_left ? left : right, prefer_left ? right : left};
@@ -438,7 +460,7 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     desired_yaw_error * wz < 0.0)
   {
     const double continuing_heading = robot_yaw + std::copysign(0.8, wz);
-    if (rayClearLength(continuing_heading, ray_range) >= ray_range) {
+    if (corridorClearLength(continuing_heading, turn_offsets) >= ray_range) {
       guide_heading = continuing_heading;
     }
   }
@@ -448,14 +470,14 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   constexpr std::size_t guide_points = 4;
   const double dx = std::cos(guide_heading);
   const double dy = std::sin(guide_heading);
-  const double clearance = rayClearLength(guide_heading, ray_range);
+  const double clearance = corridorClearLength(guide_heading, turn_offsets);
   lock.unlock();
   if (clearance <= min_length) {
     turn_guide_active_ = false;
     turn_guide_exit_count_ = 0;
     return false;
   }
-  const double length = front_clearance < 0.65 ? min_length :
+  const double length = front_clearance < 0.75 ? min_length :
     std::clamp(clearance - 0.001, min_length, max_length);
 
   tf2::Quaternion heading;
@@ -498,14 +520,14 @@ void AdapterNode::prepareFollowerPath(
              map->getCost(x, y) < nav2_costmap_2d::LETHAL_OBSTACLE;
     };
   double max_length = std::numeric_limits<double>::infinity();
-  if (!final_approach && current_vx > 0.6) {
+  if (!final_approach && current_vx > 0.35) {
     const auto & origin = robot.pose.position;
     const double yaw = tf2::getYaw(robot.pose.orientation);
     const double cosine = std::cos(yaw);
     const double sine = std::sin(yaw);
-    const double braking_distance = current_vx * current_vx / (2.0 * 1.6);
+    const double braking_distance = current_vx * current_vx / (2.0 * 1.2) + 0.25 * current_vx;
     constexpr double corridor_start = 0.50;
-    constexpr int corridor_steps = 42;  // 0.05 m steps through 2.60 m
+    constexpr int corridor_steps = 64;  // 0.05 m steps through 3.70 m
     constexpr double offsets[] = {-0.30, -0.15, 0.0, 0.15, 0.30};
     for (int i = 0; i <= corridor_steps; ++i) {
       const double forward = corridor_start + i * collision_step;
@@ -519,7 +541,7 @@ void AdapterNode::prepareFollowerPath(
       if (std::any_of(std::begin(offsets), std::end(offsets), blocked)) {
         const double clear_distance = std::max(0.0, forward - corridor_start);
         if (clear_distance < braking_distance + 0.45) {
-          max_length = std::max(0.65, clear_distance + 0.25);
+          max_length = std::max(0.35, clear_distance + 0.10);
         }
         break;
       }
@@ -541,12 +563,16 @@ void AdapterNode::prepareFollowerPath(
     }
   }
 
-  std::vector<double> arc_lengths(path.poses.size(), 0.0);
-  for (std::size_t i = 1; i < path.poses.size(); ++i) {
-    arc_lengths[i] = arc_lengths[i - 1] +
-      distance(path.poses[i - 1].pose.position, path.poses[i].pose.position);
-  }
-  const double length = arc_lengths.back();
+  const auto cumulativeLengths = [](auto first, auto last) {
+      std::vector<double> lengths(std::distance(first, last), 0.0);
+      for (std::size_t i = 1; i < lengths.size(); ++i) {
+        lengths[i] = lengths[i - 1] +
+          distance(first[i - 1].pose.position, first[i].pose.position);
+      }
+      return lengths;
+    };
+  const auto arc_lengths = cumulativeLengths(path.poses.begin(), path.poses.end());
+  const double length = arc_lengths.at(arc_lengths.size() - 1);
   if (length == 0.0) {
     return;
   }
@@ -580,8 +606,7 @@ void AdapterNode::prepareFollowerPath(
     }
     resampled.swap(smoothed);
   }
-  lock.unlock();
-
+  resampled.front().pose.position = robot.pose.position;
   double resampled_length = 0.0;
   for (std::size_t i = 1; i < resampled.size(); ++i) {
     const auto & start = resampled[i - 1].pose.position;
@@ -590,10 +615,57 @@ void AdapterNode::prepareFollowerPath(
     if (resampled_length + segment >= max_length) {
       end_point = interpolate(start, end_point, (max_length - resampled_length) / segment);
       resampled.resize(i + 1);
+      resampled_length = max_length;
       break;
     }
     resampled_length += segment;
   }
+
+  const auto & previous = last_valid_world_path_.poses;
+  if (!final_approach && !last_valid_was_turn_guide_ && previous.size() >= 4 &&
+    resampled.size() >= 4)
+  {
+    const auto & origin = robot.pose.position;
+    const auto closest = std::min_element(
+      previous.begin(), previous.end(), [&](const Pose & a, const Pose & b) {
+        return distance(a.pose.position, origin) < distance(b.pose.position, origin);
+      });
+    const auto previous_lengths = cumulativeLengths(closest, previous.end());
+    if (previous_lengths.at(previous_lengths.size() - 1) >= 0.75 * resampled_length) {
+      constexpr double alpha = 0.55;
+      constexpr double max_deviation = 0.40;
+      auto blended = resampled;
+      double arc = 0.0;
+      std::size_t next = 1;
+      bool continuous = true;
+      for (std::size_t i = 1; i < resampled.size(); ++i) {
+        const auto & current = resampled[i].pose.position;
+        arc += distance(resampled[i - 1].pose.position, current);
+        while (next < previous_lengths.size() && previous_lengths[next] <= arc) {
+          ++next;
+        }
+        // Compare against the previous endpoint once its remaining arc length runs out.
+        auto prior = closest[next - 1].pose.position;
+        if (next < previous_lengths.size()) {
+          const double fraction = (arc - previous_lengths[next - 1]) /
+            (previous_lengths[next] - previous_lengths[next - 1]);
+          prior = interpolate(prior, closest[next].pose.position, fraction);
+        }
+        if (distance(current, prior) >= max_deviation) {
+          continuous = false;
+          break;
+        }
+        const auto point = interpolate(prior, current, alpha);
+        if (is_clear(point)) {
+          blended[i].pose.position = point;
+        }
+      }
+      if (continuous) {
+        resampled.swap(blended);
+      }
+    }
+  }
+  lock.unlock();
 
   for (std::size_t i = 0; i < resampled.size(); ++i) {
     const std::size_t start = std::min(i, resampled.size() - 2);
@@ -743,6 +815,7 @@ void AdapterNode::stop()
   turn_guide_active_ = false;
   turn_guide_exit_count_ = 0;
   last_valid_world_path_ = Path{};
+  last_valid_was_turn_guide_ = false;
   fallback_since_.reset();
   last_planned_odom_stamp_ns_.reset();
   force_replan_tick_ = true;
