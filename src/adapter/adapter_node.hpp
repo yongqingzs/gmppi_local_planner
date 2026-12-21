@@ -169,8 +169,10 @@ private:
   void runControl(
     const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
     Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
+  bool replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan);
   void prepareFollowerPath(Path & path, const Pose & goal, bool final_approach);
-  void transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal);
+  void transformRolloutToBody(
+    Path & path, const Pose & robot, const Pose & goal, bool turn_guide);
   void publishCommand(Twist twist, double goal_distance);
   void stop();
   void suspend(const char * reason = nullptr);

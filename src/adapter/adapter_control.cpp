@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -207,8 +208,11 @@ void AdapterNode::runControl(
       if (rollout.shape()[0] == 0) {
         throw std::runtime_error("empty MPPI trajectory");
       }
-      prepareFollowerPath(optimal, goal, final_approach);
-      transformRolloutToBody(optimal, pose, goal);
+      const bool turn_guide = !final_approach && replaceWithTurnGuide(optimal, pose, plan);
+      if (!turn_guide) {
+        prepareFollowerPath(optimal, goal, final_approach);
+      }
+      transformRolloutToBody(optimal, pose, goal, turn_guide);
     }
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
@@ -247,6 +251,107 @@ void AdapterNode::runControl(
   if (cmd_) {
     publishCommand(twist, goal_distance);
   }
+}
+
+bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan)
+{
+  constexpr double short_rollout_length = 0.35;
+  double rollout_length = 0.0;
+  for (std::size_t i = 1; i < path.poses.size(); ++i) {
+    rollout_length += distance(path.poses[i - 1].pose.position, path.poses[i].pose.position);
+    if (rollout_length >= short_rollout_length) {
+      return false;
+    }
+  }
+
+  const auto & origin = robot.pose.position;
+  const double robot_yaw = tf2::getYaw(robot.pose.orientation);
+  const double delta_rollout = yawError(tf2::getYaw(path.poses.back().pose.orientation), robot_yaw);
+  double desired_heading = robot_yaw + delta_rollout;
+  if (std::abs(delta_rollout) < 0.25) {
+    constexpr double lookahead = 1.0;
+    auto target = origin;
+    double remaining = lookahead;
+    for (const auto & point : plan.poses) {
+      const auto & next = point.pose.position;
+      const double segment = distance(target, next);
+      if (segment >= remaining) {
+        target.x += remaining / segment * (next.x - target.x);
+        target.y += remaining / segment * (next.y - target.y);
+        break;
+      }
+      remaining -= segment;
+      target = next;
+    }
+    if (distance(origin, target) < 1e-6) {
+      return false;
+    }
+    desired_heading = std::atan2(target.y - origin.y, target.x - origin.x);
+  }
+  if (std::abs(yawError(desired_heading, robot_yaw)) < 0.35) {
+    return false;
+  }
+
+  constexpr double min_length = 0.16;
+  constexpr double max_length = 0.24;
+  constexpr std::size_t guide_points = 4;
+  const double dx = std::cos(desired_heading);
+  const double dy = std::sin(desired_heading);
+  auto * map = costmap_->getCostmap();
+  double length = max_length;
+  {
+    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+    unsigned int start_x, start_y;
+    if (!map->worldToMap(origin.x, origin.y, start_x, start_y)) {
+      return false;
+    }
+    int x = static_cast<int>(start_x);
+    int y = static_cast<int>(start_y);
+    const double resolution = map->getResolution();
+    const auto cell_exit = [resolution](int cell, double grid_origin, double start, double dir) {
+        if (std::abs(dir) < 1e-12) {
+          return std::numeric_limits<double>::infinity();
+        }
+        const double edge = grid_origin + (cell + (dir > 0.0)) * resolution;
+        return (edge - start) / dir;
+      };
+    // Visit each cell on the guide ray, including short crossings near grid corners.
+    double entry = 0.0;
+    while (entry <= max_length) {
+      if (x < 0 || y < 0 || static_cast<unsigned int>(x) >= map->getSizeInCellsX() ||
+        static_cast<unsigned int>(y) >= map->getSizeInCellsY() ||
+        map->getCost(x, y) >= nav2_costmap_2d::LETHAL_OBSTACLE)
+      {
+        if (entry <= min_length) {
+          return false;
+        }
+        length = std::max(min_length, entry - 0.001);
+        break;
+      }
+      const double exit_x = cell_exit(x, map->getOriginX(), origin.x, dx);
+      const double exit_y = cell_exit(y, map->getOriginY(), origin.y, dy);
+      entry = std::min(exit_x, exit_y);
+      if (exit_x <= exit_y) {
+        x += dx > 0.0 ? 1 : -1;
+      }
+      if (exit_y <= exit_x) {
+        y += dy > 0.0 ? 1 : -1;
+      }
+    }
+  }
+
+  tf2::Quaternion heading;
+  heading.setRPY(0, 0, desired_heading);
+  auto sample = robot;
+  sample.pose.orientation = tf2::toMsg(heading);
+  path.poses.clear();
+  for (std::size_t i = 0; i < guide_points; ++i) {
+    const double arc = length * i / (guide_points - 1);
+    sample.pose.position.x = origin.x + arc * dx;
+    sample.pose.position.y = origin.y + arc * dy;
+    path.poses.push_back(sample);
+  }
+  return true;
 }
 
 void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final_approach)
@@ -341,12 +446,13 @@ void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final
   path.poses = std::move(resampled);
 }
 
-void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal)
+void AdapterNode::transformRolloutToBody(
+  Path & path, const Pose & robot, const Pose & goal, bool turn_guide)
 {
   const double yaw = tf2::getYaw(robot.pose.orientation);
   const double cos_yaw = std::cos(yaw);
   const double sin_yaw = std::sin(yaw);
-  const bool align_to_goal = !goal_checker_.position_only &&
+  const bool align_to_goal = !turn_guide && !goal_checker_.position_only &&
     std::abs(robot.pose.position.z - goal.pose.position.z) <= goal_checker_.max_vertical_distance &&
     distance(robot.pose.position, goal.pose.position) <= 0.5;
   const double goal_yaw = tf2::getYaw(goal.pose.orientation);
@@ -366,7 +472,7 @@ void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const 
       throw std::runtime_error("nonfinite body-frame MPPI trajectory");
     }
   }
-  if (goal_checker_.position_only) {
+  if (!turn_guide && goal_checker_.position_only) {
     path.poses.front().pose.orientation.w = no_final_yaw_path_marker;
   }
 }

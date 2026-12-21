@@ -55,6 +55,7 @@ class Adapter:
         self.sequence = 0
         self.obstacle = False
         self.side_obstacle = False
+        self.terrain_obstacles = []
         self.active_plan = None
         self.active_lease = None
 
@@ -87,6 +88,7 @@ class Adapter:
         odom.pose.pose.orientation.w = math.cos(self.yaw / 2)
         self.odom.publish(odom)
         points = [(0.0, 2.0, self.z, 1.0)]
+        points.extend((x, y, self.z, 0.0) for x, y in self.terrain_obstacles)
         if self.obstacle:
             points.append((self.x + 1.5 * math.cos(self.yaw),
                            self.y + 1.5 * math.sin(self.yaw), self.z, 0.0))
@@ -154,15 +156,16 @@ class Adapter:
             assert response.success, response.message
         return request
 
-    def make_plan(self, steps=30):
+    def make_plan(self, steps=30, *, reverse=False):
         """Create a straight reference plan with 0.1 m waypoint spacing."""
         plan = NavPath(header=Header(frame_id='map'))
+        heading = self.yaw + math.pi if reverse else self.yaw
         for i in range(steps + 1):
             pose = PoseStamped(header=plan.header)
-            pose.pose.orientation.z = math.sin(self.yaw / 2)
-            pose.pose.orientation.w = math.cos(self.yaw / 2)
-            pose.pose.position.x = self.x + i / 10.0 * math.cos(self.yaw)
-            pose.pose.position.y = self.y + i / 10.0 * math.sin(self.yaw)
+            pose.pose.orientation.z = math.sin(heading / 2)
+            pose.pose.orientation.w = math.cos(heading / 2)
+            pose.pose.position.x = self.x + i / 10.0 * math.cos(heading)
+            pose.pose.position.y = self.y + i / 10.0 * math.sin(heading)
             pose.pose.position.z = self.z
             plan.poses.append(pose)
         return plan
@@ -190,7 +193,8 @@ class Adapter:
 
 
 @contextmanager
-def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_frame='map'):
+def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_frame='map',
+                overrides=None):
     """Start the real executable in an isolated DDS domain."""
     os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
@@ -199,6 +203,8 @@ def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_fram
     with config.open() as config_file:
         parameters = yaml.safe_load(config_file)['mppi_local_planner_node']['ros__parameters']
     time_steps = parameters['FollowPath']['time_steps']
+    overrides = overrides or {}
+    time_steps = overrides.get('FollowPath.time_steps', time_steps)
     rclpy.init()
     log = tmp_path / 'adapter.log'
     with log.open('w') as output:
@@ -206,7 +212,8 @@ def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_fram
             [executable, '--ros-args', '--params-file', config,
              '-p', f'output_mode:={output_mode}',
              '-p', f'gait_switch_enabled:={str(gait_switch).lower()}',
-             '-p', 'obstacle_stop_clear_time:=0.15'],
+             '-p', 'obstacle_stop_clear_time:=0.15',
+             *[arg for name, value in overrides.items() for arg in ('-p', f'{name}:={value}')]],
             stdout=output, stderr=subprocess.STDOUT,
             env={**os.environ, 'ROS_LOG_DIR': str(tmp_path)},
         )
@@ -334,6 +341,10 @@ def check_event_paths_require_matching_lease(adapter):
 
 class TestMppiAdapter(unittest.TestCase):
     """Black-box tests for the standalone adapter and D1M profile."""
+
+    # A 0.4 s horizon at the configured segment speed is too short to cover 0.35 m.
+    # Limit yaw so the short rollout uses the cropped plan's heading.
+    short_rollout = {'FollowPath.time_steps': 8, 'FollowPath.wz_max': 0.4}
 
     def test_cmd_smoothing_alpha_d1m_default(self):
         """Verify the adapter exposes the D1M command smoothing coefficient."""
@@ -523,6 +534,55 @@ class TestMppiAdapter(unittest.TestCase):
                             orientation = point.pose.orientation
                             yaw = 2 * math.atan2(orientation.z, orientation.w)
                             self.assertAlmostEqual(yaw, body_goal_yaw)
+
+    def test_path_output_guides_turn_for_short_rollout(self):
+        """Publish four evenly spaced points facing the plan behind the robot."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(
+                    Path(directory), output_mode='path', overrides=self.short_rollout) as adapter:
+                plan = adapter.make_plan(reverse=True)
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(lambda: adapter.path and adapter.path.poses))
+                self.assertTrue(adapter.wait(lambda: adapter.goal is not None))
+                self.assertFalse(json.loads(adapter.goal.data)['final_approach'])
+
+                def check_turn_guide(length):
+                    self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                    self.assertEqual(len(adapter.path.poses), 4)
+                    for i, point in enumerate(adapter.path.poses):
+                        self.assertAlmostEqual(point.pose.position.x, -length * i / 3)
+                        self.assertAlmostEqual(point.pose.position.y, 0.0)
+                        orientation = point.pose.orientation
+                        yaw = 2 * math.atan2(orientation.z, orientation.w)
+                        self.assertAlmostEqual(abs(yaw), math.pi)
+
+                check_turn_guide(0.24)
+
+                adapter.terrain_obstacles = [
+                    (adapter.x + offset, adapter.y - 0.23) for offset in (-0.05, 0.0, 0.05)]
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and adapter.path.poses
+                    and -adapter.path.poses[-1].pose.position.x < 0.23))
+                length = -adapter.path.poses[-1].pose.position.x
+                self.assertGreaterEqual(length, 0.16 - 1e-9)
+                check_turn_guide(length)
+
+    def test_path_output_keeps_short_rollout_in_final_approach(self):
+        """Extend the rollout to the nearby terminal pose during final approach."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(
+                    Path(directory), output_mode='path', overrides=self.short_rollout) as adapter:
+                plan = adapter.make_plan(8, reverse=True)
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(lambda: adapter.path and adapter.path.poses))
+                self.assertTrue(adapter.wait(lambda: adapter.goal is not None))
+                self.assertTrue(json.loads(adapter.goal.data)['final_approach'])
+                self.assertGreater(len(adapter.path.poses), 4)
+                end = adapter.path.poses[-1].pose.position
+                self.assertAlmostEqual(end.x, -0.8)
+                self.assertAlmostEqual(end.y, 0.0)
 
     def test_path_output_replans_on_new_odometry_or_plan(self):
         """Publish one rollout per odometry stamp unless a new plan arrives."""
