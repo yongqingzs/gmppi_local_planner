@@ -63,11 +63,7 @@ void AdapterNode::tick()
     pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation),
     costmap_->getRobotFootprint(), footprint);
   footprint_->publish(footprint);
-  runControl(pose, time, clear_preview);
-}
 
-void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool clear_preview)
-{
   Path plan;
   if (!transformPlan(pose, plan)) {
     suspend("plan_transform");
@@ -162,9 +158,26 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool cle
     deviation_since_ = {};
   }
 
+  if (path_output_ && !suspended_ && !force_replan_tick_ &&
+    last_planned_odom_stamp_ns_ == stampNs(pose.header.stamp))
+  {
+    monitorMotion(pose, route, true, time);
+    if (state_ != RUNNING || (event_ && event_->waiting)) {
+      suspend("motion_monitor");
+    }
+    return;
+  }
+
   if (goal_checker_.position_only && within_vertical_distance && goal_distance <= final_enter_) {
     plan.poses.back().pose.orientation = pose.pose.orientation;
   }
+  runControl(pose, plan, goal, route, time, goal_distance, final_approach, clear_preview);
+}
+
+void AdapterNode::runControl(
+  const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
+  Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview)
+{
   controller_.setPlan(plan);
   suspended_ = false;
   Twist twist;
@@ -227,6 +240,10 @@ void AdapterNode::runControl(const Pose & pose, Clock::time_point time, bool cle
     clear_preview_->publish(optimal.poses.front().header);
   }
   local_path_->publish(optimal);
+  if (path_output_) {
+    last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
+    force_replan_tick_ = false;
+  }
   if (cmd_) {
     publishCommand(twist, goal_distance);
   }
@@ -300,7 +317,7 @@ void AdapterNode::prepareFollowerPath(Path & path, const Pose & goal, bool final
   resampled.push_back(path.poses.back());
 
   auto smoothed = resampled;
-  for (int pass = 0; pass < 2; ++pass) {
+  for (int pass = 0; pass < 4; ++pass) {
     for (std::size_t i = 1; i + 1 < resampled.size(); ++i) {
       const auto midpoint = interpolate(
         resampled[i - 1].pose.position, resampled[i + 1].pose.position, 0.5);
@@ -329,8 +346,7 @@ void AdapterNode::transformRolloutToBody(Path & path, const Pose & robot, const 
   const double yaw = tf2::getYaw(robot.pose.orientation);
   const double cos_yaw = std::cos(yaw);
   const double sin_yaw = std::sin(yaw);
-  // Without segment configuration, the follower reads terminal yaw from the path.
-  const bool align_to_goal = !planner_policy_ &&
+  const bool align_to_goal = !goal_checker_.position_only &&
     std::abs(robot.pose.position.z - goal.pose.position.z) <= goal_checker_.max_vertical_distance &&
     distance(robot.pose.position, goal.pose.position) <= 0.5;
   const double goal_yaw = tf2::getYaw(goal.pose.orientation);
@@ -396,6 +412,8 @@ void AdapterNode::publishCommand(Twist twist, double goal_distance)
 
 void AdapterNode::stop()
 {
+  last_planned_odom_stamp_ns_.reset();
+  force_replan_tick_ = true;
   if (cmd_) {
     has_smoothed_cmd_ = false;
     cmd_->publish(Twist{});

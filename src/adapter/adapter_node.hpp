@@ -166,7 +166,9 @@ private:
   static void field(Status & status, const std::string & key, const std::string & value);
 
   void tick();
-  void runControl(const Pose & pose, Clock::time_point time, bool clear_preview);
+  void runControl(
+    const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
+    Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
   void prepareFollowerPath(Path & path, const Pose & goal, bool final_approach);
   void transformRolloutToBody(Path & path, const Pose & robot, const Pose & goal);
   void publishCommand(Twist twist, double goal_distance);
@@ -194,6 +196,8 @@ private:
     cruise_switch_;
   bool path_output_{false}, controller_configured_{false};
   int64_t last_path_stamp_{0};
+  std::optional<int64_t> last_planned_odom_stamp_ns_;
+  bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};
   bool guard_stop_{false}, stairs_{false}, final_phase_{false}, restoring_{false};
   int cruise_gait_, final_gait_;

@@ -59,12 +59,12 @@ mppi_local_planner_node:
       deterministic_straight_samples: 24
       time_steps: 50
       model_dt: 0.05
-      temperature: 0.12
-      gamma: 0.03
+      temperature: 0.25
+      gamma: 0.06
       # Negative standard deviations use the velocity limits below.
-      vx_std: -1.0
-      vy_std: -1.0
-      wz_std: -1.0
+      vx_std: 0.45
+      vy_std: 0.20
+      wz_std: 0.60
       regenerate_noises: true
       vx_max: 2.2
       vx_min: -0.25

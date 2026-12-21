@@ -13,7 +13,7 @@ import unittest
 
 from builtin_interfaces.msg import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PolygonStamped, PoseStamped, Twist
 from inspection_interfaces.srv import LocalPlannerConfigure, NavigationTask
 from nav2_msgs.msg import Costmap, CostmapUpdate
 from nav_msgs.msg import Odometry, Path as NavPath
@@ -74,10 +74,11 @@ class Adapter:
             self.node.create_subscription(
                 message, topic, lambda msg, key=attr: setattr(self, key, msg), qos)
 
-    def pulse(self):
+    def pulse(self, *, odom_stamp=None):
         """Refresh the synthetic odometry, terrain and localization heartbeat."""
         header = Header(stamp=self.node.get_clock().now().to_msg(), frame_id='map')
-        odom_header = Header(stamp=header.stamp, frame_id=self.odom_frame)
+        odom_header = Header(
+            stamp=header.stamp if odom_stamp is None else odom_stamp, frame_id=self.odom_frame)
         odom = Odometry(header=odom_header, child_frame_id='horizon')
         odom.pose.pose.position.x = self.x
         odom.pose.pose.position.y = self.y
@@ -112,13 +113,13 @@ class Adapter:
         if self.active_lease is not None:
             self.lease.publish(self.active_lease)
 
-    def wait(self, predicate, duration=6.0, *, publish_inputs=True):
+    def wait(self, predicate, duration=6.0, *, publish_inputs=True, odom_stamp=None):
         """Spin until the expected state is observed, optionally refreshing inputs."""
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             assert self.process.poll() is None, 'Adapter exited during integration test'
             if publish_inputs:
-                self.pulse()
+                self.pulse(odom_stamp=odom_stamp)
             rclpy.spin_once(self.node, timeout_sec=0.02)
             if predicate():
                 return True
@@ -491,6 +492,83 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertEqual(goal['terminal_pose']['frame_id'], 'world')
                 self.assertEqual(goal['terminal_pose']['position'],
                                  [waypoint.x, waypoint.y, waypoint.z])
+
+    def test_path_output_near_goal_yaw_with_planner_policy(self):
+        """Use the configured terminal yaw or mark it optional according to arrival mode."""
+        for arrival_mode in ('coarse', 'position_only'):
+            with self.subTest(arrival_mode=arrival_mode), tempfile.TemporaryDirectory(
+                    dir=Path.cwd()) as directory:
+                with run_adapter(Path(directory), output_mode='path') as adapter:
+                    plan = adapter.make_plan(3)
+                    goal = plan.poses[-1]
+                    body_goal_yaw = math.pi / 2
+                    goal_yaw = adapter.yaw + body_goal_yaw
+                    goal.pose.orientation.z = math.sin(goal_yaw / 2)
+                    goal.pose.orientation.w = math.cos(goal_yaw / 2)
+                    request = LocalPlannerConfigure.Request(
+                        task_id=1, segment_id=1, arrival_mode=arrival_mode,
+                        reset_task_state=True, terminal_xy_tolerance=0.2,
+                        terminal_yaw_tolerance=0.3, speed_limit_mps=0.35, terminal_pose=goal)
+                    response = adapter.call(
+                        LocalPlannerConfigure, '/local_planner/configure', request)
+                    self.assertTrue(response.success, response.message)
+                    adapter.active_plan = plan
+
+                    self.assertTrue(adapter.wait(
+                        lambda: adapter.path and len(adapter.path.poses) >= 2))
+                    if arrival_mode == 'position_only':
+                        self.assertEqual(adapter.path.poses[0].pose.orientation.w, 98.0)
+                    else:
+                        for point in adapter.path.poses:
+                            orientation = point.pose.orientation
+                            yaw = 2 * math.atan2(orientation.z, orientation.w)
+                            self.assertAlmostEqual(yaw, body_goal_yaw)
+
+    def test_path_output_replans_on_new_odometry_or_plan(self):
+        """Publish one rollout per odometry stamp unless a new plan arrives."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path') as adapter:
+                rollout_stamps = []
+                footprint_stamps = []
+
+                def record_rollout(path):
+                    if path.poses:
+                        rollout_stamps.append(path.header.stamp)
+
+                adapter.node.create_subscription(NavPath, '/local_path', record_rollout, 5)
+                adapter.node.create_subscription(
+                    PolygonStamped, '/footprint',
+                    lambda footprint: footprint_stamps.append(footprint.header.stamp),
+                    qos_profile_sensor_data)
+
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True)
+                first_stamp = adapter.node.get_clock().now().to_msg()
+                adapter.plan.publish(plan)
+                self.assertTrue(adapter.wait(
+                    lambda: rollout_stamps and rollout_stamps[-1] == first_stamp,
+                    duration=0.4, odom_stamp=first_stamp))
+                self.assertTrue(adapter.wait(
+                    lambda: footprint_stamps.count(first_stamp) >= 4,
+                    duration=0.4, odom_stamp=first_stamp))
+                # Drain any path messages sent on the same ticks as the footprints.
+                self.assertFalse(adapter.wait(
+                    lambda: rollout_stamps.count(first_stamp) > 1,
+                    duration=0.06, odom_stamp=first_stamp),
+                    'Published multiple rollouts for the same odometry stamp')
+
+                newer_stamp = adapter.node.get_clock().now().to_msg()
+                self.assertTrue(adapter.wait(
+                    lambda: rollout_stamps.count(newer_stamp) == 1,
+                    duration=0.4, odom_stamp=newer_stamp))
+
+                adapter.plan.publish(adapter.make_plan(20))
+                self.assertTrue(adapter.wait(
+                    lambda: rollout_stamps.count(newer_stamp) == 2,
+                    duration=0.4, odom_stamp=newer_stamp))
+                first_rollout = rollout_stamps.index(first_stamp)
+                self.assertEqual(
+                    rollout_stamps[first_rollout:], [first_stamp, newer_stamp, newer_stamp])
 
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""

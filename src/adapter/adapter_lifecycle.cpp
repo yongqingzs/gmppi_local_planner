@@ -172,6 +172,7 @@ void AdapterNode::configureSegment(
     }
   }
   previous = req;
+  force_replan_tick_ = true;
   if (!follower) {
     owns_motion_ = normal_completion_ = true;
   }

@@ -257,6 +257,7 @@ bool AdapterNode::acceptPlan(const Path & path)
     plan_anchor_ = 0;
   }
   plan_received_ = Clock::now();
+  force_replan_tick_ = true;
   if (state_ != RUNNING) {
     state_ = RUNNING;
     publishState();
