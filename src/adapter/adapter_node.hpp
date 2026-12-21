@@ -202,6 +202,7 @@ private:
   bool path_output_{false}, controller_configured_{false};
   bool turn_guide_active_{false};
   double turn_guide_heading_{0.0};
+  int turn_guide_exit_count_{0};
   int64_t last_path_stamp_{0};
   std::optional<int64_t> last_planned_odom_stamp_ns_;
   Path last_valid_world_path_;

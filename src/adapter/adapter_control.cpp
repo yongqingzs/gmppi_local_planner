@@ -188,6 +188,7 @@ void AdapterNode::runControl(
 {
   if (final_approach) {
     turn_guide_active_ = false;
+    turn_guide_exit_count_ = 0;
   }
   controller_.setPlan(plan);
   suspended_ = false;
@@ -227,6 +228,7 @@ void AdapterNode::runControl(
       transformRolloutToBody(optimal, pose, goal, turn_guide);
     }
   } catch (const std::exception & error) {
+    turn_guide_exit_count_ = 0;
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
     const bool used_fallback = path_output_ && !final_approach &&
       publishFallbackPath(pose, goal, time);
@@ -283,39 +285,11 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   const auto & end = path.poses.back().pose.position;
   const double body_end_x = std::cos(robot_yaw) * (end.x - origin.x) +
     std::sin(robot_yaw) * (end.y - origin.y);
-  const double rollout_limit = turn_guide_active_ ? 0.65 : 0.35;
   double rollout_length = 0.0;
   for (std::size_t i = 1; i < path.poses.size(); ++i) {
     rollout_length += distance(path.poses[i - 1].pose.position, path.poses[i].pose.position);
   }
   const bool short_retreat = body_end_x < 0.05 && rollout_length < 0.50;
-  if (rollout_length >= rollout_limit && !short_retreat) {
-    turn_guide_active_ = false;
-    return false;
-  }
-
-  constexpr double lookahead = 1.0;
-  auto target = origin;
-  double remaining = lookahead;
-  for (const auto & point : plan.poses) {
-    const auto & next = point.pose.position;
-    const double segment = distance(target, next);
-    if (segment >= remaining) {
-      target.x += remaining / segment * (next.x - target.x);
-      target.y += remaining / segment * (next.y - target.y);
-      break;
-    }
-    remaining -= segment;
-    target = next;
-  }
-
-  double desired_heading;
-  if (distance(origin, target) >= 1e-6) {
-    desired_heading = std::atan2(target.y - origin.y, target.x - origin.x);
-  } else {
-    desired_heading = tf2::getYaw(path.poses.back().pose.orientation);
-  }
-
   auto * map = costmap_->getCostmap();
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
   const auto rayClearLength = [map, &origin](double heading, double max_range) {
@@ -358,24 +332,80 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     };
 
   constexpr double ray_range = 0.85;
+  const double front_clearance = rayClearLength(robot_yaw, ray_range);
+  const double current_vx = odom_ ? odom_->twist.twist.linear.x : 0.0;
+  const bool needs_guide = rollout_length < 0.35 || short_retreat ||
+    (front_clearance < 0.70 && rollout_length < 0.50 && std::abs(current_vx) < 0.25);
+  if (!turn_guide_active_ && !needs_guide) {
+    return false;
+  }
+
+  constexpr double lookahead = 1.0;
+  auto target = origin;
+  double remaining = lookahead;
+  for (const auto & point : plan.poses) {
+    const auto & next = point.pose.position;
+    const double segment = distance(target, next);
+    if (segment >= remaining) {
+      target.x += remaining / segment * (next.x - target.x);
+      target.y += remaining / segment * (next.y - target.y);
+      break;
+    }
+    remaining -= segment;
+    target = next;
+  }
+
+  const double desired_heading = distance(origin, target) >= 1e-6 ?
+    std::atan2(target.y - origin.y, target.x - origin.x) :
+    tf2::getYaw(path.poses.back().pose.orientation);
   constexpr double aligned_yaw_error = 0.20;
   const double desired_yaw_error = yawError(desired_heading, robot_yaw);
-  const double yaw_limit = turn_guide_active_ ? aligned_yaw_error : 0.35;
   const bool desired_blocked = rayClearLength(desired_heading, ray_range) < 0.80;
-  if (!desired_blocked && std::abs(desired_yaw_error) < yaw_limit) {
-    turn_guide_active_ = false;
+  const double latched_yaw_error = yawError(turn_guide_heading_, robot_yaw);
+  if (turn_guide_active_) {
+    const auto first_moving_pose = std::find_if(
+      path.poses.begin(), path.poses.end(),
+      [&origin](const auto & point) {return distance(origin, point.pose.position) >= 0.15;});
+    const auto & initial = first_moving_pose != path.poses.end() ?
+      first_moving_pose->pose.position : end;
+    const double rollout_init_heading = std::atan2(initial.y - origin.y, initial.x - origin.x);
+    const double rollout_init_yaw_err = std::abs(yawError(rollout_init_heading, robot_yaw));
+    const double guide_yaw_err = std::abs(latched_yaw_error);
+    const bool aligned = !desired_blocked && std::abs(desired_yaw_error) < aligned_yaw_error &&
+      front_clearance >= 0.80;
+    const bool recovered_rollout = rollout_length >= 0.70 && !short_retreat &&
+      front_clearance >= 0.80 && (guide_yaw_err < 0.44 || rollout_init_yaw_err < 0.44);
+    turn_guide_exit_count_ = recovered_rollout ? turn_guide_exit_count_ + 1 : 0;
+    if (aligned || turn_guide_exit_count_ >= 2) {
+      turn_guide_active_ = false;
+      turn_guide_exit_count_ = 0;
+      return false;
+    }
+  } else if (!desired_blocked && std::abs(desired_yaw_error) < 0.35 && front_clearance >= 0.80) {
+    // Keep the normal rollout when the robot already has a clear, aligned route.
     return false;
   }
 
   const double wz = odom_ ? odom_->twist.twist.angular.z : 0.0;
   const bool turning = std::abs(wz) > 0.35;
   const bool retain_heading = turn_guide_active_ &&
-    std::abs(yawError(desired_heading, turn_guide_heading_)) > 1.0 &&
-    std::abs(yawError(turn_guide_heading_, robot_yaw)) >= aligned_yaw_error;
+    rayClearLength(turn_guide_heading_, ray_range) >= 0.75;
   double guide_heading = desired_heading;
-  if (desired_blocked) {
-    const double preferred_turn = turn_guide_active_ ?
-      yawError(turn_guide_heading_, desired_heading) : (turning ? wz : 0.0);
+  if (retain_heading) {
+    guide_heading = turn_guide_heading_;
+    if (!desired_blocked && desired_yaw_error * latched_yaw_error > 0.0 &&
+      std::abs(desired_yaw_error) < std::abs(latched_yaw_error))
+    {
+      constexpr double max_heading_step = 0.15;
+      guide_heading += std::clamp(
+        yawError(desired_heading, guide_heading), -max_heading_step, max_heading_step);
+    }
+  } else if (turn_guide_active_ || desired_blocked) {
+    double preferred_turn = turn_guide_active_ ?
+      yawError(turn_guide_heading_, desired_heading) : 0.0;
+    if (preferred_turn == 0.0 && turning) {
+      preferred_turn = wz;
+    }
     constexpr double offsets[] = {
       M_PI / 6.0, M_PI / 4.0, M_PI / 3.0, 5.0 * M_PI / 12.0, M_PI / 2.0
     };
@@ -402,8 +432,6 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
         break;
       }
     }
-  } else if (retain_heading) {
-    guide_heading = turn_guide_heading_;
   }
 
   if (!turn_guide_active_ && turning && std::abs(desired_yaw_error) > 1.2 &&
@@ -424,9 +452,11 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   lock.unlock();
   if (clearance <= min_length) {
     turn_guide_active_ = false;
+    turn_guide_exit_count_ = 0;
     return false;
   }
-  const double length = std::clamp(clearance - 0.001, min_length, max_length);
+  const double length = front_clearance < 0.65 ? min_length :
+    std::clamp(clearance - 0.001, min_length, max_length);
 
   tf2::Quaternion heading;
   heading.setRPY(0, 0, guide_heading);
@@ -711,6 +741,7 @@ void AdapterNode::publishCommand(Twist twist, double goal_distance)
 void AdapterNode::stop()
 {
   turn_guide_active_ = false;
+  turn_guide_exit_count_ = 0;
   last_valid_world_path_ = Path{};
   fallback_since_.reset();
   last_planned_odom_stamp_ns_.reset();

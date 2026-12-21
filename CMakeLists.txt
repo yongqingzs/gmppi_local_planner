@@ -176,6 +176,10 @@ if(BUILD_TESTING)
   endif()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(ament_cmake_copyright_FOUND TRUE)
+  # Register cppcheck explicitly so it can parse GoogleTest macros.
+  list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_cppcheck)
+  find_package(ament_cmake_cppcheck REQUIRED)
+  ament_cppcheck(LIBRARIES googletest INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/include")
   ament_lint_auto_find_test_dependencies()
   add_subdirectory(test)
   ament_add_test(mppi_adapter_integration

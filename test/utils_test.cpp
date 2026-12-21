@@ -142,17 +142,6 @@ TEST(UtilsTests, WithTolTests)
   path.poses.resize(2);
   geometry_msgs::msg::Pose & goal = path.poses.back().pose;
 
-  // Create CriticData with state and goal initialized
-  models::State state;
-  state.pose.pose = pose;
-  models::Trajectories generated_trajectories;
-  models::Path path_critic;
-  xt::xtensor<float, 1> costs;
-  float model_dt;
-  CriticData data = {
-    state, generated_trajectories, path_critic, goal,
-    costs, model_dt, false, nullptr, nullptr, std::nullopt, std::nullopt};
-
   // Test not in tolerance
   goal.position.x = 0.0;
   goal.position.y = 0.0;

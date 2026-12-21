@@ -202,6 +202,12 @@ class Adapter:
         return (self.moving() and self.path is not None and
                 len(self.path.poses) == self.time_steps + 1)
 
+    def next_path(self):
+        """Request one control tick with a fresh odometry stamp."""
+        stamp = self.node.get_clock().now().to_msg()
+        assert self.wait(lambda: self.path and self.path.header.stamp == stamp, odom_stamp=stamp)
+        return self.path
+
 
 def arc_length(path):
     """Measure the planar arc length of a published path."""
@@ -586,11 +592,51 @@ class TestMppiAdapter(unittest.TestCase):
                 adapter.terrain_obstacles = [
                     adapter.body_point(-0.23, offset) for offset in (-0.05, 0.0, 0.05)]
                 self.assertTrue(adapter.wait(
-                    lambda: adapter.path and adapter.path.poses
-                    and -adapter.path.poses[-1].pose.position.x < 0.23))
-                length = -adapter.path.poses[-1].pose.position.x
-                self.assertGreaterEqual(length, 0.16 - 1e-9)
-                check_turn_guide(length)
+                    lambda: adapter.path and len(adapter.path.poses) == 4
+                    and adapter.path.poses[-1].pose.position.y > 0.15))
+                end = adapter.path.poses[-1].pose.position
+                self.assertAlmostEqual(end.x, 0.24 * math.cos(2 * math.pi / 3))
+                self.assertAlmostEqual(end.y, 0.24 * math.sin(2 * math.pi / 3))
+
+    def test_path_output_turn_guide_latches_around_close_obstacle(self):
+        """Enter from a short forward rollout and hold the open heading as a wall moves."""
+        overrides = {
+            'FollowPath.time_steps': 20, 'FollowPath.vx_min': 0.45,
+            'FollowPath.vx_max': 0.45, 'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.active_plan = plan
+                path = adapter.next_path()
+                self.assertGreaterEqual(arc_length(path), 0.35)
+                self.assertLess(arc_length(path), 0.50)
+
+                def wall(shift):
+                    return [adapter.body_point(0.60, i * 0.025 + shift) for i in range(-20, 18)]
+
+                def guide_heading(path):
+                    end = path.poses[-1].pose.position
+                    return math.atan2(end.y, end.x)
+
+                adapter.terrain_obstacles = wall(0.0)
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == 4))
+                initial_heading = guide_heading(adapter.path)
+                self.assertAlmostEqual(initial_heading, math.pi / 4)
+                self.assertAlmostEqual(arc_length(adapter.path), 0.16)
+
+                # Shift the edge enough to open the nearer left 30-degree ray.
+                adapter.terrain_obstacles = wall(-0.15)
+                previous_stamp = adapter.path.header.stamp
+                adapter.wait(lambda: False, duration=0.15, odom_stamp=previous_stamp)
+                for _ in range(3):
+                    path = adapter.next_path()
+                    self.assertEqual(len(path.poses), 4)
+                    self.assertLessEqual(arc_length(path), 0.17)
+                    self.assertAlmostEqual(guide_heading(path), initial_heading)
 
     def test_path_output_turn_guide_steers_short_retreat_into_open_side(self):
         """Replace a short retreat with a guide around the blocked plan heading."""
@@ -641,42 +687,25 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertAlmostEqual(2 * math.atan2(end.orientation.z, end.orientation.w), 0.8)
 
     def test_path_output_turn_guide_hysteresis(self):
-        """Retain the guide until rollout length or heading crosses its exit threshold."""
-        # Fix forward speed over a 1 s horizon.
+        """Require two consecutive recovered rollouts or immediate clear alignment."""
+        # Coast at the measured speed over a 1 s horizon.
         overrides = {
-            'FollowPath.time_steps': 20, 'FollowPath.vx_min': 0.25,
-            'FollowPath.vx_max': 0.25, 'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
                 start_yaw = adapter.yaw
                 plan = adapter.make_plan(heading_offset=math.pi)
-                adapter.configure(1, plan=plan, planner_only=True)
-
-                def set_speed(speed):
-                    response = adapter.call(
-                        SetParametersAtomically,
-                        '/mppi_local_planner_node/set_parameters_atomically',
-                        SetParametersAtomically.Request(parameters=[
-                            Parameter(name, value=speed).to_parameter_msg()
-                            for name in ('FollowPath.vx_min', 'FollowPath.vx_max')
-                        ]))
-                    self.assertTrue(response.result.successful, response.result.reason)
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
 
                 def check_length(expected):
-                    stamp = adapter.node.get_clock().now().to_msg()
-                    self.assertTrue(adapter.wait(
-                        lambda: adapter.path and adapter.path.poses
-                        and adapter.path.header.stamp == stamp, odom_stamp=stamp))
-                    length = sum(
-                        math.hypot(start.pose.position.x - end.pose.position.x,
-                                   start.pose.position.y - end.pose.position.y)
-                        for start, end in zip(adapter.path.poses, adapter.path.poses[1:]))
-                    self.assertAlmostEqual(length, expected, places=5)
+                    self.assertAlmostEqual(arc_length(adapter.next_path()), expected, places=5)
 
                 adapter.active_plan = plan
+                adapter.vx = 0.25
                 check_length(0.24)
-                set_speed(0.45)
+                adapter.vx = 0.45
                 check_length(0.24)
 
                 adapter.yaw = start_yaw + math.pi - 0.27
@@ -686,12 +715,46 @@ class TestMppiAdapter(unittest.TestCase):
                 adapter.yaw = start_yaw
                 check_length(0.45)
 
-                set_speed(0.25)
+                adapter.vx = 0.25
                 check_length(0.24)
-                set_speed(0.68)
-                check_length(0.68)
-                set_speed(0.45)
-                check_length(0.45)
+                adapter.vx = 0.75
+                check_length(0.24)
+                adapter.vx = 0.68
+                check_length(0.24)
+                adapter.vx = 0.75
+                check_length(0.24)
+                check_length(0.75)
+
+    def test_path_output_turn_guide_keeps_turning_until_front_is_clear(self):
+        """Keep the guide through long rollouts with blocked forward clearance."""
+        overrides = {
+            'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan(heading_offset=math.pi)
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.active_plan = plan
+                adapter.vx = 0.25
+                adapter.terrain_obstacles = [adapter.body_point(0.60, 0.0)]
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and math.isclose(arc_length(adapter.path), 0.16)))
+
+                adapter.vx = 0.75
+                for _ in range(3):
+                    path = adapter.next_path()
+                    self.assertEqual(len(path.poses), 4)
+                    self.assertAlmostEqual(arc_length(path), 0.16)
+                    self.assertAlmostEqual(path.poses[-1].pose.position.x, -0.16)
+
+                # Face the plan and keep the rollout below the length-based exit threshold.
+                adapter.yaw += math.pi
+                adapter.vx = 0.45
+                path = adapter.next_path()
+                self.assertAlmostEqual(arc_length(path), 0.45, places=5)
+                self.assertAlmostEqual(path.poses[-1].pose.position.x, 0.45, places=5)
 
     def test_path_output_turn_guide_prefers_plan_direction(self):
         """Follow the plan despite opposite rollout yaw and retain the active heading."""
