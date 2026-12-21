@@ -14,7 +14,14 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "mppi_local_planner/critics/terrain_25d_critic.hpp"
 #include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
@@ -24,6 +31,16 @@
 
 namespace mppi_local_planner::critics
 {
+
+namespace
+{
+bool isHardObstacle(unsigned char cost, bool track_unknown)
+{
+  return cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+         cost == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE ||
+         (cost == nav2_costmap_2d::NO_INFORMATION && !track_unknown);
+}
+}  // namespace
 
 void Terrain25DCritic::initialize()
 {
@@ -46,7 +63,7 @@ void Terrain25DCritic::initialize()
 }
 
 void Terrain25DCritic::computeClearance(
-  const nav2_costmap_2d::Costmap2D & costmap, float margin)
+  const nav2_costmap_2d::Costmap2D & costmap, float limit, bool track_unknown)
 {
   const size_t width = costmap.getSizeInCellsX();
   const size_t height = costmap.getSizeInCellsY();
@@ -56,17 +73,27 @@ void Terrain25DCritic::computeClearance(
   const auto * cells = costmap.getCharMap();
 
   // A one-cell border keeps neighbor lookups inside the grid in both passes.
-  lethal_distances_.assign(stride * (height + 2), margin);
+  lethal_distances_.assign(stride * (height + 2), limit);
   auto * distances = lethal_distances_.data();
+  hard_obstacle_counts_.assign((width + 1) * (height + 1), 0);
+  auto * obstacle_counts = hard_obstacle_counts_.data();
+  has_soft_terrain_ = false;
   for (size_t y = 0; y < height; ++y) {
+    size_t row_count = 0;
     for (size_t x = 0; x < width; ++x) {
       const size_t i = (y + 1) * stride + x + 1;
-      if (cells[y * width + x] == nav2_costmap_2d::LETHAL_OBSTACLE) {
+      const auto cost = cells[y * width + x];
+      const bool hard = isHardObstacle(cost, track_unknown);
+      has_soft_terrain_ |= cost > 0 && cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+      row_count += hard;
+      const size_t above = y * (width + 1) + x + 1;
+      obstacle_counts[above + width + 1] = obstacle_counts[above] + row_count;
+      if (hard) {
         distances[i] = 0.0f;
       } else {
         const float orthogonal = std::min(distances[i - 1], distances[i - stride]);
         const float oblique = std::min(distances[i - stride - 1], distances[i - stride + 1]);
-        distances[i] = std::min(margin, std::min(orthogonal + axial, oblique + diagonal));
+        distances[i] = std::min(limit, std::min(orthogonal + axial, oblique + diagonal));
       }
     }
   }
@@ -78,6 +105,10 @@ void Terrain25DCritic::computeClearance(
       distances[i] = std::min(distances[i], std::min(orthogonal + axial, oblique + diagonal));
     }
   }
+  cached_width_ = width;
+  cached_height_ = height;
+  cached_limit_ = limit;
+  cached_track_unknown_ = track_unknown;
 }
 
 void Terrain25DCritic::score(CriticData & data)
@@ -101,13 +132,42 @@ void Terrain25DCritic::score(CriticData & data)
   const bool score_clearance = margin > 0.0f && clearance_weight_ > 0.0f &&
     !utils::withinPositionGoalTolerance(
     near_goal_distance_, data.state.pose.pose, data.goal, max_vertical_distance_);
-  if (score_clearance) {
-    computeClearance(costmap, margin);
+  std::vector<std::array<float, 2>> offsets;
+  float circumradius = 0.0f;
+  if (consider_footprint_) {
+    offsets.reserve(2 * footprint.size());
+    for (size_t i = 0; i < footprint.size(); ++i) {
+      const auto & corner = footprint[i];
+      const auto & next = footprint[(i + 1) % footprint.size()];
+      offsets.push_back({static_cast<float>(corner.x), static_cast<float>(corner.y)});
+      offsets.push_back({
+          static_cast<float>((corner.x + next.x) * 0.5),
+          static_cast<float>((corner.y + next.y) * 0.5)});
+    }
+    for (const auto & offset : offsets) {
+      circumradius = std::max(circumradius, std::hypot(offset[0], offset[1]));
+    }
   }
 
   const size_t width = costmap.getSizeInCellsX();
+  const size_t height = costmap.getSizeInCellsY();
+  const double resolution = costmap.getResolution();
+  const double min_x = costmap.getOriginX();
+  const double min_y = costmap.getOriginY();
+  const double max_x = min_x + width * resolution;
+  const double max_y = min_y + height * resolution;
   const auto * cells = costmap.getCharMap();
   const bool track_unknown = costmap_ros_->getLayeredCostmap()->isTrackingUnknown();
+  const float clearance_radius = circumradius + (score_clearance ? margin : 0.0f);
+  const float limit = score_clearance ? clearance_radius : circumradius + resolution;
+  // The controller holds the costmap lock across all iterations.
+  if (data.iteration == 0 || width != cached_width_ || height != cached_height_ ||
+    limit != cached_limit_ || track_unknown != cached_track_unknown_ || lethal_distances_.empty())
+  {
+    computeClearance(costmap, limit, track_unknown);
+  }
+  const bool has_hard_obstacles = hard_obstacle_counts_.back() != 0;
+
   struct PoseCost
   {
     unsigned char terrain{0};
@@ -116,37 +176,62 @@ void Terrain25DCritic::score(CriticData & data)
   };
   const auto evaluate = [&](float x, float y, float yaw) {
       PoseCost pose{0, margin, false};
-      const auto sample = [&](float wx, float wy) {
-          unsigned int mx, my;
-          const bool in_map = costmap.worldToMap(wx, wy, mx, my);
+      const auto distance_at = [&](size_t mx, size_t my) {
+          return lethal_distances_[(my + 1) * (width + 2) + mx + 1];
+        };
+      const auto sample_cell = [&](bool in_map, unsigned int mx, unsigned int my) {
           const auto cost = in_map ? cells[my * width + mx] : nav2_costmap_2d::NO_INFORMATION;
-          if (cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
-            cost == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE ||
-            (cost == nav2_costmap_2d::NO_INFORMATION && !track_unknown))
-          {
+          if (isHardObstacle(cost, track_unknown)) {
             pose.collided = true;
           } else if (cost != nav2_costmap_2d::NO_INFORMATION) {
             pose.terrain = std::max(pose.terrain, cost);
           }
           if (in_map && score_clearance) {
-            const size_t index = (static_cast<size_t>(my) + 1) * (width + 2) + mx + 1;
-            pose.distance = std::min(pose.distance, lethal_distances_[index]);
+            pose.distance = std::min(pose.distance, distance_at(mx, my));
           }
         };
-      sample(x, y);
-      if (consider_footprint_ && !pose.collided) {
+      unsigned int mx = 0, my = 0;
+      const bool in_map = costmap.worldToMap(x, y, mx, my);
+      // When scoring clearance, a value at the cap can still pass the grid check below.
+      if (in_map && !has_soft_terrain_ &&
+        (score_clearance ? distance_at(mx, my) >= limit : distance_at(mx, my) > clearance_radius))
+      {
+        // The distance field measures between cell centers. Check the cells touched
+        // by the bounding box, padded for roundoff in the rotated float offsets.
+        const double radius = circumradius + 4.0 * std::numeric_limits<float>::epsilon() *
+          (std::max(std::abs(x), std::abs(y)) + circumradius);
+        if (x - min_x > radius && max_x - x > radius &&
+          y - min_y > radius && max_y - y > radius)
+        {
+          if (!has_hard_obstacles) {
+            return pose;
+          }
+          // Include any obstacle cells that could lower a sample's clearance below margin.
+          const double reach = radius + (score_clearance ? margin + resolution : 0.0);
+          const size_t left = std::max(0.0, (x - reach - min_x) / resolution);
+          const size_t right = std::min<double>(width - 1, (x + reach - min_x) / resolution) + 1;
+          const size_t bottom = std::max(0.0, (y - reach - min_y) / resolution);
+          const size_t top = std::min<double>(height - 1, (y + reach - min_y) / resolution) + 1;
+          const size_t stride = width + 1;
+          if (hard_obstacle_counts_[top * stride + right] -
+            hard_obstacle_counts_[top * stride + left] ==
+            hard_obstacle_counts_[bottom * stride + right] -
+            hard_obstacle_counts_[bottom * stride + left])
+          {
+            return pose;
+          }
+        }
+      }
+      sample_cell(in_map, mx, my);
+      if (!offsets.empty() && !pose.collided) {
         const float cosine = std::cos(yaw);
         const float sine = std::sin(yaw);
-        const auto sample_offset = [&](float dx, float dy) {
-            sample(x + dx * cosine - dy * sine, y + dx * sine + dy * cosine);
-          };
-        for (size_t i = 0; i < footprint.size() && !pose.collided; ++i) {
-          const auto & corner = footprint[i];
-          sample_offset(corner.x, corner.y);
-          if (!pose.collided) {
-            // Check between corners with a fixed number of lookups per footprint edge.
-            const auto & next = footprint[(i + 1) % footprint.size()];
-            sample_offset((corner.x + next.x) * 0.5, (corner.y + next.y) * 0.5);
+        for (const auto & [dx, dy] : offsets) {
+          const bool sample_in_map = costmap.worldToMap(
+            x + dx * cosine - dy * sine, y + dx * sine + dy * cosine, mx, my);
+          sample_cell(sample_in_map, mx, my);
+          if (pose.collided) {
+            break;
           }
         }
       }
@@ -161,6 +246,11 @@ void Terrain25DCritic::score(CriticData & data)
   const size_t point_step = recovering ? 1 : std::max(1, trajectory_point_step_);
   const float inverse_steps = 1.0f / static_cast<float>(steps);
   bool all_collide = true;
+#ifdef _OPENMP
+  const int threads = std::min(2, omp_get_max_threads());
+#pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256) \
+  reduction(&:all_collide)
+#endif
   for (size_t i = 0; i < count; ++i) {
     bool collided = false;
     bool escaped = !recovering;

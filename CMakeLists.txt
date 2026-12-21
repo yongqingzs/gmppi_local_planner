@@ -12,6 +12,7 @@ find_package(ament_cmake REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(xsimd REQUIRED)
 find_package(xtensor REQUIRED)
+find_package(OpenMP QUIET)
 
 include_directories(
   include
@@ -137,6 +138,10 @@ foreach(lib IN LISTS libraries)
   target_link_libraries(${lib} xtensor xtensor::optimize xtensor::use_xsimd)
   ament_target_dependencies(${lib} ${dependencies_pkgs})
 endforeach()
+
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(mppi_local_planner_critics OpenMP::OpenMP_CXX)
+endif()
 
 install(TARGETS mppi_local_planner_core mppi_local_planner_critics mppi_local_planner_terrain_layer
   ARCHIVE DESTINATION lib

@@ -20,6 +20,10 @@
 #include <limits>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "mppi_local_planner/tools/utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
 
@@ -120,7 +124,12 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
 
   xt::xtensor<float, 1> cost = xt::mean(xt::maximum(-data.state.vx, 0.0f), {1});
   cost *= backward_penalty_ / std::max(vx_max_, 0.5f);
-  for (size_t i = 0; i < traj.x.shape(0); ++i) {
+  const auto count = traj.x.shape(0);
+#ifdef _OPENMP
+  const int threads = std::min(2, omp_get_max_threads());
+#pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256)
+#endif
+  for (size_t i = 0; i < count; ++i) {
     const float progress = std::hypot(
       traj.x(i, last_step) - path.x(target_idx),
       traj.y(i, last_step) - path.y(target_idx)) / progress_scale;

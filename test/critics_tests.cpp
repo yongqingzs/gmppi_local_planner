@@ -687,6 +687,37 @@ TEST_F(Terrain25DCriticTest, RejectsLethalCellBetweenFootprintCorners)
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 
+TEST_F(Terrain25DCriticTest, ChecksCornerBeyondCenterDistanceThreshold)
+{
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
+  // The grid distance to this cell exceeds the radius, but the footprint corner touches it.
+  setCost(0.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
+  trajectories.reset(256, 5);
+  costs.resize({256});
+  costs.fill(0.0f);
+  xt::view(trajectories.x, 255, xt::all()) = 1.0f;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+  EXPECT_FLOAT_EQ(costs(255), 0.0f);
+
+  ++data.iteration;
+  trajectories.x.fill(0.0f);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_TRUE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(255), 3000000.0f);
+
+  data.iteration = 0;
+  data.fail_flag = false;
+  setCost(0.25, 0.15, nav2_costmap_2d::FREE_SPACE);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 0.0f);
+  EXPECT_FLOAT_EQ(costs(255), 0.0f);
+}
+
 TEST_F(Terrain25DCriticTest, AllowsRecoveryUntilEscapeWindowExpires)
 {
   ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
@@ -752,12 +783,12 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
     setCost(x * 0.05, -0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
     setCost(x * 0.05, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
   }
-  // Inscribed cells reject poses that touch them and add no clearance around them.
+  // Inscribed cells contribute clearance even when no footprint sample touches them.
   setCost(1.0, 0.10, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_NEAR(costs(0), 8.0f, 1e-5f);
-  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+  EXPECT_NEAR(costs(1), 18.0f * std::pow(1.0f - 0.05f / 0.45f, 2), 1e-5f);
 
   motion_model->setStairMode(true);
   state.speed.linear.x = 2.0;

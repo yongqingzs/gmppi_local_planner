@@ -169,7 +169,8 @@ private:
   void runControl(
     const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
     Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
-  bool replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan);
+  bool replaceWithTurnGuide(
+    Path & path, const Pose & robot, const Path & plan, bool before_rollout = false);
   void prepareFollowerPath(
     Path & path, const Pose & robot, const Pose & goal, double current_vx, bool final_approach);
   bool publishFallbackPath(const Pose & robot, const Pose & goal, Clock::time_point time);

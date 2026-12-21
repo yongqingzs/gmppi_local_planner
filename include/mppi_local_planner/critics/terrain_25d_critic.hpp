@@ -15,6 +15,7 @@
 #ifndef MPPI_LOCAL_PLANNER__CRITICS__TERRAIN_25D_CRITIC_HPP_
 #define MPPI_LOCAL_PLANNER__CRITICS__TERRAIN_25D_CRITIC_HPP_
 
+#include <cstddef>
 #include <vector>
 
 #include "mppi_local_planner/critic_function.hpp"
@@ -30,9 +31,16 @@ public:
   void score(CriticData & data) override;
 
 private:
-  void computeClearance(const nav2_costmap_2d::Costmap2D & costmap, float margin);
+  void computeClearance(
+    const nav2_costmap_2d::Costmap2D & costmap, float limit, bool track_unknown);
 
   std::vector<float> lethal_distances_;
+  std::vector<size_t> hard_obstacle_counts_;
+  size_t cached_width_{0};
+  size_t cached_height_{0};
+  float cached_limit_{0.0f};
+  bool cached_track_unknown_{false};
+  bool has_soft_terrain_{false};
   float weight_;
   float collision_cost_;
   float critical_cost_;

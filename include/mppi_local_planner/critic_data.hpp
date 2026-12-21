@@ -15,6 +15,7 @@
 #ifndef MPPI_LOCAL_PLANNER__CRITIC_DATA_HPP_
 #define MPPI_LOCAL_PLANNER__CRITIC_DATA_HPP_
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -58,6 +59,7 @@ struct CriticData
   std::shared_ptr<MotionModel> motion_model;
   std::optional<std::vector<bool>> path_pts_valid;
   std::optional<size_t> furthest_reached_path_point;
+  size_t iteration{0};
 };
 
 }  // namespace mppi_local_planner

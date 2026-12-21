@@ -197,31 +197,34 @@ void AdapterNode::runControl(
   Path world_path;
   bool turn_guide = false;
   try {
-    twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
-    if (!path_output_ && !validTwist(twist)) {
-      throw std::runtime_error("nonfinite MPPI command");
-    }
-    const auto & rollout = controller_.getLastOptimalTrajectory();
-    optimal.header = pose.header;
-    optimal.poses.reserve(rollout.shape()[0] + 1);
-    optimal.poses.push_back(pose);
-    for (std::size_t i = 0; i < rollout.shape()[0]; ++i) {
-      auto point = pose;
-      point.pose.position.x = rollout(i, 0);
-      point.pose.position.y = rollout(i, 1);
-      tf2::Quaternion heading;
-      heading.setRPY(0, 0, rollout(i, 2));
-      point.pose.orientation = tf2::toMsg(heading);
-      if (!validPose(point.pose)) {
-        throw std::runtime_error("nonfinite MPPI trajectory");
+    turn_guide = path_output_ && !final_approach && replaceWithTurnGuide(optimal, pose, plan, true);
+    if (!turn_guide) {
+      twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
+      if (!path_output_ && !validTwist(twist)) {
+        throw std::runtime_error("nonfinite MPPI command");
       }
-      optimal.poses.push_back(point);
-    }
-    if (path_output_) {
-      if (rollout.shape()[0] == 0) {
+      const auto & rollout = controller_.getLastOptimalTrajectory();
+      if (path_output_ && rollout.shape()[0] == 0) {
         throw std::runtime_error("empty MPPI trajectory");
       }
-      turn_guide = !final_approach && replaceWithTurnGuide(optimal, pose, plan);
+      optimal.header = pose.header;
+      optimal.poses.reserve(rollout.shape()[0] + 1);
+      optimal.poses.push_back(pose);
+      for (std::size_t i = 0; i < rollout.shape()[0]; ++i) {
+        auto point = pose;
+        point.pose.position.x = rollout(i, 0);
+        point.pose.position.y = rollout(i, 1);
+        tf2::Quaternion heading;
+        heading.setRPY(0, 0, rollout(i, 2));
+        point.pose.orientation = tf2::toMsg(heading);
+        if (!validPose(point.pose)) {
+          throw std::runtime_error("nonfinite MPPI trajectory");
+        }
+        optimal.poses.push_back(point);
+      }
+      turn_guide = path_output_ && !final_approach && replaceWithTurnGuide(optimal, pose, plan);
+    }
+    if (path_output_) {
       if (!turn_guide) {
         prepareFollowerPath(optimal, pose, goal, odom_->twist.twist.linear.x, final_approach);
       }
@@ -289,11 +292,15 @@ void AdapterNode::publishLocalPath(Path & path, bool clear_preview)
   local_path_->publish(path);
 }
 
-bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan)
+bool AdapterNode::replaceWithTurnGuide(
+  Path & path, const Pose & robot, const Path & plan, bool before_rollout)
 {
+  if (before_rollout && !turn_guide_active_) {
+    return false;
+  }
   const auto & origin = robot.pose.position;
   const double robot_yaw = tf2::getYaw(robot.pose.orientation);
-  const auto & end = path.poses.back().pose.position;
+  const auto & end = path.poses.empty() ? origin : path.poses.back().pose.position;
   const double body_end_x = std::cos(robot_yaw) * (end.x - origin.x) +
     std::sin(robot_yaw) * (end.y - origin.y);
   double rollout_length = 0.0;
@@ -364,6 +371,11 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
       return clearance;
     };
   const double front_clearance = corridorClearLength(robot_yaw, front_offsets);
+  const bool front_clear = front_clearance >= 0.80;
+  // A clear corridor can allow an active guide to exit based on the MPPI rollout.
+  if (before_rollout && front_clear) {
+    return false;
+  }
   const double current_vx = odom_ ? odom_->twist.twist.linear.x : 0.0;
   const bool needs_guide = rollout_length < 0.35 || short_retreat ||
     (front_clearance < 0.70 && rollout_length < 0.50 && std::abs(current_vx) < 0.25);
@@ -386,14 +398,18 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     target = next;
   }
 
-  const double desired_heading = distance(origin, target) >= 1e-6 ?
+  const bool has_target_heading = distance(origin, target) >= 1e-6;
+  if (before_rollout && !has_target_heading) {
+    return false;
+  }
+  const double desired_heading = has_target_heading ?
     std::atan2(target.y - origin.y, target.x - origin.x) :
     tf2::getYaw(path.poses.back().pose.orientation);
   constexpr double aligned_yaw_error = 0.20;
   const double desired_yaw_error = yawError(desired_heading, robot_yaw);
   const bool desired_blocked = corridorClearLength(desired_heading, turn_offsets) < 0.80;
   const double latched_yaw_error = yawError(turn_guide_heading_, robot_yaw);
-  if (turn_guide_active_) {
+  if (turn_guide_active_ && !before_rollout) {
     const auto first_moving_pose = std::find_if(
       path.poses.begin(), path.poses.end(),
       [&origin](const auto & point) {return distance(origin, point.pose.position) >= 0.15;});
@@ -402,17 +418,17 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
     const double rollout_init_heading = std::atan2(initial.y - origin.y, initial.x - origin.x);
     const double rollout_init_yaw_err = std::abs(yawError(rollout_init_heading, robot_yaw));
     const double guide_yaw_err = std::abs(latched_yaw_error);
-    const bool aligned = !desired_blocked && std::abs(desired_yaw_error) < aligned_yaw_error &&
-      front_clearance >= 0.80;
+    const bool aligned = front_clear && !desired_blocked &&
+      std::abs(desired_yaw_error) < aligned_yaw_error;
     const bool recovered_rollout = rollout_length >= 0.70 && !short_retreat &&
-      front_clearance >= 0.80 && (guide_yaw_err < 0.44 || rollout_init_yaw_err < 0.44);
+      front_clear && (guide_yaw_err < 0.44 || rollout_init_yaw_err < 0.44);
     turn_guide_exit_count_ = recovered_rollout ? turn_guide_exit_count_ + 1 : 0;
     if (aligned || turn_guide_exit_count_ >= 2) {
       turn_guide_active_ = false;
       turn_guide_exit_count_ = 0;
       return false;
     }
-  } else if (!desired_blocked && std::abs(desired_yaw_error) < 0.35 && front_clearance >= 0.80) {
+  } else if (front_clear && !desired_blocked && std::abs(desired_yaw_error) < 0.35) {
     // Keep the normal rollout when the robot already has a clear, aligned route.
     return false;
   }
@@ -482,8 +498,10 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   const double clearance = corridorClearLength(guide_heading, turn_offsets);
   lock.unlock();
   if (clearance <= min_length) {
-    turn_guide_active_ = false;
-    turn_guide_exit_count_ = 0;
+    if (!before_rollout) {
+      turn_guide_active_ = false;
+      turn_guide_exit_count_ = 0;
+    }
     return false;
   }
   const double length = front_clearance < 0.75 ? min_length :
@@ -493,6 +511,10 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   heading.setRPY(0, 0, guide_heading);
   auto sample = robot;
   sample.pose.orientation = tf2::toMsg(heading);
+  path.header = robot.header;
+  if (before_rollout) {
+    turn_guide_exit_count_ = 0;
+  }
   path.poses.clear();
   for (std::size_t i = 0; i < guide_points; ++i) {
     const double arc = length * i / (guide_points - 1);

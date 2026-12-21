@@ -224,6 +224,7 @@ void Optimizer::optimize()
     // Each batch needs fresh costs and collision status for its own trajectories.
     costs_.fill(0.0f);
     critics_data_.fail_flag = false;
+    critics_data_.iteration = i;
     critic_manager_.evalTrajectoriesScores(critics_data_);
     if (critics_data_.fail_flag) {
       continue;
@@ -425,27 +426,43 @@ void Optimizer::integrateStateVelocities(
   const models::State & state) const
 {
   const float initial_yaw = static_cast<float>(tf2::getYaw(state.pose.pose.orientation));
+  const double initial_x = state.pose.pose.position.x;
+  const double initial_y = state.pose.pose.position.y;
+  const float model_dt = settings_.model_dt;
+  const bool holonomic = isHolonomic();
+  const auto & shape = state.vx.shape();
+  const auto count = shape[0];
+  const auto steps = shape[1];
+  trajectories.x.resize(shape);
+  trajectories.y.resize(shape);
+  trajectories.yaws.resize(shape);
+  const float initial_cosine = std::cos(initial_yaw);
+  const float initial_sine = std::sin(initial_yaw);
 
-  xt::noalias(trajectories.yaws) =
-    cumsum_2d(state.wz * settings_.model_dt, 1) + initial_yaw;
-
-  auto yaw_cos = xt::roll(xt::eval(xt::cos(trajectories.yaws)), 1, 1);
-  auto yaw_sin = xt::roll(xt::eval(xt::sin(trajectories.yaws)), 1, 1);
-  xt::view(yaw_cos, xt::all(), 0) = cosf(initial_yaw);
-  xt::view(yaw_sin, xt::all(), 0) = sinf(initial_yaw);
-
-  auto && dx = xt::eval(state.vx * yaw_cos);
-  auto && dy = xt::eval(state.vx * yaw_sin);
-
-  if (isHolonomic()) {
-    dx = dx - state.vy * yaw_sin;
-    dy = dy + state.vy * yaw_cos;
+  for (size_t i = 0; i < count; ++i) {
+    // Keep the cumulative sums separate from the initial pose, as in cumsum.
+    float x = 0.0f;
+    float y = 0.0f;
+    float yaw_delta = 0.0f;
+    float yaw = initial_yaw;
+    for (size_t j = 0; j < steps; ++j) {
+      const float cosine = j == 0 ? initial_cosine : std::cos(yaw);
+      const float sine = j == 0 ? initial_sine : std::sin(yaw);
+      float dx = state.vx(i, j) * cosine;
+      float dy = state.vx(i, j) * sine;
+      if (holonomic) {
+        dx -= state.vy(i, j) * sine;
+        dy += state.vy(i, j) * cosine;
+      }
+      x += dx * model_dt;
+      y += dy * model_dt;
+      yaw_delta += state.wz(i, j) * model_dt;
+      yaw = yaw_delta + initial_yaw;
+      trajectories.x(i, j) = initial_x + x;
+      trajectories.y(i, j) = initial_y + y;
+      trajectories.yaws(i, j) = yaw;
+    }
   }
-
-  xt::noalias(trajectories.x) = state.pose.pose.position.x +
-    cumsum_2d(dx * settings_.model_dt, 1);
-  xt::noalias(trajectories.y) = state.pose.pose.position.y +
-    cumsum_2d(dy * settings_.model_dt, 1);
 }
 
 xt::xtensor<float, 2> Optimizer::getOptimizedTrajectory()
