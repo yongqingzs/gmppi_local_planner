@@ -19,10 +19,6 @@
 #include <limits>
 #include <vector>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
 #include "mppi_local_planner/critics/terrain_25d_critic.hpp"
 #include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
 #include "mppi_local_planner/tools/utils.hpp"
@@ -246,11 +242,6 @@ void Terrain25DCritic::score(CriticData & data)
   const size_t point_step = recovering ? 1 : std::max(1, trajectory_point_step_);
   const float inverse_steps = 1.0f / static_cast<float>(steps);
   bool all_collide = true;
-#ifdef _OPENMP
-  const int threads = std::min(2, omp_get_max_threads());
-#pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256) \
-  reduction(&:all_collide)
-#endif
   for (size_t i = 0; i < count; ++i) {
     bool collided = false;
     bool escaped = !recovering;
