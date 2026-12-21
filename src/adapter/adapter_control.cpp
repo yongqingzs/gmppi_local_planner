@@ -189,6 +189,7 @@ void AdapterNode::runControl(
 {
   if (final_approach) {
     turn_guide_active_ = false;
+    turn_guide_extend_latched_ = false;
     turn_guide_exit_count_ = 0;
     last_clamped_length_ = std::numeric_limits<double>::infinity();
   }
@@ -305,7 +306,8 @@ bool AdapterNode::replaceWithTurnGuide(
   }
   const auto & origin = robot.pose.position;
   const double robot_yaw = tf2::getYaw(robot.pose.orientation);
-  const auto & end = path.poses.empty() ? origin : path.poses.back().pose.position;
+  const auto & tail = path.poses.empty() ? robot : path.poses[path.poses.size() - 1];
+  const auto & end = tail.pose.position;
   const double body_end_x = std::cos(robot_yaw) * (end.x - origin.x) +
     std::sin(robot_yaw) * (end.y - origin.y);
   double rollout_length = 0.0;
@@ -409,7 +411,7 @@ bool AdapterNode::replaceWithTurnGuide(
   }
   const double desired_heading = has_target_heading ?
     std::atan2(target.y - origin.y, target.x - origin.x) :
-    tf2::getYaw(path.poses.back().pose.orientation);
+    tf2::getYaw(tail.pose.orientation);
   constexpr double aligned_yaw_error = 0.20;
   const double desired_yaw_error = yawError(desired_heading, robot_yaw);
   const bool desired_blocked = corridorClearLength(desired_heading, turn_offsets) < 0.80;
@@ -432,6 +434,7 @@ bool AdapterNode::replaceWithTurnGuide(
     turn_guide_exit_count_ = recovered_rollout ? turn_guide_exit_count_ + 1 : 0;
     if (aligned || escaped_aligned || turn_guide_exit_count_ >= 2) {
       turn_guide_active_ = false;
+      turn_guide_extend_latched_ = false;
       turn_guide_exit_count_ = 0;
       return false;
     }
@@ -455,8 +458,13 @@ bool AdapterNode::replaceWithTurnGuide(
         yawError(desired_heading, guide_heading), -max_heading_step, max_heading_step);
     }
   } else if (turn_guide_active_ || desired_blocked) {
-    double preferred_turn = turn_guide_active_ ?
-      yawError(turn_guide_heading_, desired_heading) : 0.0;
+    const auto time = Clock::now();
+    double preferred_turn = 0.0;
+    if (turn_guide_active_) {
+      preferred_turn = yawError(turn_guide_heading_, desired_heading);
+    } else if (last_turn_guide_side_ != 0.0 && elapsed(time, last_turn_guide_time_) <= 8.0) {
+      preferred_turn = last_turn_guide_side_;
+    }
     if (preferred_turn == 0.0 && turning) {
       preferred_turn = wz;
     }
@@ -467,19 +475,18 @@ bool AdapterNode::replaceWithTurnGuide(
     for (const double offset : offsets) {
       const double left = desired_heading + offset;
       const double right = desired_heading - offset;
-      const double left_clearance = corridorClearLength(left, turn_offsets);
-      const double right_clearance = corridorClearLength(right, turn_offsets);
-      const bool prefer_left = preferred_turn == 0.0 ?
-        left_clearance >= right_clearance : preferred_turn > 0.0;
+      const bool prefer_left = preferred_turn >= 0.0;
       const double headings[] = {prefer_left ? left : right, prefer_left ? right : left};
-      const double clearances[] = {
-        prefer_left ? left_clearance : right_clearance,
-        prefer_left ? right_clearance : left_clearance
-      };
       for (std::size_t i = 0; i < 2; ++i) {
-        if (clearances[i] > best_clearance) {
+        const bool opposite_side = i == 1 && preferred_turn != 0.0;
+        if (opposite_side && best_clearance >= 0.75) {
+          continue;
+        }
+        const double clearance = corridorClearLength(headings[i], turn_offsets);
+        const double margin = opposite_side ? 0.35 : 0.0;
+        if (clearance > best_clearance + margin) {
           guide_heading = headings[i];
-          best_clearance = clearances[i];
+          best_clearance = clearance;
         }
       }
       if (best_clearance >= turn_guide_ray_range) {
@@ -504,14 +511,17 @@ bool AdapterNode::replaceWithTurnGuide(
   const double dy = std::sin(guide_heading);
   const double clearance = corridorClearLength(guide_heading, turn_offsets);
   const bool aligned_with_guide = turn_guide_active_ && front_clear &&
-    std::abs(current_vx) < 0.35 &&
     std::abs(yawError(guide_heading, robot_yaw)) < aligned_yaw_error;
-  const double aligned_clearance = aligned_with_guide ?
+  const bool can_extend = aligned_with_guide &&
+    (turn_guide_extend_latched_ || std::abs(current_vx) < 0.35);
+  const double aligned_clearance = can_extend ?
     corridorClearLength(guide_heading, front_offsets, 1.20) : 0.0;
+  turn_guide_extend_latched_ = aligned_clearance >= 0.80;
   lock.unlock();
   if (clearance <= min_length) {
     if (!before_rollout) {
       turn_guide_active_ = false;
+      turn_guide_extend_latched_ = false;
       turn_guide_exit_count_ = 0;
     }
     return false;
@@ -519,7 +529,7 @@ bool AdapterNode::replaceWithTurnGuide(
   double length = front_clearance < 0.75 ? min_length :
     std::clamp(clearance - 0.001, min_length, max_length);
   std::size_t point_count = guide_points;
-  if (aligned_clearance >= 0.80) {
+  if (turn_guide_extend_latched_) {
     length = std::clamp(aligned_clearance - 0.15, max_length, 0.75);
     point_count = std::max(guide_points, static_cast<std::size_t>(std::lround(length / 0.08)) + 1);
   }
@@ -541,6 +551,11 @@ bool AdapterNode::replaceWithTurnGuide(
   }
   turn_guide_active_ = true;
   turn_guide_heading_ = guide_heading;
+  const double detour_yaw_error = yawError(guide_heading, desired_heading);
+  if (std::abs(detour_yaw_error) > 0.25) {
+    last_turn_guide_side_ = std::copysign(1.0, detour_yaw_error);
+    last_turn_guide_time_ = Clock::now();
+  }
   return true;
 }
 
@@ -875,7 +890,10 @@ void AdapterNode::publishCommand(Twist twist, double goal_distance)
 void AdapterNode::stop()
 {
   turn_guide_active_ = false;
+  turn_guide_extend_latched_ = false;
   turn_guide_exit_count_ = 0;
+  last_turn_guide_side_ = 0.0;
+  last_turn_guide_time_ = {};
   last_valid_world_path_ = Path{};
   last_valid_was_turn_guide_ = false;
   last_clamped_length_ = std::numeric_limits<double>::infinity();

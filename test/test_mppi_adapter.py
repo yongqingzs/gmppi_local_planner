@@ -702,6 +702,81 @@ class TestMppiAdapter(unittest.TestCase):
                                            i * length / (len(aligned_guide.poses) - 1))
                     self.assertAlmostEqual(sample.pose.position.y, 0.0)
 
+    def test_path_output_turn_guide_extension_holds_while_accelerating(self):
+        """Keep an aligned extension at speed and require low speed to latch it."""
+        # A 0.5 s rollout stays below the guide's exit threshold at all test speeds.
+        overrides = {
+            'FollowPath.time_steps': 10, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.terrain_obstacles = [adapter.body_point(0.68, 0.0)]
+                adapter.yaw += math.pi / 6
+                adapter.vx = 0.60
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.active_plan = plan
+
+                first_guide = adapter.next_path()
+                self.assertEqual(len(first_guide.poses), 4)
+                self.assertAlmostEqual(arc_length(first_guide), 0.24)
+                self.assertAlmostEqual(first_guide.poses[-1].pose.position.y, 0.0)
+                self.assertAlmostEqual(arc_length(adapter.next_path()), 0.24)
+
+                adapter.vx = 0.25
+                aligned_guide = adapter.next_path()
+                self.assertAlmostEqual(arc_length(aligned_guide), 0.75)
+                adapter.vx = 0.55
+                for _ in range(3):
+                    accelerated_guide = adapter.next_path()
+                    self.assertEqual(len(accelerated_guide.poses), len(aligned_guide.poses))
+                    self.assertAlmostEqual(arc_length(accelerated_guide), 0.75)
+
+    def test_path_output_turn_guide_commits_to_avoidance_side(self):
+        """Keep the recent detour side on reentry and switch when that side is blocked."""
+        overrides = {
+            'FollowPath.time_steps': 10, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                front = adapter.body_point(0.68, 0.0)
+                angle = math.pi / 6
+                adapter.terrain_obstacles = [
+                    front, adapter.body_point(0.55 * math.cos(angle), -0.55 * math.sin(angle)),
+                ]
+                adapter.vx = 0.25
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.active_plan = plan
+
+                def check_guide(path, side):
+                    self.assertEqual(len(path.poses), 4)
+                    self.assertAlmostEqual(arc_length(path), 0.16)
+                    end = path.poses[-1].pose.position
+                    self.assertGreater(side * end.y, 0.05)
+
+                check_guide(adapter.next_path(), 1)
+                adapter.terrain_obstacles = []
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and math.isclose(arc_length(adapter.path), 0.125)))
+
+                # Leave the left 30-degree corridor between 0.75 m and 0.85 m clear.
+                adapter.terrain_obstacles = [
+                    front, adapter.body_point(0.82 * math.cos(angle), 0.82 * math.sin(angle)),
+                ]
+                adapter.wait(lambda: False, duration=0.15, odom_stamp=adapter.path.header.stamp)
+                check_guide(adapter.next_path(), 1)
+
+                adapter.terrain_obstacles = [front] + [
+                    adapter.body_point(i * 0.025, 0.225) for i in range(6, 36)
+                ]
+                adapter.wait(lambda: False, duration=0.15, odom_stamp=adapter.path.header.stamp)
+                check_guide(adapter.next_path(), -1)
+
     def test_path_output_turn_guide_steers_short_retreat_into_open_side(self):
         """Replace a short retreat with a guide around the blocked plan heading."""
         # Hold the measured reverse speed over the 1.60 s prediction horizon.

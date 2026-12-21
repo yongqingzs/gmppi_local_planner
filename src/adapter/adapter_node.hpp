@@ -203,8 +203,11 @@ private:
     cruise_switch_;
   bool path_output_{false}, controller_configured_{false};
   bool turn_guide_active_{false};
+  bool turn_guide_extend_latched_{false};
   double turn_guide_heading_{0.0};
   int turn_guide_exit_count_{0};
+  double last_turn_guide_side_{0.0};
+  Clock::time_point last_turn_guide_time_{};
   int64_t last_path_stamp_{0};
   std::optional<int64_t> last_planned_odom_stamp_ns_;
   Path last_valid_world_path_;
