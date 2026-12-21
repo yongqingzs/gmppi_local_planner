@@ -278,18 +278,22 @@ void AdapterNode::publishLocalPath(Path & path, bool clear_preview)
 
 bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Path & plan)
 {
+  const auto & origin = robot.pose.position;
+  const double robot_yaw = tf2::getYaw(robot.pose.orientation);
+  const auto & end = path.poses.back().pose.position;
+  const double body_end_x = std::cos(robot_yaw) * (end.x - origin.x) +
+    std::sin(robot_yaw) * (end.y - origin.y);
   const double rollout_limit = turn_guide_active_ ? 0.65 : 0.35;
   double rollout_length = 0.0;
   for (std::size_t i = 1; i < path.poses.size(); ++i) {
     rollout_length += distance(path.poses[i - 1].pose.position, path.poses[i].pose.position);
-    if (rollout_length >= rollout_limit) {
-      turn_guide_active_ = false;
-      return false;
-    }
+  }
+  const bool short_retreat = body_end_x < 0.05 && rollout_length < 0.50;
+  if (rollout_length >= rollout_limit && !short_retreat) {
+    turn_guide_active_ = false;
+    return false;
   }
 
-  const auto & origin = robot.pose.position;
-  const double robot_yaw = tf2::getYaw(robot.pose.orientation);
   constexpr double lookahead = 1.0;
   auto target = origin;
   double remaining = lookahead;
@@ -309,27 +313,106 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   if (distance(origin, target) >= 1e-6) {
     desired_heading = std::atan2(target.y - origin.y, target.x - origin.x);
   } else {
-    const double delta_rollout =
-      yawError(tf2::getYaw(path.poses.back().pose.orientation), robot_yaw);
-    if (std::abs(delta_rollout) < 0.25) {
-      return false;
-    }
-    desired_heading = robot_yaw + delta_rollout;
+    desired_heading = tf2::getYaw(path.poses.back().pose.orientation);
   }
 
+  auto * map = costmap_->getCostmap();
+  std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+  const auto rayClearLength = [map, &origin](double heading, double max_range) {
+      unsigned int start_x, start_y;
+      if (!map->worldToMap(origin.x, origin.y, start_x, start_y)) {
+        return 0.0;
+      }
+      int x = static_cast<int>(start_x);
+      int y = static_cast<int>(start_y);
+      const double dx = std::cos(heading);
+      const double dy = std::sin(heading);
+      const double resolution = map->getResolution();
+      const auto cell_exit = [resolution](int cell, double grid_origin, double start, double dir) {
+          if (std::abs(dir) < 1e-12) {
+            return std::numeric_limits<double>::infinity();
+          }
+          const double edge = grid_origin + (cell + (dir > 0.0)) * resolution;
+          return (edge - start) / dir;
+        };
+      // Visit each cell along the ray, including short crossings near grid corners.
+      double entry = 0.0;
+      while (entry < max_range) {
+        if (x < 0 || y < 0 || static_cast<unsigned int>(x) >= map->getSizeInCellsX() ||
+          static_cast<unsigned int>(y) >= map->getSizeInCellsY() ||
+          isHardObstacle(map->getCost(x, y)))
+        {
+          return std::max(0.0, entry);
+        }
+        const double exit_x = cell_exit(x, map->getOriginX(), origin.x, dx);
+        const double exit_y = cell_exit(y, map->getOriginY(), origin.y, dy);
+        entry = std::min(exit_x, exit_y);
+        if (exit_x <= exit_y) {
+          x += dx > 0.0 ? 1 : -1;
+        }
+        if (exit_y <= exit_x) {
+          y += dy > 0.0 ? 1 : -1;
+        }
+      }
+      return max_range;
+    };
+
+  constexpr double ray_range = 0.85;
   constexpr double aligned_yaw_error = 0.20;
+  const double desired_yaw_error = yawError(desired_heading, robot_yaw);
   const double yaw_limit = turn_guide_active_ ? aligned_yaw_error : 0.35;
-  if (std::abs(yawError(desired_heading, robot_yaw)) < yaw_limit) {
+  const bool desired_blocked = rayClearLength(desired_heading, ray_range) < 0.80;
+  if (!desired_blocked && std::abs(desired_yaw_error) < yaw_limit) {
     turn_guide_active_ = false;
     return false;
   }
 
-  double guide_heading = desired_heading;
-  if (turn_guide_active_ &&
+  const double wz = odom_ ? odom_->twist.twist.angular.z : 0.0;
+  const bool turning = std::abs(wz) > 0.35;
+  const bool retain_heading = turn_guide_active_ &&
     std::abs(yawError(desired_heading, turn_guide_heading_)) > 1.0 &&
-    std::abs(yawError(turn_guide_heading_, robot_yaw)) >= aligned_yaw_error)
-  {
+    std::abs(yawError(turn_guide_heading_, robot_yaw)) >= aligned_yaw_error;
+  double guide_heading = desired_heading;
+  if (desired_blocked) {
+    const double preferred_turn = turn_guide_active_ ?
+      yawError(turn_guide_heading_, desired_heading) : (turning ? wz : 0.0);
+    constexpr double offsets[] = {
+      M_PI / 6.0, M_PI / 4.0, M_PI / 3.0, 5.0 * M_PI / 12.0, M_PI / 2.0
+    };
+    double best_clearance = 0.35;
+    for (const double offset : offsets) {
+      const double left = desired_heading + offset;
+      const double right = desired_heading - offset;
+      const double left_clearance = rayClearLength(left, ray_range);
+      const double right_clearance = rayClearLength(right, ray_range);
+      const bool prefer_left = preferred_turn == 0.0 ?
+        left_clearance >= right_clearance : preferred_turn > 0.0;
+      const double headings[] = {prefer_left ? left : right, prefer_left ? right : left};
+      const double clearances[] = {
+        prefer_left ? left_clearance : right_clearance,
+        prefer_left ? right_clearance : left_clearance
+      };
+      for (std::size_t i = 0; i < 2; ++i) {
+        if (clearances[i] > best_clearance) {
+          guide_heading = headings[i];
+          best_clearance = clearances[i];
+        }
+      }
+      if (best_clearance >= ray_range) {
+        break;
+      }
+    }
+  } else if (retain_heading) {
     guide_heading = turn_guide_heading_;
+  }
+
+  if (!turn_guide_active_ && turning && std::abs(desired_yaw_error) > 1.2 &&
+    desired_yaw_error * wz < 0.0)
+  {
+    const double continuing_heading = robot_yaw + std::copysign(0.8, wz);
+    if (rayClearLength(continuing_heading, ray_range) >= ray_range) {
+      guide_heading = continuing_heading;
+    }
   }
 
   constexpr double min_length = 0.16;
@@ -337,53 +420,13 @@ bool AdapterNode::replaceWithTurnGuide(Path & path, const Pose & robot, const Pa
   constexpr std::size_t guide_points = 4;
   const double dx = std::cos(guide_heading);
   const double dy = std::sin(guide_heading);
-  auto * map = costmap_->getCostmap();
-  double length = max_length;
-  {
-    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
-    unsigned int start_x, start_y;
-    if (!map->worldToMap(origin.x, origin.y, start_x, start_y)) {
-      turn_guide_active_ = false;
-      return false;
-    }
-    int x = static_cast<int>(start_x);
-    int y = static_cast<int>(start_y);
-    const double resolution = map->getResolution();
-    const auto cell_exit = [resolution](int cell, double grid_origin, double start, double dir) {
-        if (std::abs(dir) < 1e-12) {
-          return std::numeric_limits<double>::infinity();
-        }
-        const double edge = grid_origin + (cell + (dir > 0.0)) * resolution;
-        return (edge - start) / dir;
-      };
-    // Visit each cell on the guide ray, including short crossings near grid corners.
-    double entry = 0.0;
-    while (entry <= max_length) {
-      if (x < 0 || y < 0 || static_cast<unsigned int>(x) >= map->getSizeInCellsX() ||
-        static_cast<unsigned int>(y) >= map->getSizeInCellsY())
-      {
-        turn_guide_active_ = false;
-        return false;
-      }
-      if (map->getCost(x, y) >= nav2_costmap_2d::LETHAL_OBSTACLE) {
-        if (entry <= min_length) {
-          turn_guide_active_ = false;
-          return false;
-        }
-        length = std::max(min_length, entry - 0.001);
-        break;
-      }
-      const double exit_x = cell_exit(x, map->getOriginX(), origin.x, dx);
-      const double exit_y = cell_exit(y, map->getOriginY(), origin.y, dy);
-      entry = std::min(exit_x, exit_y);
-      if (exit_x <= exit_y) {
-        x += dx > 0.0 ? 1 : -1;
-      }
-      if (exit_y <= exit_x) {
-        y += dy > 0.0 ? 1 : -1;
-      }
-    }
+  const double clearance = rayClearLength(guide_heading, ray_range);
+  lock.unlock();
+  if (clearance <= min_length) {
+    turn_guide_active_ = false;
+    return false;
   }
+  const double length = std::clamp(clearance - 0.001, min_length, max_length);
 
   tf2::Quaternion heading;
   heading.setRPY(0, 0, guide_heading);
@@ -565,10 +608,10 @@ bool AdapterNode::publishFallbackPath(
         unsigned int x, y;
         return map->worldToMap(wx, wy, x, y) && !isHardObstacle(map->getCost(x, y));
       };
-    for (auto point = closest; point != poses.end(); ++point) {
+    prefix.poses.push_back(*closest);
+    for (auto point = std::next(closest); point != poses.end(); ++point) {
       const auto & position = point->pose.position;
-      const double segment = point == closest ? 0.0 :
-        distance((point - 1)->pose.position, position);
+      const double segment = distance((point - 1)->pose.position, position);
       if (length + segment > 0.80 || !is_clear(position.x, position.y)) {
         break;
       }
@@ -587,7 +630,7 @@ bool AdapterNode::publishFallbackPath(
       prefix.poses.push_back(*point);
     }
   }
-  if (prefix.poses.size() < 2 || length < 0.25) {
+  if (prefix.poses.size() < 2 || length < 0.16) {
     return false;
   }
   transformRolloutToBody(prefix, robot, goal, false);

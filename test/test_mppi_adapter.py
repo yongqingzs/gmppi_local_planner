@@ -40,6 +40,7 @@ class Adapter:
         self.x, self.y, self.z, self.yaw = (
             (1.0, -0.5, 0.3, math.pi / 2) if rotated_pose else (0.0, 0.0, 0.0, 0.0))
         self.vx = 0.0
+        self.wz = 0.0
         self.node = rclpy.create_node('mppi_adapter_integration')
         self.odom = self.node.create_publisher(
             Odometry, '/odometry_horizon', qos_profile_sensor_data)
@@ -89,6 +90,7 @@ class Adapter:
         odom.pose.pose.orientation.z = math.sin(self.yaw / 2)
         odom.pose.pose.orientation.w = math.cos(self.yaw / 2)
         odom.twist.twist.linear.x = self.vx
+        odom.twist.twist.angular.z = self.wz
         self.odom.publish(odom)
         points = [(0.0, 2.0, self.z, 1.0)]
         points.extend((x, y, self.z, 0.0) for x, y in self.terrain_obstacles)
@@ -573,14 +575,70 @@ class TestMppiAdapter(unittest.TestCase):
 
                 check_turn_guide(0.24)
 
+                # Keep the previous heading through hysteresis while the new plan ray is clear.
+                adapter.active_plan = adapter.make_plan(heading_offset=math.pi / 2)
+                stamp = adapter.node.get_clock().now().to_msg()
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and adapter.path.header.stamp == stamp,
+                    odom_stamp=stamp))
+                check_turn_guide(0.24)
+
                 adapter.terrain_obstacles = [
-                    (adapter.x + offset, adapter.y - 0.23) for offset in (-0.05, 0.0, 0.05)]
+                    adapter.body_point(-0.23, offset) for offset in (-0.05, 0.0, 0.05)]
                 self.assertTrue(adapter.wait(
                     lambda: adapter.path and adapter.path.poses
                     and -adapter.path.poses[-1].pose.position.x < 0.23))
                 length = -adapter.path.poses[-1].pose.position.x
                 self.assertGreaterEqual(length, 0.16 - 1e-9)
                 check_turn_guide(length)
+
+    def test_path_output_turn_guide_steers_short_retreat_into_open_side(self):
+        """Replace a short retreat with a guide around the blocked plan heading."""
+        # Hold the measured reverse speed over the 1.60 s prediction horizon.
+        overrides = {
+            'FollowPath.time_steps': 32, 'FollowPath.vx_min': -0.25,
+            'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.vx = -0.25
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and 0.35 < arc_length(adapter.path) < 0.50
+                    and adapter.path.poses[-1].pose.position.x < -0.35))
+
+                # The forward ray and the right 30-degree ray hit obstacles.
+                adapter.terrain_obstacles = [
+                    adapter.body_point(0.70, side * 0.025) for side in range(-19, 3)
+                ]
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == 4))
+                self.assertAlmostEqual(arc_length(adapter.path), 0.24)
+                end = adapter.path.poses[-1].pose
+                self.assertAlmostEqual(end.position.x, 0.24 * math.cos(math.pi / 6))
+                self.assertAlmostEqual(end.position.y, 0.24 * math.sin(math.pi / 6))
+                self.assertAlmostEqual(
+                    2 * math.atan2(end.orientation.z, end.orientation.w), math.pi / 6)
+
+    def test_path_output_turn_guide_continues_current_turn(self):
+        """Continue measured rotation when the plan would reverse a clear turn."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(
+                    Path(directory), output_mode='path', overrides=self.short_rollout) as adapter:
+                plan = adapter.make_plan(heading_offset=math.radians(-145))
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.wz = 0.5
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == 4))
+                self.assertAlmostEqual(arc_length(adapter.path), 0.24)
+                end = adapter.path.poses[-1].pose
+                self.assertAlmostEqual(end.position.x, 0.24 * math.cos(0.8))
+                self.assertAlmostEqual(end.position.y, 0.24 * math.sin(0.8))
+                self.assertAlmostEqual(2 * math.atan2(end.orientation.z, end.orientation.w), 0.8)
 
     def test_path_output_turn_guide_hysteresis(self):
         """Retain the guide until rollout length or heading crosses its exit threshold."""
@@ -836,6 +894,51 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(lambda: any(not path.poses for path in paths)))
                 first_stop = next(i for i, path in enumerate(paths) if not path.poses)
                 self.assertTrue(all(arc_length(path) > 2.6 for path in paths[:first_stop]))
+
+    def test_path_output_optimizer_failure_fallback_from_grazing_start(self):
+        """Reuse a 0.22 m prefix when only its starting pose grazes an obstacle."""
+        overrides = {
+            'FollowPath.time_steps': 10, 'FollowPath.vx_min': 0.44,
+            'FollowPath.vx_max': 0.44, 'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.retry_attempt_limit': 0, 'local_costmap.footprint_padding': 0.02,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.vx = 0.44
+                cached_stamp = adapter.node.get_clock().now().to_msg()
+                adapter.plan.publish(plan)
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and 0.20 <= arc_length(adapter.path) <= 0.24
+                    and adapter.path.header.stamp == cached_stamp
+                    and adapter.clear_preview == adapter.path.poses[0].header,
+                    odom_stamp=cached_stamp))
+                cached = adapter.path
+
+                # The rear corner grazes one cell. The optimizer's 0.50 s horizon
+                # ends before it can confirm escape, but subsequent cached poses are clear.
+                adapter.terrain_obstacles = [adapter.body_point(-0.52, 0.255)]
+                # Let the costmap receive the obstacle while odometry still refers to the cache.
+                self.assertFalse(adapter.wait(
+                    lambda: adapter.path.poses != cached.poses,
+                    duration=0.12, odom_stamp=cached_stamp))
+                failure_stamp = adapter.node.get_clock().now().to_msg()
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and adapter.path.poses
+                    and adapter.path.header.stamp == failure_stamp
+                    and adapter.preview == adapter.path.poses[0].header
+                    and adapter.clear_preview != adapter.preview, odom_stamp=failure_stamp))
+                self.assertEqual(
+                    [point.pose for point in adapter.path.poses],
+                    [point.pose for point in cached.poses])
+                # A normal rollout is published only once per odometry stamp.
+                first_fallback = adapter.path.poses[0].header
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path.poses and adapter.path.header.stamp == failure_stamp
+                    and adapter.path.poses[0].header != first_fallback, odom_stamp=failure_stamp))
+                self.assertTrue(adapter.wait(
+                    lambda: not adapter.path.poses, odom_stamp=failure_stamp))
 
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""

@@ -687,6 +687,28 @@ TEST_F(Terrain25DCriticTest, RejectsLethalCellBetweenFootprintCorners)
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 
+TEST_F(Terrain25DCriticTest, AllowsRecoveryUntilEscapeWindowExpires)
+{
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
+  setCost(-1.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
+  trajectories.reset(2, 16);
+  trajectories.x.fill(-1.0f);
+  // Clear the rear corner at 0.45 s for the first rollout and 0.70 s for the second.
+  xt::view(trajectories.x, 0, xt::range(9, 16)) = -0.9f;
+  xt::view(trajectories.x, 1, xt::range(14, 16)) = -0.9f;
+
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3.0f * 250.0f * 9.0f / 16.0f);
+  EXPECT_FLOAT_EQ(costs(1), 3000000.0f);
+
+  xt::view(trajectories.x, 0, xt::range(9, 14)) = -1.0f;
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_TRUE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+}
+
 TEST_F(Terrain25DCriticTest, NormalizesSoftTerrainOverSampledHorizon)
 {
   setCost(0.25, 0.15, 126);
