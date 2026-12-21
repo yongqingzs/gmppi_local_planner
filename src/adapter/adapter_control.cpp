@@ -231,13 +231,22 @@ void AdapterNode::runControl(
   } catch (const std::exception & error) {
     turn_guide_exit_count_ = 0;
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
-    const bool used_fallback = path_output_ && !final_approach &&
-      publishFallbackPath(pose, goal, time);
-    monitorMotion(pose, route, false, time);
-    if (!used_fallback) {
-      stop();
+    if (path_output_ && !final_approach) {
+      optimal.header = pose.header;
+      optimal.poses = {pose};
+      turn_guide = replaceWithTurnGuide(optimal, pose, plan);
     }
-    return;
+    if (!turn_guide) {
+      const bool used_fallback = path_output_ && !final_approach &&
+        publishFallbackPath(pose, goal, time);
+      monitorMotion(pose, route, false, time);
+      if (!used_fallback) {
+        stop();
+      }
+      return;
+    }
+    world_path = optimal;
+    transformRolloutToBody(optimal, pose, goal, true);
   }
   monitorMotion(pose, route, true, time);
   if (state_ != RUNNING || (event_ && event_->waiting)) {

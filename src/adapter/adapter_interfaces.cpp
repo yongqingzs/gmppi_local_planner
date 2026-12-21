@@ -254,6 +254,12 @@ void AdapterNode::observeOdometry(nav_msgs::msg::Odometry::ConstSharedPtr messag
     odom_stamp_ = stamp;
     odom_ = std::move(message);
     odom_received_ = Clock::now();
+    if (active_ && path_output_ && state_ == RUNNING && owns_motion_ && handoffs_.empty() &&
+      !pending_gait_ && elapsed(odom_received_, last_odom_triggered_tick_) >= 0.75 / frequency_)
+    {
+      last_odom_triggered_tick_ = odom_received_;
+      tick();
+    }
   }
 }
 

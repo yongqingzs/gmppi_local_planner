@@ -726,7 +726,7 @@ class TestMppiAdapter(unittest.TestCase):
                 def check_length(expected):
                     self.assertAlmostEqual(arc_length(adapter.next_path()), expected, places=5)
 
-                adapter.active_plan = plan
+                adapter.plan.publish(plan)
                 adapter.vx = 0.25
                 check_length(0.24)
                 adapter.vx = 0.45
@@ -782,18 +782,18 @@ class TestMppiAdapter(unittest.TestCase):
 
     def test_path_output_turn_guide_prefers_plan_direction(self):
         """Follow the plan despite opposite rollout yaw and retain the active heading."""
-        # With one sample and fixed noise, the optimizer produces yaw independently of the plan.
+        # Hold the measured yaw rate so the rollout turns independently of the plan.
         # Keep translation below rollout position precision so the raw yaw is published.
         overrides = {
             'controller_frequency': 40.0, 'FollowPath.time_steps': 2, 'FollowPath.model_dt': 0.4,
-            'FollowPath.batch_size': 1, 'FollowPath.regenerate_noises': 'false',
+            'FollowPath.batch_size': 1, 'FollowPath.az_max': 0.0,
             'FollowPath.vx_min': 0.0, 'FollowPath.vx_max': 1e-9, 'FollowPath.vy_max': 0.0,
-            'FollowPath.wz_std': 2.0, 'FollowPath.az_max': 100.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
                 plan = adapter.make_plan()
                 adapter.configure(1, plan=plan, planner_only=True)
+                adapter.wz = 0.34
                 adapter.active_plan = plan
 
                 def tail_yaw():
@@ -802,8 +802,8 @@ class TestMppiAdapter(unittest.TestCase):
 
                 self.assertTrue(adapter.wait(
                     lambda: adapter.path and len(adapter.path.poses) == 3
-                    and abs(tail_yaw()) >= 0.25))
-                plan_heading = math.copysign(math.pi / 2, -tail_yaw())
+                    and tail_yaw() >= 0.25))
+                plan_heading = -math.pi / 2
 
                 def follows_guide():
                     return (adapter.path and len(adapter.path.poses) == 4
@@ -884,6 +884,45 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertEqual(
                     rollout_stamps[first_rollout:], [first_stamp, newer_stamp, newer_stamp])
 
+    def test_path_output_replans_immediately_on_odometry(self):
+        """Publish before the next watchdog tick and only once for the new stamp."""
+        overrides = {
+            'controller_frequency': 2.0, 'odom_timeout': 3.0,
+            'FollowPath.model_dt': 0.5, 'FollowPath.time_steps': 6,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                rollouts = []
+                footprints = []
+
+                def record_rollout(path):
+                    if path.poses:
+                        rollouts.append(path.header.stamp)
+
+                adapter.node.create_subscription(NavPath, '/local_path', record_rollout, 5)
+                adapter.node.create_subscription(
+                    PolygonStamped, '/footprint', lambda msg: footprints.append(msg.header.stamp),
+                    qos_profile_sensor_data)
+                plan = adapter.make_plan()
+                adapter.configure(1, plan=plan, planner_only=True)
+                adapter.plan.publish(plan)
+                first_stamp = adapter.next_path().header.stamp
+                # Two subsequent ticks leave the odometry trigger eligible and
+                # put the next message near the start of the 0.5 s timer period.
+                self.assertTrue(adapter.wait(
+                    lambda: footprints.count(first_stamp) >= 3,
+                    duration=1.5, odom_stamp=first_stamp))
+
+                new_stamp = adapter.node.get_clock().now().to_msg()
+                self.assertTrue(adapter.wait(
+                    lambda: new_stamp in rollouts, duration=0.25, odom_stamp=new_stamp))
+                self.assertTrue(adapter.wait(
+                    lambda: footprints.count(new_stamp) >= 3,
+                    duration=1.2, odom_stamp=new_stamp))
+                self.assertFalse(adapter.wait(
+                    lambda: rollouts.count(new_stamp) > 1,
+                    duration=0.08, odom_stamp=new_stamp))
+
     def test_path_output_braking_corridor(self):
         """Shorten a high-speed path only when an obstacle is within braking range."""
         # Isolate follower path limiting from MPPI's own obstacle avoidance.
@@ -962,6 +1001,43 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertAlmostEqual(end.x, length, places=5)
                 self.assertAlmostEqual(end.y, 0.0, places=5)
 
+    def test_path_output_optimizer_failure_recovers_with_turn_guide(self):
+        """Guide toward an open side when the optimizer cannot clear a grazing obstacle."""
+        overrides = {
+            'FollowPath.time_steps': 10, 'FollowPath.vx_min': 0.44, 'FollowPath.vx_max': 0.44,
+            'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
+            'FollowPath.retry_attempt_limit': 0, 'local_costmap.footprint_padding': 0.02,
+        }
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
+                plan = adapter.make_plan(heading_offset=math.pi / 2)
+                adapter.vx = 0.44
+                # Every rollout starts with the rear corner grazing the obstacle,
+                # and the 0.50 s horizon is too short to confirm escape.
+                adapter.terrain_obstacles = [adapter.body_point(-0.52, 0.255)]
+                adapter.configure(1, plan=plan, planner_only=True, speed_limit=0.0)
+                adapter.plan.publish(plan)
+                stamp = adapter.node.get_clock().now().to_msg()
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and adapter.path.header.stamp == stamp
+                    and len(adapter.path.poses) == 4
+                    and adapter.preview == adapter.path.poses[0].header,
+                    odom_stamp=stamp))
+                self.assertIn('Optimizer fail to compute path',
+                              (Path(directory) / 'adapter.log').read_text())
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                self.assertEqual(adapter.state.data, 1)
+                self.assertAlmostEqual(arc_length(adapter.path), 0.24)
+                end = adapter.path.poses[-1].pose
+                self.assertAlmostEqual(end.position.x, 0.0)
+                self.assertAlmostEqual(end.position.y, 0.24)
+                self.assertAlmostEqual(2 * math.atan2(end.orientation.z, end.orientation.w),
+                                       math.pi / 2)
+                preview = adapter.preview
+                self.assertFalse(adapter.wait(
+                    lambda: not adapter.path.poses or adapter.preview != preview,
+                    duration=0.25, odom_stamp=stamp))
+
     def test_path_output_optimizer_failure_fallback(self):
         """Reuse a safe prefix briefly and stop on expiry or a blocked prefix."""
         overrides = {'FollowPath.retry_attempt_limit': 0}
@@ -1014,7 +1090,11 @@ class TestMppiAdapter(unittest.TestCase):
                 adapter.terrain_obstacles = []
                 self.assertTrue(adapter.wait(full_path))
                 paths.clear()
-                place_wall(0.62)
+                # Block the forward corridor and alternative turn headings.
+                place_wall(0.12)
+                adapter.terrain_obstacles.extend(
+                    adapter.body_point(forward * 0.025, side)
+                    for forward in range(-14, 15) for side in (-0.13, 0.13))
                 self.assertTrue(adapter.wait(empty_path))
                 self.assertTrue(adapter.wait(lambda: any(not path.poses for path in paths)))
                 first_stop = next(i for i, path in enumerate(paths) if not path.poses)

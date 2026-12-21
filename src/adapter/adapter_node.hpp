@@ -254,7 +254,7 @@ private:
   nav_msgs::msg::Odometry::ConstSharedPtr odom_;
   LocalizationHealth health_;
   MotionMonitor monitor_;
-  Clock::time_point odom_received_{};
+  Clock::time_point odom_received_{}, last_odom_triggered_tick_{};
   int64_t odom_stamp_{0}, projected_stamp_{0}, reset_stamp_{0};
 
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions_;
