@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -25,6 +24,7 @@
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "path_post_processor.hpp"
 #include "rcl_interfaces/srv/set_parameters.hpp"
 #include "rcl_interfaces/srv/set_parameters_atomically.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -33,6 +33,7 @@
 #include "std_msgs/msg/header.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/u_int8.hpp"
+#include "turn_guide.hpp"
 
 namespace nav2_util
 {
@@ -170,10 +171,6 @@ private:
   void runControl(
     const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
     Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
-  bool replaceWithTurnGuide(
-    Path & path, const Pose & robot, const Path & plan, bool before_rollout = false);
-  void prepareFollowerPath(
-    Path & path, const Pose & robot, const Pose & goal, double current_vx, bool final_approach);
   bool publishFallbackPath(const Pose & robot, const Pose & goal, Clock::time_point time);
   void transformRolloutToBody(
     Path & path, const Pose & robot, const Pose & goal, bool turn_guide);
@@ -202,18 +199,10 @@ private:
   bool require_health_, guard_enabled_, guard_fail_closed_, snapshots_, gait_switch_,
     cruise_switch_;
   bool path_output_{false}, controller_configured_{false};
-  bool turn_guide_active_{false};
-  bool turn_guide_extend_latched_{false};
-  double turn_guide_heading_{0.0};
-  int turn_guide_exit_count_{0};
-  double last_turn_guide_side_{0.0};
-  Clock::time_point last_turn_guide_time_{};
+  TurnGuide turn_guide_;
   int64_t last_path_stamp_{0};
   std::optional<int64_t> last_planned_odom_stamp_ns_;
-  Path last_valid_world_path_;
-  bool last_valid_was_turn_guide_{false};
-  double last_clamped_length_{std::numeric_limits<double>::infinity()};
-  std::optional<Clock::time_point> fallback_since_;
+  PathPostProcessor path_post_processor_;
   bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};
   bool guard_stop_{false}, stairs_{false}, final_phase_{false}, restoring_{false};

@@ -72,6 +72,7 @@ void Optimizer::getParams()
   getParam(s.time_steps, "time_steps", 56);
   getParam(s.batch_size, "batch_size", 1000);
   getParam(s.deterministic_straight_samples, "deterministic_straight_samples", 0);
+  getParam(s.deterministic_turn_samples, "deterministic_turn_samples", 0);
   getParam(s.iteration_count, "iteration_count", 1);
   getParam(s.temperature, "temperature", 0.3f);
   getParam(s.gamma, "gamma", 0.015f);
@@ -297,17 +298,51 @@ void Optimizer::generateNoisedTrajectories()
   noise_generator_.setNoisedControls(state_, control_sequence_);
   noise_generator_.generateNextNoises();
 
-  // Give straight-line progress a range of speeds to compete with noisy turns.
   const auto & s = settings_;
-  if (s.deterministic_straight_samples > 0 && s.batch_size > 1) {
-    const auto count = std::min(
-      static_cast<unsigned int>(s.deterministic_straight_samples), s.batch_size - 1);
+  // Leave at least one noisy row and give the straight candidates priority at the tail.
+  const auto available_rows = s.batch_size > 0 ? s.batch_size - 1 : 0;
+  const auto straight_count = std::min(
+    static_cast<unsigned int>(std::max(0, s.deterministic_straight_samples)), available_rows);
+  const auto first_straight = s.batch_size - straight_count;
+  const auto turn_pairs = std::min(
+    static_cast<unsigned int>(std::max(0, s.deterministic_turn_samples)),
+    available_rows - straight_count) / 2;
+
+  if (turn_pairs > 0) {
+    const auto first_turn = first_straight - 2 * turn_pairs;
+    const auto in_place_pairs = (turn_pairs + 1) / 2;
+    const auto & limits = s.constraints;
+    const float in_place_vx = std::clamp(0.0f, limits.vx_min, limits.vx_max);
+    const float arc_vx = std::clamp(
+      std::clamp(0.25f * limits.vx_max, 0.0f, 0.45f), limits.vx_min, limits.vx_max);
+    for (unsigned int pair = 0; pair < turn_pairs; ++pair) {
+      const bool in_place = pair < in_place_pairs;
+      const float vx = in_place ? in_place_vx : arc_vx;
+      float wz = limits.wz;
+      if (in_place && in_place_pairs > 1) {
+        const float fraction = static_cast<float>(pair) / (in_place_pairs - 1);
+        wz = std::clamp((0.4f + 0.6f * fraction) * limits.wz, -limits.wz, limits.wz);
+      }
+      const auto left_row = first_turn + 2 * pair;
+      const auto right_row = left_row + 1;
+      xt::view(state_.cvx, left_row, xt::all()) = vx;
+      xt::view(state_.cvx, right_row, xt::all()) = vx;
+      xt::view(state_.cvy, left_row, xt::all()) = 0.0f;
+      xt::view(state_.cvy, right_row, xt::all()) = 0.0f;
+      xt::view(state_.cwz, left_row, xt::all()) = wz;
+      xt::view(state_.cwz, right_row, xt::all()) = -wz;
+    }
+  }
+
+  // Give straight-line progress a range of speeds to compete with noisy turns.
+  if (straight_count > 0) {
     const float high_speed = s.constraints.vx_max;
     const float low_speed = std::clamp(0.4f * high_speed, s.constraints.vx_min, high_speed);
-    for (unsigned int i = 0; i < count; ++i) {
-      const float fraction = count == 1 ? 1.0f : static_cast<float>(i) / (count - 1);
+    for (unsigned int i = 0; i < straight_count; ++i) {
+      const float fraction = straight_count == 1 ? 1.0f :
+        static_cast<float>(i) / (straight_count - 1);
       const float speed = high_speed - (1.0f - fraction) * (high_speed - low_speed);
-      const auto row = s.batch_size - count + i;
+      const auto row = first_straight + i;
       xt::view(state_.cvx, row, xt::all()) = speed;
       xt::view(state_.cvy, row, xt::all()) = 0.0f;
       xt::view(state_.cwz, row, xt::all()) = 0.0f;

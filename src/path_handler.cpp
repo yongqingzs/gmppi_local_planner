@@ -14,6 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
+
 #include "mppi_local_planner/tools/path_handler.hpp"
 #include "mppi_local_planner/tools/utils.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
@@ -104,6 +106,14 @@ PathHandler::getGlobalPlanConsideringBoundsInCostmapFrame(
     // Check if pose is inside the costmap
     if (!costmap_->getCostmap()->worldToMap(
         costmap_plan_pose.pose.position.x, costmap_plan_pose.pose.position.y, mx, my))
+    {
+      return {transformed_plan, closest_point};
+    }
+
+    // Keep at least two poses when checking the vertical limit in the global plan frame.
+    if (transformed_plan.poses.size() >= 2 &&
+      std::abs(global_plan_pose->pose.position.z - global_pose.pose.position.z) >
+      max_vertical_distance_)
     {
       return {transformed_plan, closest_point};
     }

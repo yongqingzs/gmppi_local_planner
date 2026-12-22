@@ -57,6 +57,9 @@ mppi_local_planner_node:
       iteration_count: 2
       batch_size: 900
       deterministic_straight_samples: 24
+      # Unconditional in-place turn seeds pull softmax averages toward zero forward
+      # speed during normal obstacle-avoidance cruising.
+      deterministic_turn_samples: 0
       time_steps: 50
       model_dt: 0.05
       temperature: 0.25

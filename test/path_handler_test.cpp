@@ -18,6 +18,7 @@
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
 #include "mppi_local_planner/tools/path_handler.hpp"
+#include "mppi_local_planner/tools/utils.hpp"
 #include "tf2_ros/transform_broadcaster.h"
 
 // Tests path handling
@@ -218,6 +219,61 @@ TEST(PathHandlerTests, PrunesFromSameFloorAndFallsBackForPlanarPlans)
   ASSERT_FALSE(planar.poses.empty());
   EXPECT_DOUBLE_EQ(planar.poses.front().pose.position.x, 0.5);
   EXPECT_EQ(handler.getInvertedPath().poses.size(), 2u);
+}
+
+TEST(PathHandlerTests, TruncatesStackedFloorPathAsRobotClimbs)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("stacked_floor_test");
+  node->declare_parameter("FollowPath.max_robot_pose_search_dist", 6.0);
+  node->declare_parameter("FollowPath.prune_distance", 6.0);
+  node->declare_parameter("FollowPath.max_vertical_distance", 1.0);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ASSERT_EQ(costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  const auto costmap_frame = costmap_ros->getGlobalFrameID();
+  auto tf_buffer = costmap_ros->getTfBuffer();
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.frame_id = costmap_frame;
+  transform.child_frame_id = "plan_frame";
+  transform.transform.translation.z = 4.0;
+  transform.transform.rotation.w = 1.0;
+  ASSERT_TRUE(tf_buffer->setTransform(transform, "stacked_floor_test", true));
+
+  ParametersHandler param_handler(node);
+  PathHandler handler;
+  handler.initialize(node, "FollowPath", costmap_ros, tf_buffer, &param_handler);
+
+  nav_msgs::msg::Path path;
+  path.header.frame_id = transform.child_frame_id;
+  for (const auto & pose : {
+    utils::createPose(0.5, 0.5, 0.0), utils::createPose(1.5, 0.5, 1.0),
+    utils::createPose(1.5, 1.5, 2.0), utils::createPose(0.5, 1.5, 2.5),
+    utils::createPose(0.5, 0.5, 3.0)})
+  {
+    geometry_msgs::msg::PoseStamped stamped_pose;
+    stamped_pose.header = path.header;
+    stamped_pose.pose = pose;
+    path.poses.push_back(stamped_pose);
+  }
+  handler.setPath(path);
+
+  const auto lower_plan = handler.transformPath(path.poses[0]);
+  EXPECT_EQ(lower_plan.header.frame_id, costmap_frame);
+  ASSERT_EQ(lower_plan.poses.size(), 2u);
+  EXPECT_DOUBLE_EQ(lower_plan.poses.front().pose.position.z, 4.0);
+  EXPECT_DOUBLE_EQ(lower_plan.poses.back().pose.position.z, 5.0);
+
+  const auto middle_plan = handler.transformPath(path.poses[1]);
+  ASSERT_EQ(middle_plan.poses.size(), 2u);
+  EXPECT_DOUBLE_EQ(middle_plan.poses.front().pose.position.z, 5.0);
+  EXPECT_DOUBLE_EQ(middle_plan.poses.back().pose.position.z, 6.0);
+
+  const auto upper_plan = handler.transformPath(path.poses[2]);
+  ASSERT_EQ(upper_plan.poses.size(), 3u);
+  EXPECT_DOUBLE_EQ(upper_plan.poses.front().pose.position.z, 6.0);
+  EXPECT_DOUBLE_EQ(upper_plan.poses.back().pose.position.z, 7.0);
 }
 
 TEST(PathHandlerTests, TestTransforms)

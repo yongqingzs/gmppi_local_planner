@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "nav2_costmap_2d/cost_values.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "mppi_local_planner/optimizer.hpp"
 
@@ -662,6 +663,145 @@ TEST(OptimizerTests, DeterministicStraightSamples)
   }
   EXPECT_LT(sum_abs_wz / straightaway_steps, 0.05);
   EXPECT_GT(pose.pose.position.x, 1.0);
+}
+
+TEST(OptimizerTests, DeterministicTurnSamples)
+{
+  constexpr int batch_size = 16;
+  constexpr int time_steps = 8;
+  constexpr int straight_samples = 2;
+  constexpr int turn_samples = 15;
+  constexpr int first_straight = batch_size - straight_samples;
+  // The batch caps the turn request at 13 rows, leaving room for six symmetric pairs.
+  constexpr int first_turn = first_straight - 12;
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("turn_samples_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.batch_size", batch_size);
+  node->declare_parameter("mppic.time_steps", time_steps);
+  node->declare_parameter("mppic.deterministic_straight_samples", straight_samples);
+  node->declare_parameter("mppic.deterministic_turn_samples", turn_samples);
+  node->declare_parameter("mppic.motion_model", std::string("Omni"));
+  node->declare_parameter("mppic.vx_max", 2.0);
+  node->declare_parameter("mppic.wz_max", 2.0);
+  node->declare_parameter("mppic.ax_max", 100.0);
+  node->declare_parameter("mppic.ax_min", -100.0);
+  node->declare_parameter("mppic.az_max", 100.0);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler(node);
+  rclcpp_lifecycle::State lstate;
+  costmap_ros->on_configure(lstate);
+  OptimizerTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  nav_msgs::msg::Path path;
+  path.poses.push_back(pose);
+  optimizer.evalControl(pose, speed, path, pose.pose, nullptr);
+
+  const auto & state = optimizer.getState();
+  for (int row = 0; row < first_turn; ++row) {
+    EXPECT_GT(xt::sum(xt::abs(xt::view(state.cvy, row, xt::all())))(), 0.0f);
+  }
+  const std::vector<float> yaw_speeds{0.8f, 1.4f, 2.0f, 2.0f, 2.0f, 2.0f};
+  for (size_t pair = 0; pair < yaw_speeds.size(); ++pair) {
+    const auto left = first_turn + 2 * pair;
+    const auto right = left + 1;
+    const float vx = pair < 3 ? 0.0f : 0.45f;
+    for (int step = 0; step < time_steps; ++step) {
+      EXPECT_FLOAT_EQ(state.cvx(left, step), vx);
+      EXPECT_FLOAT_EQ(state.cvx(right, step), vx);
+      EXPECT_FLOAT_EQ(state.cvy(left, step), 0.0f);
+      EXPECT_FLOAT_EQ(state.cvy(right, step), 0.0f);
+      EXPECT_FLOAT_EQ(state.cwz(left, step), yaw_speeds[pair]);
+      EXPECT_FLOAT_EQ(state.cwz(right, step), -yaw_speeds[pair]);
+    }
+  }
+  for (int step = 0; step < time_steps; ++step) {
+    EXPECT_FLOAT_EQ(state.cvx(first_straight, step), 0.8f);
+    EXPECT_FLOAT_EQ(state.cvx(first_straight + 1, step), 2.0f);
+    for (int row = first_straight; row < batch_size; ++row) {
+      EXPECT_FLOAT_EQ(state.cvy(row, step), 0.0f);
+      EXPECT_FLOAT_EQ(state.cwz(row, step), 0.0f);
+    }
+  }
+}
+
+TEST(OptimizerTests, DeterministicTurnWithBlockedStraightMotion)
+{
+  constexpr int batch_size = 8;
+  constexpr int straight_samples = 3;
+  constexpr int first_straight = batch_size - straight_samples;
+  constexpr int time_steps = 40;
+  constexpr float wz_max = 1.5f;
+  constexpr double goal_yaw = 2.6;
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("blocked_straight_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.batch_size", batch_size);
+  node->declare_parameter("mppic.time_steps", time_steps);
+  node->declare_parameter("mppic.deterministic_straight_samples", straight_samples);
+  node->declare_parameter("mppic.deterministic_turn_samples", 2);
+  node->declare_parameter("mppic.motion_model", std::string("D1MTurnFeasible"));
+  node->declare_parameter("mppic.wz_max", static_cast<double>(wz_max));
+  node->declare_parameter("mppic.temperature", 0.1);
+  node->declare_parameter("mppic.vx_std", 0.001);
+  node->declare_parameter("mppic.vy_std", 0.001);
+  node->declare_parameter("mppic.wz_std", 0.001);
+  node->declare_parameter("mppic.critics",
+    std::vector<std::string>{"CostCritic", "GoalAngleCritic"});
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ParametersHandler param_handler(node);
+  rclcpp_lifecycle::State lstate;
+  costmap_ros->on_configure(lstate);
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(100, 100, 0.02, -1.0, -1.0);
+  // Fill the region from x = 0.1 m onward with lethal cells.
+  for (unsigned int x = 55; x < costmap->getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < costmap->getSizeInCellsY(); ++y) {
+      costmap->setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+  OptimizerTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  auto goal = pose;
+  goal.pose.orientation.z = std::sin(goal_yaw / 2.0);
+  goal.pose.orientation.w = std::cos(goal_yaw / 2.0);
+  geometry_msgs::msg::Twist speed;
+  nav_msgs::msg::Path path;
+  path.poses = {pose, goal};
+  const auto cmd = optimizer.evalControl(pose, speed, path, goal.pose, nullptr).twist;
+
+  const auto & state = optimizer.getState();
+  EXPECT_FLOAT_EQ(state.cwz(first_straight - 2, time_steps - 1), wz_max);
+  EXPECT_FLOAT_EQ(state.cwz(first_straight - 1, time_steps - 1), -wz_max);
+  const auto & candidates = optimizer.getGeneratedTrajectories();
+  for (int row = first_straight; row < batch_size; ++row) {
+    EXPECT_GT(candidates.x(row, time_steps - 1), 0.1f);
+  }
+  EXPECT_NEAR(cmd.linear.x, 0.0, 1e-3);
+  EXPECT_NEAR(cmd.linear.y, 0.0, 1e-3);
+  EXPECT_GT(cmd.angular.z, 0.1);
+  EXPECT_LE(cmd.angular.z, wz_max);
+
+  const auto & trajectory = optimizer.getLastOptimalTrajectory();
+  ASSERT_EQ(trajectory.shape(0), time_steps);
+  EXPECT_GT(trajectory(time_steps - 1, 2), 2.0f);
+  for (int step = 0; step < time_steps; ++step) {
+    unsigned int mx = 0;
+    unsigned int my = 0;
+    ASSERT_TRUE(costmap->worldToMap(trajectory(step, 0), trajectory(step, 1), mx, my));
+    EXPECT_EQ(costmap->getCost(mx, my), nav2_costmap_2d::FREE_SPACE);
+  }
 }
 
 TEST(OptimizerTests, updateStateVelocitiesTests)
