@@ -276,7 +276,7 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
 
   const auto global_frame = layered_costmap_->getGlobalFrameID();
   const auto & cloud_frame = cloud.header.frame_id;
-  // The D1M horizon frame is also centered on the robot.
+  // The horizon odometry frame is also centered on the robot.
   const bool robot_relative = cloud_frame == robot_base_frame_ || cloud_frame == "horizon";
   auto cloud_to_global = tf2::Transform::getIdentity();
   double robot_z = 0.0;

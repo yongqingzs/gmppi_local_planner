@@ -239,6 +239,6 @@ public:
 
 }  // namespace mppi_local_planner
 
-#include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
+#include "mppi_local_planner/omni_envelope_motion_model.hpp"
 
 #endif  // MPPI_LOCAL_PLANNER__MOTION_MODELS_HPP_

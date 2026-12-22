@@ -681,7 +681,7 @@ class Evaluation:
 
     def report(self, duration):
         """Summarize commands, rollouts, terrain and the stop-policy assertion."""
-        limits = self.params['FollowPath']['D1MTurnFeasible']
+        limits = self.params['FollowPath']['OmniEnvelope']
         speeds = limits['yaw_forward_speed_samples']
         yaw_rates = limits['yaw_rate_samples']
         compliant = nonfinite = moving = 0

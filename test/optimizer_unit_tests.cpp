@@ -603,7 +603,7 @@ TEST(OptimizerTests, DeterministicStraightSamples)
   node->declare_parameter("mppic.batch_size", batch_size);
   node->declare_parameter("mppic.time_steps", time_steps);
   node->declare_parameter("mppic.deterministic_straight_samples", straight_samples);
-  node->declare_parameter("mppic.motion_model", std::string("D1MTurnFeasible"));
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
   node->declare_parameter("mppic.vx_max", 2.2);
   node->declare_parameter("mppic.vx_std", 0.6);
   node->declare_parameter("mppic.vy_std", 0.12);
@@ -746,7 +746,7 @@ TEST(OptimizerTests, DeterministicTurnWithBlockedStraightMotion)
   node->declare_parameter("mppic.time_steps", time_steps);
   node->declare_parameter("mppic.deterministic_straight_samples", straight_samples);
   node->declare_parameter("mppic.deterministic_turn_samples", 2);
-  node->declare_parameter("mppic.motion_model", std::string("D1MTurnFeasible"));
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
   node->declare_parameter("mppic.wz_max", static_cast<double>(wz_max));
   node->declare_parameter("mppic.temperature", 0.1);
   node->declare_parameter("mppic.vx_std", 0.001);

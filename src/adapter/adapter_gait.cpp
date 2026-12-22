@@ -13,7 +13,7 @@ namespace mppi_local_planner::adapter
 
 namespace
 {
-constexpr auto stair_parameter = "FollowPath.D1MTurnFeasible.stair_mode_enabled";
+constexpr auto stair_parameter = "FollowPath.OmniEnvelope.stair_mode_enabled";
 }  // namespace
 
 void AdapterNode::observeGait(int gait)

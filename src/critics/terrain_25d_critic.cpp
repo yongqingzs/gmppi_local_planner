@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "mppi_local_planner/critics/terrain_25d_critic.hpp"
-#include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
+#include "mppi_local_planner/omni_envelope_motion_model.hpp"
 #include "mppi_local_planner/tools/utils.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "tf2/utils.hpp"
@@ -117,12 +117,12 @@ void Terrain25DCritic::score(CriticData & data)
 
   const auto & costmap = *costmap_ros_->getCostmap();
   const auto & footprint = costmap_ros_->getRobotFootprint();
-  const auto * d1m_model =
-    dynamic_cast<const D1MTurnFeasibleMotionModel *>(data.motion_model.get());
+  const auto * envelope_model =
+    dynamic_cast<const OmniEnvelopeMotionModel *>(data.motion_model.get());
   const float v = std::max(0.0f, static_cast<float>(data.state.speed.linear.x));
   const float base_margin = std::max(0.0f, clearance_margin_);
   const float max_margin = base_margin + 0.28f;
-  const float margin = d1m_model && d1m_model->isStairMode() ?
+  const float margin = envelope_model && envelope_model->isStairMode() ?
     base_margin * stair_clearance_scale_ :
     std::clamp(base_margin + 0.18f * v, base_margin, max_margin);
   const bool score_clearance = margin > 0.0f && clearance_weight_ > 0.0f &&

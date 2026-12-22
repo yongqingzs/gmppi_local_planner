@@ -141,7 +141,7 @@ AdapterNode::AdapterNode()
   final_exit_ = positive("final_gait_exit_distance", 1.6);
   gait_cooldown_ = positive("gait_request_cooldown", 4.0);
   gait_timeout_ = positive("gait_confirm_timeout", 2.0);
-  declare_parameter("FollowPath.motion_model", "D1MTurnFeasible");
+  declare_parameter("FollowPath.motion_model", "OmniEnvelope");
   positive("FollowPath.vx_max", 2.2);
 }
 

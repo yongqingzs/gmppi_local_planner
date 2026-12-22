@@ -48,9 +48,9 @@ double AdapterNode::speedCap()
   double cap = get_parameter("FollowPath.vx_max").as_double();
   if (stairs_) {
     const auto forward =
-      get_parameter("FollowPath.D1MTurnFeasible.stair_max_forward_speed").as_double();
+      get_parameter("FollowPath.OmniEnvelope.stair_max_forward_speed").as_double();
     const auto lateral =
-      get_parameter("FollowPath.D1MTurnFeasible.stair_max_lateral_speed").as_double();
+      get_parameter("FollowPath.OmniEnvelope.stair_max_lateral_speed").as_double();
     const auto lateral_cap = std::min(lateral, get_parameter("FollowPath.vy_max").as_double());
     cap = std::min(cap, std::hypot(forward, lateral_cap));
   }

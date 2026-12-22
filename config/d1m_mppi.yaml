@@ -53,7 +53,7 @@ mppi_local_planner_node:
         max_range: 6.0
         observation_timeout: 0.4
     FollowPath:
-      motion_model: D1MTurnFeasible
+      motion_model: OmniEnvelope
       iteration_count: 2
       batch_size: 900
       deterministic_straight_samples: 24
@@ -82,7 +82,7 @@ mppi_local_planner_node:
       max_robot_pose_search_dist: -1.0
       prune_distance: 6.0
       max_vertical_distance: 1.2
-      D1MTurnFeasible:
+      OmniEnvelope:
         lateral_zero_above_speed: 1.0
         max_lateral_speed: 0.5
         yaw_forward_speed_samples: [0.0, 1.0, 2.0]

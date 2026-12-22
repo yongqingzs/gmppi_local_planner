@@ -13,8 +13,8 @@
 // limitations under the License.
 
 
-#ifndef MPPI_LOCAL_PLANNER__D1M_TURN_FEASIBLE_MOTION_MODEL_HPP_
-#define MPPI_LOCAL_PLANNER__D1M_TURN_FEASIBLE_MOTION_MODEL_HPP_
+#ifndef MPPI_LOCAL_PLANNER__OMNI_ENVELOPE_MOTION_MODEL_HPP_
+#define MPPI_LOCAL_PLANNER__OMNI_ENVELOPE_MOTION_MODEL_HPP_
 
 #include <algorithm>
 #include <atomic>
@@ -29,12 +29,12 @@
 namespace mppi_local_planner
 {
 
-class D1MTurnFeasibleMotionModel : public MotionModel
+class OmniEnvelopeMotionModel : public MotionModel
 {
 public:
-  explicit D1MTurnFeasibleMotionModel(ParametersHandler * param_handler, const std::string & name)
+  explicit OmniEnvelopeMotionModel(ParametersHandler * param_handler, const std::string & name)
   {
-    auto getParam = param_handler->getParamGetter(name + ".D1MTurnFeasible");
+    auto getParam = param_handler->getParamGetter(name + ".OmniEnvelope");
     constexpr auto fixed = ParameterType::Static;
     getParam(lateral_zero_above_speed_, "lateral_zero_above_speed", 1.0, fixed);
     getParam(max_lateral_speed_, "max_lateral_speed", 0.5, fixed);
@@ -52,7 +52,7 @@ public:
     if (yaw_forward_speed_samples_.empty() ||
       yaw_forward_speed_samples_.size() != yaw_rate_samples_.size())
     {
-      throw std::invalid_argument("D1MTurnFeasible requires matching nonempty yaw sample arrays");
+      throw std::invalid_argument("OmniEnvelope requires matching nonempty yaw sample arrays");
     }
 
     const auto valid_limit = [](double value) {return std::isfinite(value) && value >= 0.0;};
@@ -68,7 +68,7 @@ public:
       yaw_forward_speed_samples_.end())
     {
       throw std::invalid_argument(
-              "D1MTurnFeasible limits must be finite and nonnegative, with strictly increasing "
+              "OmniEnvelope limits must be finite and nonnegative, with strictly increasing "
               "yaw forward speed samples");
     }
   }
@@ -93,7 +93,7 @@ public:
     }
   }
 
-  // Apply the same D1M envelope to a controller step anchored at its last command.
+  // Apply the same envelope to a controller step anchored at its last command.
   models::Control projectCommand(
     models::Control target, models::Control previous, const models::ControlConstraints & limits,
     float dt) const
@@ -296,4 +296,4 @@ private:
 
 }  // namespace mppi_local_planner
 
-#endif  // MPPI_LOCAL_PLANNER__D1M_TURN_FEASIBLE_MOTION_MODEL_HPP_
+#endif  // MPPI_LOCAL_PLANNER__OMNI_ENVELOPE_MOTION_MODEL_HPP_

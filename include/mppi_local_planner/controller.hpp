@@ -112,9 +112,9 @@ public:
   double getModelDt() const {return optimizer_.getModelDt();}
   models::ControlConstraints getActiveConstraints() const {return optimizer_.getActiveConstraints();}
 
-  std::shared_ptr<const D1MTurnFeasibleMotionModel> getTurnFeasibleModel() const
+  std::shared_ptr<const OmniEnvelopeMotionModel> getOmniEnvelopeModel() const
   {
-    return optimizer_.getTurnFeasibleModel();
+    return optimizer_.getOmniEnvelopeModel();
   }
 
 protected:

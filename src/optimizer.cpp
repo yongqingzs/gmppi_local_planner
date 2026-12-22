@@ -185,9 +185,9 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
   RCLCPP_DEBUG(logger_, "Optimizer reset");
 }
 
-std::shared_ptr<const D1MTurnFeasibleMotionModel> Optimizer::getTurnFeasibleModel() const
+std::shared_ptr<const OmniEnvelopeMotionModel> Optimizer::getOmniEnvelopeModel() const
 {
-  return std::dynamic_pointer_cast<const D1MTurnFeasibleMotionModel>(motion_model_);
+  return std::dynamic_pointer_cast<const OmniEnvelopeMotionModel>(motion_model_);
 }
 
 bool Optimizer::isHolonomic() const
@@ -209,8 +209,8 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
   } while (fallback(critics_data_.fail_flag));
 
   utils::savitskyGolayFilter(control_sequence_, control_history_, settings_);
-  if (auto * d1m_model = dynamic_cast<D1MTurnFeasibleMotionModel *>(motion_model_.get())) {
-    d1m_model->applyConstraints(control_sequence_);
+  if (auto * envelope_model = dynamic_cast<OmniEnvelopeMotionModel *>(motion_model_.get())) {
+    envelope_model->applyConstraints(control_sequence_);
   }
   auto control = getControlFromSequenceAsTwist(plan.header.stamp);
 
@@ -584,22 +584,22 @@ void Optimizer::setMotionModel(const std::string & model)
     motion_model_ = std::make_shared<OmniMotionModel>();
   } else if (model == "Ackermann") {
     motion_model_ = std::make_shared<AckermannMotionModel>(parameters_handler_, name_);
-  } else if (model == "D1MTurnFeasible") {
-    auto d1m_model = std::make_shared<D1MTurnFeasibleMotionModel>(parameters_handler_, name_);
+  } else if (model == "OmniEnvelope") {
+    auto envelope_model = std::make_shared<OmniEnvelopeMotionModel>(parameters_handler_, name_);
     parameters_handler_->addDynamicParamCallback(
-      name_ + ".D1MTurnFeasible.stair_mode_enabled",
-      [weak_model = std::weak_ptr<D1MTurnFeasibleMotionModel>(d1m_model)](
+      name_ + ".OmniEnvelope.stair_mode_enabled",
+      [weak_model = std::weak_ptr<OmniEnvelopeMotionModel>(envelope_model)](
         const rclcpp::Parameter & parameter) {
         if (auto active_model = weak_model.lock()) {
           active_model->setStairMode(parameter.as_bool());
         }
       });
-    motion_model_ = std::move(d1m_model);
+    motion_model_ = std::move(envelope_model);
   } else {
     throw nav2_core::ControllerException(
             std::string(
               "Model " + model + " is not valid! Valid options are DiffDrive, Omni, "
-              "Ackermann, or D1MTurnFeasible"));
+              "Ackermann, or OmniEnvelope"));
   }
   motion_model_->initialize(settings_.constraints, settings_.model_dt);
 }

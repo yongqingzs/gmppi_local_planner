@@ -38,17 +38,17 @@ RosLockGuard g_rclcpp;
 
 using namespace mppi_local_planner;  // NOLINT
 
-class D1MTurnFeasibleTest : public ::testing::Test
+class OmniEnvelopeTest : public ::testing::Test
 {
 protected:
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_ =
-    std::make_shared<rclcpp_lifecycle::LifecycleNode>("d1m_motion_model_test");
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("omni_envelope_motion_model_test");
   ParametersHandler parameters_{node_};
 };
 
-TEST_F(D1MTurnFeasibleTest, NormalEnvelopeIsSymmetricAndInterpolatesYaw)
+TEST_F(OmniEnvelopeTest, NormalEnvelopeIsSymmetricAndInterpolatesYaw)
 {
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   EXPECT_TRUE(model.isHolonomic());
   EXPECT_FALSE(model.isStairMode());
 
@@ -84,13 +84,13 @@ TEST_F(D1MTurnFeasibleTest, NormalEnvelopeIsSymmetricAndInterpolatesYaw)
   EXPECT_FLOAT_EQ(controls.wz.back(), 0.75f);
 }
 
-TEST_F(D1MTurnFeasibleTest, ConfiguredYawTableClampsAtBothEndpoints)
+TEST_F(OmniEnvelopeTest, ConfiguredYawTableClampsAtBothEndpoints)
 {
   node_->declare_parameter(
-    "mppic.D1MTurnFeasible.yaw_forward_speed_samples", std::vector<double>{0.5, 1.5});
+    "mppic.OmniEnvelope.yaw_forward_speed_samples", std::vector<double>{0.5, 1.5});
   node_->declare_parameter(
-    "mppic.D1MTurnFeasible.yaw_rate_samples", std::vector<double>{2.0, 0.75});
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+    "mppic.OmniEnvelope.yaw_rate_samples", std::vector<double>{2.0, 0.75});
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   models::ControlSequence controls;
   controls.reset(3);
   controls.vx = {0.0f, 1.0f, 2.0f};
@@ -103,10 +103,10 @@ TEST_F(D1MTurnFeasibleTest, ConfiguredYawTableClampsAtBothEndpoints)
   EXPECT_FLOAT_EQ(controls.wz(2), 0.75f);
 }
 
-TEST_F(D1MTurnFeasibleTest, StairModeOverridesNormalEnvelopeAndCanBeToggled)
+TEST_F(OmniEnvelopeTest, StairModeOverridesNormalEnvelopeAndCanBeToggled)
 {
-  node_->declare_parameter("mppic.D1MTurnFeasible.stair_mode_enabled", true);
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  node_->declare_parameter("mppic.OmniEnvelope.stair_mode_enabled", true);
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   EXPECT_TRUE(model.isStairMode());
 
   models::ControlSequence controls;
@@ -133,9 +133,9 @@ TEST_F(D1MTurnFeasibleTest, StairModeOverridesNormalEnvelopeAndCanBeToggled)
   EXPECT_FLOAT_EQ(controls.wz(0), 1.05f);
 }
 
-TEST_F(D1MTurnFeasibleTest, PredictRespectsAsymmetricAccelerationAndSpeedCoupledLimits)
+TEST_F(OmniEnvelopeTest, PredictRespectsAsymmetricAccelerationAndSpeedCoupledLimits)
 {
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 2.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
   models::State state;
   state.reset(4, 4);
@@ -176,9 +176,9 @@ TEST_F(D1MTurnFeasibleTest, PredictRespectsAsymmetricAccelerationAndSpeedCoupled
   }
 }
 
-TEST_F(D1MTurnFeasibleTest, PredictRespectsStairEnvelopeAndAccelerationFromRest)
+TEST_F(OmniEnvelopeTest, PredictRespectsStairEnvelopeAndAccelerationFromRest)
 {
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   model.setStairMode(true);
   model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 2.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
   models::State state;
@@ -202,9 +202,9 @@ TEST_F(D1MTurnFeasibleTest, PredictRespectsStairEnvelopeAndAccelerationFromRest)
   }
 }
 
-TEST_F(D1MTurnFeasibleTest, PredictDelaysSpeedIncreaseUntilYawCanDecelerate)
+TEST_F(OmniEnvelopeTest, PredictDelaysSpeedIncreaseUntilYawCanDecelerate)
 {
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 4.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
   models::State state;
   state.reset(1, 2);
@@ -222,9 +222,9 @@ TEST_F(D1MTurnFeasibleTest, PredictDelaysSpeedIncreaseUntilYawCanDecelerate)
   EXPECT_FLOAT_EQ(state.cwz(0, 1), 1.0f);
 }
 
-TEST_F(D1MTurnFeasibleTest, PredictClampsToStairEnvelopeWhenMeasuredVelocityIsOutOfRange)
+TEST_F(OmniEnvelopeTest, PredictClampsToStairEnvelopeWhenMeasuredVelocityIsOutOfRange)
 {
-  D1MTurnFeasibleMotionModel model(&parameters_, "mppic");
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
   model.setStairMode(true);
   model.initialize({2.5f, -2.5f, 0.5f, 1.5f, 2.0f, -1.0f, 1.0f, -0.5f, 1.0f}, 0.25f);
   models::State state;
@@ -243,32 +243,32 @@ TEST_F(D1MTurnFeasibleTest, PredictClampsToStairEnvelopeWhenMeasuredVelocityIsOu
   EXPECT_FLOAT_EQ(state.wz(0, 1), 1.0f);
 }
 
-TEST_F(D1MTurnFeasibleTest, OptimizerLoadsD1MAndUpdatesStairMode)
+TEST_F(OmniEnvelopeTest, OptimizerLoadsOmniEnvelopeAndUpdatesStairMode)
 {
   struct TestOptimizer : public Optimizer
   {
     const auto & motionModel() const {return motion_model_;}
   };
 
-  node_->declare_parameter("mppic.motion_model", std::string("D1MTurnFeasible"));
+  node_->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
   node_->declare_parameter("mppic.critics", std::vector<std::string>{});
   node_->declare_parameter("controller_frequency", 20.0);
   auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
-    "d1m_costmap", "", "d1m_costmap", true);
+    "omni_envelope_costmap", "", "omni_envelope_costmap", true);
   ASSERT_EQ(
     costmap_ros->on_configure(rclcpp_lifecycle::State()),
     rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
   TestOptimizer optimizer;
   optimizer.initialize(node_, "mppic", costmap_ros, &parameters_);
 
-  auto model = std::dynamic_pointer_cast<D1MTurnFeasibleMotionModel>(optimizer.motionModel());
+  auto model = std::dynamic_pointer_cast<OmniEnvelopeMotionModel>(optimizer.motionModel());
   ASSERT_NE(model, nullptr);
   EXPECT_TRUE(model->isHolonomic());
   EXPECT_FALSE(model->isStairMode());
 
   parameters_.start();
   EXPECT_TRUE(node_->set_parameter(
-    rclcpp::Parameter("mppic.D1MTurnFeasible.stair_mode_enabled", true)).successful);
+    rclcpp::Parameter("mppic.OmniEnvelope.stair_mode_enabled", true)).successful);
   EXPECT_TRUE(model->isStairMode());
 }
 

@@ -185,7 +185,9 @@ if(BUILD_TESTING)
   ament_add_test(mppi_adapter_integration
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_mppi_adapter.py"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
-    ENV MPPI_ADAPTER_EXECUTABLE=$<TARGET_FILE:mppi_local_planner_node>
+    ENV
+      MPPI_ADAPTER_EXECUTABLE=$<TARGET_FILE:mppi_local_planner_node>
+      MPPI_ADAPTER_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/d1m_mppi.yaml
     TIMEOUT 90
   )
 endif()

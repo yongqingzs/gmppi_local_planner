@@ -60,7 +60,7 @@ namespace mppi_local_planner
  * @class mppi_local_planner::Optimizer
  * @brief Main algorithm optimizer of the MPPI Controller
  */
-class D1MTurnFeasibleMotionModel;
+class OmniEnvelopeMotionModel;
 
 class Optimizer
 {
@@ -123,7 +123,7 @@ public:
   const models::ControlSequence & getLastOptimalControlSequence() const {return last_controls_;}
   double getModelDt() const {return settings_.model_dt;}
   models::ControlConstraints getActiveConstraints() const {return settings_.constraints;}
-  std::shared_ptr<const D1MTurnFeasibleMotionModel> getTurnFeasibleModel() const;
+  std::shared_ptr<const OmniEnvelopeMotionModel> getOmniEnvelopeModel() const;
 
 
   /**

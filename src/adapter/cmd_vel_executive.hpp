@@ -16,7 +16,7 @@
 #include <utility>
 
 #include "geometry_msgs/msg/twist.hpp"
-#include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
+#include "mppi_local_planner/omni_envelope_motion_model.hpp"
 
 namespace mppi_local_planner::adapter
 {
@@ -30,7 +30,7 @@ public:
   struct Limits
   {
     models::ControlConstraints constraints;
-    std::shared_ptr<const D1MTurnFeasibleMotionModel> model;
+    std::shared_ptr<const OmniEnvelopeMotionModel> model;
     double speed_cap;
     double deadzone_x;
     double deadzone_y;

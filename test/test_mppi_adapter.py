@@ -222,7 +222,7 @@ def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_fram
     os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
     executable = os.environ['MPPI_ADAPTER_EXECUTABLE']
-    config = Path(__file__).resolve().parents[1] / 'config' / 'd1m_mppi.yaml'
+    config = Path(os.environ['MPPI_ADAPTER_CONFIG'])
     with config.open() as config_file:
         parameters = yaml.safe_load(config_file)['mppi_local_planner_node']['ros__parameters']
     time_steps = parameters['FollowPath']['time_steps']
@@ -282,7 +282,7 @@ def check_navigation_services_and_stop(adapter):
         'effective_limit_mps': 0.25,
     })
 
-    gait_parameter = 'FollowPath.D1MTurnFeasible.stair_mode_enabled'
+    gait_parameter = 'FollowPath.OmniEnvelope.stair_mode_enabled'
     for gait, expected in [(6, True), (33, False)]:
         adapter.gait.publish(Int32(data=gait))
         result = adapter.call(
@@ -363,13 +363,13 @@ def check_event_paths_require_matching_lease(adapter):
 
 
 class TestMppiAdapter(unittest.TestCase):
-    """Black-box tests for the standalone adapter and D1M profile."""
+    """Black-box tests for the standalone adapter and its configured profile."""
 
     # A 0.4 s horizon at the configured segment speed is too short to cover 0.35 m.
     short_rollout = {'FollowPath.time_steps': 8, 'FollowPath.wz_max': 0.4}
 
-    def test_cmd_smoothing_alpha_d1m_default(self):
-        """Verify the adapter exposes the D1M command smoothing coefficient."""
+    def test_configured_cmd_smoothing_alpha(self):
+        """Verify the adapter exposes the configured command smoothing coefficient."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 result = adapter.call(
@@ -378,8 +378,8 @@ class TestMppiAdapter(unittest.TestCase):
                 )
                 self.assertEqual(result.values[0].double_value, 0.5)
 
-    def test_cmd_min_effective_speed_d1m(self):
-        """Observe a low-speed command raised to the configured D1M speed floor."""
+    def test_configured_cmd_min_effective_speed(self):
+        """Observe a low-speed command raised to the configured speed floor."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 result = adapter.call(

@@ -374,7 +374,7 @@ void AdapterNode::transformRolloutToBody(
 
 void AdapterNode::updateExecutiveLimits()
 {
-  executive_.updateLimits({controller_.getActiveConstraints(), controller_.getTurnFeasibleModel(),
+  executive_.updateLimits({controller_.getActiveConstraints(), controller_.getOmniEnvelopeModel(),
     speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_});
 }
 

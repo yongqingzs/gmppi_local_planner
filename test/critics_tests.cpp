@@ -28,7 +28,7 @@
 #include "mppi_local_planner/critics/omni_constraint_critic.hpp"
 #include "mppi_local_planner/critics/cost_critic.hpp"
 #include "mppi_local_planner/critics/terrain_25d_critic.hpp"
-#include "mppi_local_planner/d1m_turn_feasible_motion_model.hpp"
+#include "mppi_local_planner/omni_envelope_motion_model.hpp"
 #include "mppi_local_planner/critics/path_align_critic.hpp"
 #include "mppi_local_planner/critics/path_angle_critic.hpp"
 #include "mppi_local_planner/critics/path_follow_critic.hpp"
@@ -784,8 +784,8 @@ TEST_F(Terrain25DCriticTest, IncreasesConfiguredClearanceWithForwardSpeedUpToCap
 
 TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardCollisions)
 {
-  node->declare_parameter("mppi.D1MTurnFeasible.stair_mode_enabled", false);
-  auto motion_model = std::make_shared<D1MTurnFeasibleMotionModel>(&param_handler, "mppi");
+  node->declare_parameter("mppi.OmniEnvelope.stair_mode_enabled", false);
+  auto motion_model = std::make_shared<OmniEnvelopeMotionModel>(&param_handler, "mppi");
   data.motion_model = motion_model;
   for (int x = -5; x <= 5; ++x) {
     setCost(x * 0.05, -0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
