@@ -20,7 +20,7 @@ constexpr auto body_frame = "horizon";
 constexpr double no_final_yaw_path_marker = 98.0;  // pathFollower position-only marker
 }  // namespace
 
-void AdapterNode::tick()
+void AdapterNode::tick(bool from_odom)
 {
   const auto time = Clock::now();
   if (!path_output_) {
@@ -157,10 +157,18 @@ void AdapterNode::tick()
     deviation_since_ = {};
   }
 
-  if (path_output_ && !suspended_ && !force_replan_tick_ &&
-    last_planned_odom_stamp_ns_ == stampNs(pose.header.stamp))
+  const auto odom_stamp = stampNs(pose.header.stamp);
+  constexpr int64_t plan_period_ns = 100'000'000;
+  const bool cmd_housekeeping = !path_output_ &&
+    (!from_odom || last_planned_odom_stamp_ns_ == odom_stamp ||
+    (last_cmd_attempt_odom_stamp_ns_ &&
+    odom_stamp - *last_cmd_attempt_odom_stamp_ns_ < plan_period_ns));
+  if (cmd_housekeeping || (path_output_ && !suspended_ && !force_replan_tick_ &&
+    last_planned_odom_stamp_ns_ == odom_stamp))
   {
-    monitorMotion(pose, route, true, time);
+    if (path_output_) {
+      monitorMotion(pose, route, true, time);
+    }
     if (state_ != RUNNING || (event_ && event_->waiting)) {
       suspend("motion_monitor");
     }
@@ -169,6 +177,9 @@ void AdapterNode::tick()
 
   if (goal_checker_.position_only && within_vertical_distance && goal_distance <= final_enter_) {
     plan.poses.back().pose.orientation = pose.pose.orientation;
+  }
+  if (!path_output_) {
+    last_cmd_attempt_odom_stamp_ns_ = odom_stamp;
   }
   runControl(pose, plan, goal, route, time, goal_distance, final_approach, clear_preview);
 }
@@ -183,7 +194,6 @@ void AdapterNode::runControl(
   }
   controller_.setPlan(plan);
   suspended_ = false;
-  Twist twist;
   Path optimal;
   Path world_path;
   bool turn_guide = false;
@@ -196,7 +206,8 @@ void AdapterNode::runControl(
   try {
     turn_guide = path_output_ && !final_approach && update_turn_guide(true);
     if (!turn_guide) {
-      twist = controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
+      const auto twist =
+        controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
       if (!path_output_ && !validTwist(twist)) {
         throw std::runtime_error("nonfinite MPPI command");
       }
@@ -229,14 +240,35 @@ void AdapterNode::runControl(
       }
       world_path = optimal;
       transformRolloutToBody(optimal, pose, goal, turn_guide);
+    } else {
+      updateExecutiveLimits();
+      const bool outside_goal = goal_distance > goal_checker_.xy ||
+        std::abs(goal.pose.position.z - pose.pose.position.z) > goal_checker_.max_vertical_distance;
+      executive_.accept(controller_.getLastOptimalControlSequence(), controller_.getModelDt(),
+        outside_goal);
+      last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
     }
   } catch (const nav2_core::InvalidPath & error) {
     turn_guide_.reset();
+    if (cmd_) {
+      stop();
+    }
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
     monitorMotion(pose, route, false, time);
-    stop();
+    if (path_output_) {
+      stop();
+    }
     return;
   } catch (const std::exception & error) {
+    if (cmd_) {
+      executive_.fail();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
+      monitorMotion(pose, route, false, time);
+      if (state_ != RUNNING || (event_ && event_->waiting)) {
+        suspend("motion_monitor");
+      }
+      return;
+    }
     turn_guide_.resetExitCount();
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s", error.what());
     if (path_output_ && !final_approach) {
@@ -269,9 +301,6 @@ void AdapterNode::runControl(
     path_post_processor_.recordValid(std::move(world_path), turn_guide);
     last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
     force_replan_tick_ = false;
-  }
-  if (cmd_) {
-    publishCommand(twist, goal_distance);
   }
 }
 
@@ -343,43 +372,10 @@ void AdapterNode::transformRolloutToBody(
   }
 }
 
-void AdapterNode::publishCommand(Twist twist, double goal_distance)
+void AdapterNode::updateExecutiveLimits()
 {
-  if (has_smoothed_cmd_) {
-    const double previous_weight = 1.0 - cmd_smoothing_alpha_;
-    twist.linear.x = cmd_smoothing_alpha_ * twist.linear.x +
-      previous_weight * smoothed_cmd_.linear.x;
-    twist.linear.y = cmd_smoothing_alpha_ * twist.linear.y +
-      previous_weight * smoothed_cmd_.linear.y;
-    twist.angular.z = cmd_smoothing_alpha_ * twist.angular.z +
-      previous_weight * smoothed_cmd_.angular.z;
-  }
-  smoothed_cmd_ = twist;
-  has_smoothed_cmd_ = true;
-  const double speed = std::hypot(twist.linear.x, twist.linear.y);
-  const double cap = speedCap();
-  if (speed > cap) {
-    twist.linear.x *= cap / speed;
-    twist.linear.y *= cap / speed;
-  }
-  if (std::abs(twist.linear.x) < deadzone_x_) {
-    twist.linear.x = 0.0;
-  }
-  if (std::abs(twist.linear.y) < deadzone_y_) {
-    twist.linear.y = 0.0;
-  }
-  if (cmd_min_effective_speed_ > 0.0 && cmd_min_effective_speed_ <= cap &&
-    goal_distance > goal_checker_.xy && std::abs(twist.angular.z) < 0.25 &&
-    std::abs(twist.linear.x) >= deadzone_x_)
-  {
-    const double v_norm = std::hypot(twist.linear.x, twist.linear.y);
-    if (v_norm > 1e-4 && v_norm < cmd_min_effective_speed_) {
-      const double scale = cmd_min_effective_speed_ / v_norm;
-      twist.linear.x *= scale;
-      twist.linear.y *= scale;
-    }
-  }
-  cmd_->publish(twist);
+  executive_.updateLimits({controller_.getActiveConstraints(), controller_.getTurnFeasibleModel(),
+    speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_});
 }
 
 void AdapterNode::stop()
@@ -391,8 +387,7 @@ void AdapterNode::stop()
   last_planned_odom_stamp_ns_.reset();
   force_replan_tick_ = true;
   if (cmd_) {
-    has_smoothed_cmd_ = false;
-    cmd_->publish(Twist{});
+    executive_.stop([this](const Twist & twist) {cmd_->publish(twist);});
   }
   Path path;
   path.header.frame_id = path_output_ ? body_frame : frame_;
@@ -402,6 +397,12 @@ void AdapterNode::stop()
 
 void AdapterNode::suspend(const char * reason)
 {
+  if (cmd_ && suspended_) {
+    return;  // The executive was cleared by the first suspension.
+  }
+  if (cmd_) {
+    stop();
+  }
   if (!suspended_) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 1000,
@@ -412,7 +413,9 @@ void AdapterNode::suspend(const char * reason)
   monitor_ = {};
   deviation_since_ = blockage_since_ = {};
   trackObstacle({}, "interrupted");
-  stop();
+  if (path_output_) {
+    stop();
+  }
 }
 
 }  // namespace mppi_local_planner::adapter

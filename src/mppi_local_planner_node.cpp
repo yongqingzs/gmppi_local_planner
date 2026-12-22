@@ -9,6 +9,7 @@
 
 #include "adapter/adapter_node.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
+#include "nav2_util/node_thread.hpp"
 
 namespace
 {
@@ -32,9 +33,16 @@ int main(int argc, char ** argv)
     node->start();
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node->get_node_base_interface());
+    std::unique_ptr<nav2_util::NodeThread> executive_thread;
+    if (const auto group = node->executiveGroup()) {
+      const auto executive_executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+      executive_executor->add_callback_group(group, node->get_node_base_interface());
+      executive_thread = std::make_unique<nav2_util::NodeThread>(executive_executor);
+    }
     while (rclcpp::ok() && !shutdown_requested.load(std::memory_order_relaxed)) {
       executor.spin_once(std::chrono::milliseconds(50));
     }
+    executive_thread.reset();
     // Finish any control callback before Nav2 deactivates and releases the costmap.
     if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
       node->deactivate();

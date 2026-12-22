@@ -237,7 +237,10 @@ void AdapterNode::monitorMotion(
   motion_block_->publish(status);
   if (!event_) {
     publishReplan("blocked");
-    finishMotion();
+    if (!path_output_) {
+      RCLCPP_WARN(get_logger(), "Direct command motion blocked (%s)", reason);
+    }
+    finishMotion(path_output_ ? "motion_finished" : "motion_blocked");
     return;
   }
 

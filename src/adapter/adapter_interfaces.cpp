@@ -105,6 +105,9 @@ AdapterNode::AdapterNode()
     throw std::invalid_argument("output_mode must be cmd_vel or path");
   }
   path_output_ = output_mode == "path";
+  if (!path_output_) {
+    executive_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  }
   frequency_ = positive("controller_frequency", 20.0);
   odom_timeout_ = positive("odom_timeout", 0.5);
   terrain_timeout_ = positive("terrain_timeout", 0.4);
@@ -118,8 +121,7 @@ AdapterNode::AdapterNode()
       "/intent_safety_guard/stop_request");
   deadzone_x_ = positive("cmd_deadzone_x", 0.05, true);
   deadzone_y_ = positive("cmd_deadzone_y", 0.05, true);
-  cmd_smoothing_alpha_ = positive("cmd_smoothing_alpha", 0.5);
-  if (cmd_smoothing_alpha_ > 1.0) {
+  if (positive("cmd_smoothing_alpha", 0.5) > 1.0) {
     throw std::invalid_argument("invalid parameter cmd_smoothing_alpha");
   }
   cmd_min_effective_speed_ = positive("cmd_min_effective_speed", 0.0, true, true);
@@ -254,11 +256,11 @@ void AdapterNode::observeOdometry(nav_msgs::msg::Odometry::ConstSharedPtr messag
     odom_stamp_ = stamp;
     odom_ = std::move(message);
     odom_received_ = Clock::now();
-    if (active_ && path_output_ && state_ == RUNNING && owns_motion_ && handoffs_.empty() &&
-      !pending_gait_ && elapsed(odom_received_, last_odom_triggered_tick_) >= 0.75 / frequency_)
+    if (active_ && state_ == RUNNING && owns_motion_ && handoffs_.empty() && !pending_gait_ &&
+      (!path_output_ || elapsed(odom_received_, last_odom_triggered_tick_) >= 0.75 / frequency_))
     {
       last_odom_triggered_tick_ = odom_received_;
-      tick();
+      tick(true);
     }
   }
 }

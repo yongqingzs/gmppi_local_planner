@@ -162,6 +162,7 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
   state_.reset(settings_.batch_size, settings_.time_steps);
   control_sequence_.reset(settings_.time_steps);
   last_trajectory_.resize({0u, 3u});
+  last_controls_.reset(0);
   control_history_[0] = {0.0f, 0.0f, 0.0f};
   control_history_[1] = {0.0f, 0.0f, 0.0f};
   control_history_[2] = {0.0f, 0.0f, 0.0f};
@@ -182,6 +183,11 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
   motion_model_->initialize(settings_.constraints, settings_.model_dt);
 
   RCLCPP_DEBUG(logger_, "Optimizer reset");
+}
+
+std::shared_ptr<const D1MTurnFeasibleMotionModel> Optimizer::getTurnFeasibleModel() const
+{
+  return std::dynamic_pointer_cast<const D1MTurnFeasibleMotionModel>(motion_model_);
 }
 
 bool Optimizer::isHolonomic() const
@@ -210,6 +216,7 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
 
   last_command_vel_ = control.twist;
   last_trajectory_ = getOptimizedTrajectory();
+  last_controls_ = control_sequence_;
 
   if (settings_.shift_control_sequence) {
     shiftControlSequence();

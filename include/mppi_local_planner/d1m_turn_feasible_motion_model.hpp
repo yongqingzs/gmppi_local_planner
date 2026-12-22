@@ -93,6 +93,29 @@ public:
     }
   }
 
+  // Apply the same D1M envelope to a controller step anchored at its last command.
+  models::Control projectCommand(
+    models::Control target, models::Control previous, const models::ControlConstraints & limits,
+    float dt) const
+  {
+    const auto forward = accelerationRange(previous.vx, dt * limits.ax_min, dt * limits.ax_max);
+    const auto lateral = accelerationRange(previous.vy, dt * limits.ay_min, dt * limits.ay_max);
+    const float yaw_delta = dt * limits.az_max;
+    return projectStep(target, previous.vx, forward, lateral,
+      {previous.wz - yaw_delta, previous.wz + yaw_delta}, isStairMode());
+  }
+
+  models::Control clampCommand(models::Control command) const
+  {
+    const bool stairs = isStairMode();
+    if (stairs) {
+      command.vx = clampMagnitude(command.vx, stair_max_forward_speed_);
+    }
+    command.vy = clampMagnitude(command.vy, lateralLimit(command.vx, stairs));
+    command.wz = clampMagnitude(command.wz, stairs ? stair_max_yaw_rate_ : yawLimit(command.vx));
+    return command;
+  }
+
   void predict(models::State & state) override
   {
     const auto steps = state.vx.shape(1);
@@ -116,43 +139,12 @@ public:
         const auto lateral = accelerationRange(vy, min_delta_vy, max_delta_vy);
         const VelocityRange yaw{wz - max_delta_wz, wz + max_delta_wz};
 
-        const float previous_vx = vx;
-        vx = forward.clamp(state.cvx(i, j));
-        if (stair_mode) {
-          vx = clampMagnitude(vx, stair_max_forward_speed_);
-        }
-        const float target_lateral_limit = lateralLimit(vx, stair_mode);
-        const float target_yaw_limit = stair_mode ? stair_max_yaw_rate_ : yawLimit(vx);
-        float lateral_limit = target_lateral_limit;
-        float yaw_limit = target_yaw_limit;
-
-        if (!stair_mode &&
-          (std::abs(lateral.clamp(0.0f)) > lateral_limit || std::abs(yaw.clamp(0.0f)) > yaw_limit))
-        {
-          // Choose a reachable forward speed when the requested speed would tighten the envelope
-          // faster than the lateral or yaw velocity can change.
-          auto feasible_forward = forward;
-          if (lateral.clamp(0.0f) != 0.0f &&
-            forward.min <= lateral_zero_above_speed_ && forward.max >= -lateral_zero_above_speed_)
-          {
-            feasible_forward.min = std::max(forward.min, -lateral_zero_above_speed_);
-            feasible_forward.max = std::min(forward.max, lateral_zero_above_speed_);
-          }
-          vx = feasible_forward.clamp(vx);
-          yaw_limit = yawLimit(vx);
-          if (std::abs(yaw.clamp(0.0f)) > yaw_limit) {
-            vx = findForwardSpeedForYaw(feasible_forward, previous_vx, std::abs(yaw.clamp(0.0f)));
-            yaw_limit = yawLimit(vx);
-          }
-          lateral_limit = lateralLimit(vx, false);
-        }
-
-        // Move toward the requested speed's envelope while respecting the actual speed's envelope.
-        // If measured velocity or a mode change makes the bands disjoint, the hard envelope wins.
-        vy = clampMagnitude(
-          lateral.clamp(clampMagnitude(state.cvy(i, j), target_lateral_limit)), lateral_limit);
-        wz = clampMagnitude(
-          yaw.clamp(clampMagnitude(state.cwz(i, j), target_yaw_limit)), yaw_limit);
+        const auto result = projectStep(
+          {state.cvx(i, j), state.cvy(i, j), state.cwz(i, j)}, vx,
+          forward, lateral, yaw, stair_mode);
+        vx = result.vx;
+        vy = result.vy;
+        wz = result.wz;
 
         state.cvx(i, j) = vx;
         state.cvy(i, j) = vy;
@@ -186,6 +178,50 @@ private:
   static float clampMagnitude(float value, float limit)
   {
     return std::clamp(value, -limit, limit);
+  }
+
+  models::Control projectStep(
+    models::Control target, float previous_vx, VelocityRange forward, VelocityRange lateral,
+    VelocityRange yaw, bool stair_mode) const
+  {
+    float vx = forward.clamp(target.vx);
+    if (stair_mode) {
+      vx = clampMagnitude(vx, stair_max_forward_speed_);
+    }
+    const float target_lateral_limit = lateralLimit(vx, stair_mode);
+    const float target_yaw_limit = stair_mode ? stair_max_yaw_rate_ : yawLimit(vx);
+    float lateral_limit = target_lateral_limit;
+    float yaw_limit = target_yaw_limit;
+
+    if (!stair_mode &&
+      (std::abs(lateral.clamp(0.0f)) > lateral_limit || std::abs(yaw.clamp(0.0f)) > yaw_limit))
+    {
+      // Choose a reachable forward speed when the requested speed would tighten the envelope
+      // faster than the lateral or yaw velocity can change.
+      auto feasible_forward = forward;
+      if (lateral.clamp(0.0f) != 0.0f &&
+        forward.min <= lateral_zero_above_speed_ && forward.max >= -lateral_zero_above_speed_)
+      {
+        feasible_forward.min = std::max(forward.min, -lateral_zero_above_speed_);
+        feasible_forward.max = std::min(forward.max, lateral_zero_above_speed_);
+      }
+      vx = feasible_forward.clamp(vx);
+      yaw_limit = yawLimit(vx);
+      if (std::abs(yaw.clamp(0.0f)) > yaw_limit) {
+        vx = findForwardSpeedForYaw(feasible_forward, previous_vx, std::abs(yaw.clamp(0.0f)));
+        yaw_limit = yawLimit(vx);
+      }
+      lateral_limit = lateralLimit(vx, false);
+    }
+
+    // Move toward the requested speed's envelope while respecting the actual speed's envelope.
+    // If measured velocity or a mode change makes the bands disjoint, the hard envelope wins.
+    const float vy = clampMagnitude(
+      lateral.clamp(clampMagnitude(target.vy, target_lateral_limit)), lateral_limit);
+    const float wz = clampMagnitude(
+      yaw.clamp(clampMagnitude(target.wz, target_yaw_limit)), yaw_limit);
+
+    return {vx, vy, wz};
   }
 
   float lateralLimit(float vx, bool stair_mode) const

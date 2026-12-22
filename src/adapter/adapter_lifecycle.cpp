@@ -62,6 +62,7 @@ AdapterNode::CallbackReturn AdapterNode::on_activate(const rclcpp_lifecycle::Sta
   controller_.activate();
   LifecycleNode::on_activate(state);
   active_ = true;
+  last_cmd_attempt_odom_stamp_ns_.reset();
   publishState();
   publishPolicy("");
   applySpeedLimit("");
@@ -69,6 +70,11 @@ AdapterNode::CallbackReturn AdapterNode::on_activate(const rclcpp_lifecycle::Sta
     observeGait(*gait_);
   }
   stop();
+  if (executive_group_) {
+    executive_timer_ = create_wall_timer(CmdVelExecutive::period, [this, publisher = cmd_]() {
+        executive_.tick([&](const Twist & twist) {publisher->publish(twist);});
+    }, executive_group_);
+  }
   control_ = create_wall_timer(std::chrono::duration<double>(1.0 / frequency_), [this]() {
         tick();
   });
@@ -79,6 +85,10 @@ AdapterNode::CallbackReturn AdapterNode::on_deactivate(const rclcpp_lifecycle::S
 {
   control_->cancel();
   stop();
+  if (executive_timer_) {
+    executive_timer_->cancel();
+    executive_.stop([this](const Twist & twist) {cmd_->publish(twist);}, true);
+  }
   active_ = false;
   controller_.deactivate();
   costmap_->deactivate();
@@ -296,9 +306,9 @@ void AdapterNode::completeHandoffs(Clock::time_point time)
   restore_started_ = {};
 }
 
-void AdapterNode::finishMotion()
+void AdapterNode::finishMotion(const char * reason)
 {
-  suspend("motion_finished");
+  suspend(reason);
   state_ = FINISHED;
   publishState();
   plan_ = Path{};

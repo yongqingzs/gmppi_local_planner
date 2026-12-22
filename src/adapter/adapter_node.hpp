@@ -24,6 +24,7 @@
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "cmd_vel_executive.hpp"
 #include "path_post_processor.hpp"
 #include "rcl_interfaces/srv/set_parameters.hpp"
 #include "rcl_interfaces/srv/set_parameters_atomically.hpp"
@@ -68,6 +69,7 @@ public:
   ~AdapterNode() override;
 
   void start();
+  rclcpp::CallbackGroup::SharedPtr executiveGroup() const {return executive_group_;}
 
 private:
   using Configure = inspection_interfaces::srv::LocalPlannerConfigure;
@@ -119,7 +121,7 @@ private:
     rclcpp::Service<Task>::SharedPtr service, std::shared_ptr<rmw_request_id_t> header,
     const Task::Request & request, bool restore);
   void completeHandoffs(Clock::time_point time);
-  void finishMotion();
+  void finishMotion(const char * reason = "motion_finished");
   void abortNavigation();
   void publishState();
   void publishGoal(const Pose & goal, bool final_approach);
@@ -167,7 +169,7 @@ private:
     const Pose & pose, const RouteObservation & route, bool has_control, Clock::time_point time);
   static void field(Status & status, const std::string & key, const std::string & value);
 
-  void tick();
+  void tick(bool from_odom = false);
   void runControl(
     const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
     Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
@@ -175,7 +177,7 @@ private:
   void transformRolloutToBody(
     Path & path, const Pose & robot, const Pose & goal, bool turn_guide);
   void publishLocalPath(Path & path, bool clear_preview);
-  void publishCommand(Twist twist, double goal_distance);
+  void updateExecutiveLimits();
   void stop();
   void suspend(const char * reason = nullptr);
 
@@ -185,14 +187,15 @@ private:
   std::unique_ptr<nav2_util::NodeThread> costmap_thread_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
   std::shared_ptr<TerrainLocalCostmapLayer> terrain_layer_;
-  rclcpp::TimerBase::SharedPtr control_;
+  rclcpp::TimerBase::SharedPtr control_, executive_timer_;
+  rclcpp::CallbackGroup::SharedPtr executive_group_;
+  CmdVelExecutive executive_;
 
   double frequency_, odom_timeout_, terrain_timeout_, plan_timeout_, health_timeout_,
     guard_timeout_;
-  double deadzone_x_, deadzone_y_, cmd_smoothing_alpha_;
+  double deadzone_x_, deadzone_y_;
   double cmd_min_effective_speed_;
-  Twist smoothed_cmd_;
-  bool has_smoothed_cmd_{false};
+  std::optional<int64_t> last_cmd_attempt_odom_stamp_ns_;
   double stop_range_, stop_clearance_, stop_clear_time_, stop_abort_timeout_;
   double final_enter_, final_exit_, gait_cooldown_, gait_timeout_;
   double footprint_radius_{0.0}, speed_limit_{0.0};

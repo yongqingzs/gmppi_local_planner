@@ -60,6 +60,8 @@ namespace mppi_local_planner
  * @class mppi_local_planner::Optimizer
  * @brief Main algorithm optimizer of the MPPI Controller
  */
+class D1MTurnFeasibleMotionModel;
+
 class Optimizer
 {
 public:
@@ -118,6 +120,10 @@ public:
 
   // The rollout used for the last command, before shifting the warm start.
   const xt::xtensor<float, 2> & getLastOptimalTrajectory() const {return last_trajectory_;}
+  const models::ControlSequence & getLastOptimalControlSequence() const {return last_controls_;}
+  double getModelDt() const {return settings_.model_dt;}
+  models::ControlConstraints getActiveConstraints() const {return settings_.constraints;}
+  std::shared_ptr<const D1MTurnFeasibleMotionModel> getTurnFeasibleModel() const;
 
 
   /**
@@ -269,6 +275,7 @@ protected:
   models::ControlSequence control_sequence_;
   std::array<mppi_local_planner::models::Control, 4> control_history_;
   xt::xtensor<float, 2> last_trajectory_;
+  models::ControlSequence last_controls_;
   models::Trajectories generated_trajectories_;
   models::Path path_;
   geometry_msgs::msg::Pose goal_;

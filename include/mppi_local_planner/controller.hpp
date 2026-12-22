@@ -104,6 +104,19 @@ public:
     return optimizer_.getLastOptimalTrajectory();
   }
 
+  const models::ControlSequence & getLastOptimalControlSequence() const
+  {
+    return optimizer_.getLastOptimalControlSequence();
+  }
+
+  double getModelDt() const {return optimizer_.getModelDt();}
+  models::ControlConstraints getActiveConstraints() const {return optimizer_.getActiveConstraints();}
+
+  std::shared_ptr<const D1MTurnFeasibleMotionModel> getTurnFeasibleModel() const
+  {
+    return optimizer_.getTurnFeasibleModel();
+  }
+
 protected:
   /**
     * @brief Visualize trajectories

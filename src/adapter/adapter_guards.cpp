@@ -62,6 +62,9 @@ void AdapterNode::applySpeedLimit(const std::string & id)
   speed_command_id_ = id;
   const auto base_limit = get_parameter("FollowPath.vx_max").as_double();
   controller_.setSpeedLimit(speed_limit_ > 0.0 ? std::min(speed_limit_, base_limit) : 0.0, false);
+  if (cmd_) {
+    updateExecutiveLimits();
+  }
   if (speed_state_) {
     speed_state_->publish(std_msgs::msg::String().set__data(
       Json{{"schema_version", 1}, {"command_id", id}, {"speed_limit_mps", speed_limit_},
