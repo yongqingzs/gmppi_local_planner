@@ -1,9 +1,9 @@
 # mppi_local_planner
 
-A ROS 2 Jazzy Nav2 controller based on Nav2's Model Predictive Path Integral
-(MPPI) controller. It samples and scores candidate trajectories using xtensor
-and xsimd. The controller and its critics use their own plugin registrations,
-so the package can be installed alongside the system Nav2 MPPI controller.
+A ROS 2 Jazzy Model Predictive Path Integral (MPPI) local planner and Nav2
+controller. It samples and scores candidate trajectories using xtensor and xsimd.
+The controller and its critics use their own plugin registrations, so the
+package can be installed alongside the system Nav2 MPPI controller.
 
 Set the controller's `plugin` parameter to
 `mppi_local_planner::MPPIController` in your Nav2 controller server configuration.
