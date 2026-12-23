@@ -50,6 +50,7 @@ private:
   double enter_speed_, exit_speed_, blockage_distance_;
   double gate_reset_time_, gate_reset_distance_, gate_reset_angle_;
   float weight_, lookahead_distance_, path_align_weight_, goal_approach_distance_;
+  float route_heading_weight_, route_heading_deadband_;
   float goal_angle_weight_, backward_penalty_, vx_max_;
   double max_vertical_distance_;
   int trajectory_point_step_;

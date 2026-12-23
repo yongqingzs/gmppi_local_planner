@@ -103,6 +103,9 @@ mppi_local_planner_node:
         # Non-positive lookahead uses the forward rollout distance.
         lookahead_distance: -1.0
         path_align_weight: 0.25
+        # Free angular cone before penalizing heading error toward the route target.
+        route_heading_weight: 0.50
+        route_heading_deadband: 1.04719755
         goal_approach_distance: 1.4
         goal_angle_weight: 0.25
         backward_penalty: 1.5

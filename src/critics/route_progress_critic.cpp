@@ -260,6 +260,8 @@ void RouteProgressCritic::initialize()
   float lookahead_distance;
   getParam(lookahead_distance, "lookahead_distance", 5.5f, ParameterType::Static);
   getParam(path_align_weight_, "path_align_weight", 0.35f);
+  getParam(route_heading_weight_, "route_heading_weight", 0.0f);
+  getParam(route_heading_deadband_, "route_heading_deadband", 0.78539816f);
   getParam(goal_approach_distance_, "goal_approach_distance", 1.4f);
   getParam(goal_angle_weight_, "goal_angle_weight", 0.25f);
   getParam(backward_penalty_, "backward_penalty", 1.5f);
@@ -399,10 +401,25 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
     segments.push_back({path.x(target_idx), path.y(target_idx), 0.0f, 0.0f, 0.0f});
   }
 
-  return scoreReference(
-    data, segments, path.x(target_idx), path.y(target_idx),
+  const float target_x = path.x(target_idx);
+  const float target_y = path.y(target_idx);
+  auto cost = scoreReference(
+    data, segments, target_x, target_y,
     std::max(lookahead_distance_, 0.5f), trajectory_point_step_,
     backward_penalty_, vx_max_, path_align_weight_);
+  if (route_heading_weight_ > 0.0f) {
+    const auto & traj = data.trajectories;
+    const auto dx = target_x - xt::view(traj.x, xt::all(), -1);
+    const auto dy = target_y - xt::view(traj.y, xt::all(), -1);
+    const auto terminal_yaw = xt::view(traj.yaws, xt::all(), -1);
+    const auto target_yaw = xt::atan2(dy, dx);
+    const auto heading_error = xt::abs(utils::shortest_angular_distance(terminal_yaw, target_yaw));
+    const float deadband = std::clamp(route_heading_deadband_, 0.0f, M_PIF - 0.1f);
+    const auto excess = xt::maximum(heading_error - deadband, 0.0f);
+    cost += xt::where(
+      xt::hypot(dx, dy) > 0.1f, excess * (route_heading_weight_ / (M_PIF - deadband)), 0.0f);
+  }
+  return cost;
 }
 
 xt::xtensor<float, 1> RouteProgressCritic::scoreDetour(CriticData & data) const
