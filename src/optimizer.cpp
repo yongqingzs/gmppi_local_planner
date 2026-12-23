@@ -268,6 +268,8 @@ void Optimizer::prepare(
 {
   state_.pose = robot_pose;
   state_.speed = settings_.open_loop ? last_command_vel_ : robot_speed;
+  ++critics_data_.solve_sequence;
+  critics_data_.measured_planar_speed = std::hypot(robot_speed.linear.x, robot_speed.linear.y);
   path_ = utils::toTensor(plan);
   costs_.fill(0.0f);
   goal_ = goal;

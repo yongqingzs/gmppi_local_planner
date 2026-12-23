@@ -1409,6 +1409,151 @@ TEST_F(RouteProgressCriticTest, PenalizesMeanBackwardVelocityUsingParentLimit)
   EXPECT_NEAR(costs(1) - costs(0), 10.0f * 1.5f * 0.2f / 2.0f, 1e-5f);
 }
 
+class RouteProgressGateTest : public RouteProgressCriticTest
+{
+protected:
+  void SetUp() override
+  {
+    RouteProgressCriticTest::SetUp();
+    rclcpp_lifecycle::State lstate;
+    costmap_ros->on_configure(lstate);
+    auto * layered = costmap_ros->getLayeredCostmap();
+    layered->setFootprint(nav2_costmap_2d::makeFootprintFromRadius(0.24));
+    layered->getCostmap()->resizeMap(220, 100, 0.05, -1.0, -2.5);
+    state.pose.pose.orientation.w = 1.0;
+    data.furthest_reached_path_point = 0;
+    trajectories.x = {{0.0f, 0.15f, 0.30f, 0.45f, 0.60f},
+      {0.0f, 0.15f, 0.30f, 0.45f, 0.60f}};
+    trajectories.y = {{0.0f, -0.12f, -0.24f, -0.36f, -0.48f},
+      {0.0f, 0.12f, 0.24f, 0.36f, 0.48f}};
+    markObstacle(0.75);
+  }
+
+  void markObstacle(double front, bool full_width = false)
+  {
+    auto * map = costmap_ros->getLayeredCostmap()->getCostmap();
+    for (unsigned int x = 0; x < map->getSizeInCellsX(); ++x) {
+      for (unsigned int y = 0; y < map->getSizeInCellsY(); ++y) {
+        double px, py;
+        map->mapToWorld(x, y, px, py);
+        const bool blocked = (px > front && px < front + 0.30 &&
+          (full_width || std::abs(py) < 0.2)) || py > 0.45;
+        map->setCost(x, y, blocked ? nav2_costmap_2d::LETHAL_OBSTACLE : 0);
+      }
+    }
+  }
+
+  void nextSolve(double vx, double vy = 0.0)
+  {
+    state.speed.linear.x = vx;
+    state.speed.linear.y = vy;
+    state.pose.header.stamp.nanosec += 50000000;
+    ++data.solve_sequence;
+    data.iteration = 0;
+    costs.fill(0.0f);
+    critic.score(data);
+  }
+
+  void expectBaselineScore() const
+  {
+    const float expected = 10.0f * (
+      std::hypot(0.60f - 6.0f, 0.48f) / 5.5f + 0.35f * 0.48f / 2.0f);
+    EXPECT_EQ(costs(0), expected);
+    EXPECT_EQ(costs(1), expected);
+  }
+};
+
+TEST_F(RouteProgressGateTest, ActivatesFromRestForAnObstacleBetweenWaypoints)
+{
+  nextSolve(0.0);
+  EXPECT_LT(costs(0), costs(1));
+}
+
+TEST_F(RouteProgressGateTest, HighSpeedUsesExactBaselineScore)
+{
+  nextSolve(0.6, 0.8);
+  expectBaselineScore();
+
+  // Open-loop rollouts can start at a speed different from the measured one.
+  data.measured_planar_speed = 1.0;
+  nextSolve(0.0);
+  expectBaselineScore();
+}
+
+TEST_F(RouteProgressGateTest, HysteresisPreservesEitherStateAndReleasesAtExitSpeed)
+{
+  nextSolve(0.5);
+  expectBaselineScore();
+  nextSolve(0.35);
+  EXPECT_LT(costs(0), costs(1));
+  nextSolve(0.5);
+  EXPECT_LT(costs(0), costs(1));
+  nextSolve(0.65);
+  expectBaselineScore();
+  nextSolve(0.5);
+  expectBaselineScore();
+}
+
+TEST_F(RouteProgressGateTest, RequiresNearbyHardBlockageAndAClearDetour)
+{
+  nextSolve(0.0);
+  ASSERT_LT(costs(0), costs(1));
+  markObstacle(2.25);
+  nextSolve(0.5);
+  expectBaselineScore();
+  nextSolve(0.0);
+  expectBaselineScore();
+  markObstacle(0.75, true);
+  nextSolve(0.0);
+  expectBaselineScore();
+}
+
+TEST_F(RouteProgressGateTest, IgnoresBlockageBehindTheRobotOnThePrunedPath)
+{
+  state.pose.pose.position.x = 1.5;
+  nextSolve(0.0);
+  expectBaselineScore();
+}
+
+TEST_F(RouteProgressGateTest, ReusesFirstIterationOnlyWithinTheSameSolve)
+{
+  nextSolve(0.0);
+  ASSERT_LT(costs(0), costs(1));
+  const auto active_costs = costs;
+  markObstacle(0.75, true);
+  costs.fill(0.0f);
+  data.iteration = 1;
+  critic.score(data);
+  EXPECT_EQ(costs(0), active_costs(0));
+  EXPECT_EQ(costs(1), active_costs(1));
+
+  costs.fill(0.0f);
+  ++data.solve_sequence;
+  critic.score(data);
+  expectBaselineScore();
+  nextSolve(0.0);
+  expectBaselineScore();
+}
+
+TEST_F(RouteProgressGateTest, ClearsHysteresisAfterSkippedFramesOrPoseJumps)
+{
+  nextSolve(0.0);
+  ASSERT_LT(costs(0), costs(1));
+  ++data.solve_sequence;
+  nextSolve(0.5);
+  expectBaselineScore();
+  nextSolve(0.0);
+  ASSERT_LT(costs(0), costs(1));
+  state.pose.header.stamp.nanosec += 150000000;
+  nextSolve(0.5);
+  expectBaselineScore();
+  nextSolve(0.0);
+  ASSERT_LT(costs(0), costs(1));
+  state.pose.pose.position.z = 1.0;
+  nextSolve(0.5);
+  expectBaselineScore();
+}
+
 TEST_F(RouteProgressCriticTest, PrefersConvergingToGoalPositionAndYaw)
 {
   state.pose.pose.position.x = 8.8;

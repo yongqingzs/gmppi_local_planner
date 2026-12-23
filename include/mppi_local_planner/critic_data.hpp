@@ -60,6 +60,9 @@ struct CriticData
   std::optional<std::vector<bool>> path_pts_valid;
   std::optional<size_t> furthest_reached_path_point;
   size_t iteration{0};
+  // Advanced once per control request, including requests in which a critic is skipped.
+  size_t solve_sequence{0};
+  std::optional<double> measured_planar_speed{std::nullopt};
 };
 
 }  // namespace mppi_local_planner
