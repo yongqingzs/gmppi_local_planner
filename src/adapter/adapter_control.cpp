@@ -10,6 +10,7 @@
 #include "adapter_node.hpp"
 #include "mppi_local_planner/terrain_local_costmap_layer.hpp"
 #include "nav2_core/controller_exceptions.hpp"
+#include "nav2_costmap_2d/footprint_collision_checker.hpp"
 
 namespace mppi_local_planner::adapter
 {
@@ -18,15 +19,63 @@ namespace
 {
 constexpr auto body_frame = "horizon";
 constexpr double no_final_yaw_path_marker = 98.0;  // pathFollower position-only marker
+
+// Project onto the segments adjacent to the closest waypoint retained by trimPlan.
+double pathHeadingError(
+  const nav_msgs::msg::Path & plan, std::size_t closest,
+  const geometry_msgs::msg::Point & robot, double yaw)
+{
+  constexpr double lookahead = 1.0;
+  auto start = plan.poses[closest].pose.position;
+  auto next = closest + 1;
+  double nearest = distance(robot, start);
+  for (auto i = std::max(closest, std::size_t{1}); i <= closest + 1 && i < plan.poses.size(); ++i) {
+    const auto & a = plan.poses[i - 1].pose.position;
+    const auto & b = plan.poses[i].pose.position;
+    const double length = distance(a, b);
+    if (length <= 1e-6) {
+      continue;
+    }
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double t = std::clamp(
+      ((robot.x - a.x) * dx + (robot.y - a.y) * dy) / (length * length), 0.0, 1.0);
+    auto point = a;
+    point.x += t * dx;
+    point.y += t * dy;
+    const double gap = distance(robot, point);
+    if (gap < nearest) {
+      nearest = gap;
+      start = point;
+      next = i;
+    }
+  }
+
+  // Use the route direction so an obstacle detour off the centreline does not
+  // pull the robot back toward the projection point.
+  const auto anchor = start;
+  double remaining = lookahead;
+  for (; next < plan.poses.size(); ++next) {
+    const auto & point = plan.poses[next].pose.position;
+    const double length = distance(start, point);
+    if (length >= remaining) {
+      start.x += (point.x - start.x) * remaining / length;
+      start.y += (point.y - start.y) * remaining / length;
+      break;
+    }
+    remaining -= length;
+    start = point;
+  }
+  // Past the end of the route, use the bearing back to the endpoint.
+  const auto & origin = distance(anchor, start) > 1e-6 ? anchor : robot;
+  return distance(origin, start) > 1e-6 ?
+         yawError(std::atan2(start.y - origin.y, start.x - origin.x), yaw) : 0.0;
+}
+
 }  // namespace
 
 void AdapterNode::tick(bool from_odom)
 {
   const auto time = Clock::now();
-  if (!path_output_) {
-    pollGait(time);
-  }
-  completeHandoffs(time);
   if (abort_pending_) {
     abortNavigation();
   }
@@ -68,7 +117,7 @@ void AdapterNode::tick(bool from_odom)
     suspend("plan_transform");
     return;
   }
-  trimPlan(pose, plan);
+  const auto closest = trimPlan(pose, plan);
   Pose goal = plan.poses.back();
   const auto & policy = follower_policy_ ? follower_policy_ : planner_policy_;
   const bool has_terminal_pose = policy && !policy->terminal_pose.header.frame_id.empty();
@@ -105,15 +154,11 @@ void AdapterNode::tick(bool from_odom)
     }
   }
   const double final_approach_distance = path_output_ ?
-    std::max(final_enter_, goal_checker_.xy) : final_enter_;
+    std::max(final_approach_distance_, goal_checker_.xy) : final_approach_distance_;
   const bool final_approach = within_vertical_distance && goal_distance <= final_approach_distance;
   publishGoal(follower_goal, final_approach);
   if (goal_checker_.isGoalReached(pose.pose, goal.pose, odom_->twist.twist)) {
     finishMotion();
-    return;
-  }
-  if (!path_output_ && gaitHold(goal_distance)) {
-    suspend("gait_hold");
     return;
   }
 
@@ -158,10 +203,10 @@ void AdapterNode::tick(bool from_odom)
   }
 
   const auto odom_stamp = stampNs(pose.header.stamp);
-  constexpr int64_t plan_period_ns = 100'000'000;
+  constexpr int64_t plan_period_ns = 80'000'000;
   const bool cmd_housekeeping = !path_output_ &&
     (!from_odom || last_planned_odom_stamp_ns_ == odom_stamp ||
-    (last_cmd_attempt_odom_stamp_ns_ &&
+    (last_cmd_attempt_odom_stamp_ns_ && odom_stamp >= *last_cmd_attempt_odom_stamp_ns_ &&
     odom_stamp - *last_cmd_attempt_odom_stamp_ns_ < plan_period_ns));
   if (cmd_housekeeping || (path_output_ && !suspended_ && !force_replan_tick_ &&
     last_planned_odom_stamp_ns_ == odom_stamp))
@@ -175,18 +220,23 @@ void AdapterNode::tick(bool from_odom)
     return;
   }
 
-  if (goal_checker_.position_only && within_vertical_distance && goal_distance <= final_enter_) {
+  if (goal_checker_.position_only && within_vertical_distance &&
+    goal_distance <= final_approach_distance_)
+  {
     plan.poses.back().pose.orientation = pose.pose.orientation;
   }
   if (!path_output_) {
     last_cmd_attempt_odom_stamp_ns_ = odom_stamp;
   }
-  runControl(pose, plan, goal, route, time, goal_distance, final_approach, clear_preview);
+  const bool position_reached = within_vertical_distance && goal_distance <= goal_checker_.xy;
+  runControl(
+    pose, plan, goal, route, time, closest, position_reached, final_approach, clear_preview);
 }
 
 void AdapterNode::runControl(
   const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
-  Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview)
+  Clock::time_point time, std::size_t closest, bool position_reached, bool final_approach,
+  bool clear_preview)
 {
   if (path_output_ && final_approach) {
     turn_guide_.resetActive();
@@ -205,7 +255,9 @@ void AdapterNode::runControl(
     };
   try {
     turn_guide = path_output_ && !final_approach && update_turn_guide(true);
-    if (!turn_guide) {
+    const bool aligning = !path_output_ &&
+      alignHeading(optimal, pose, plan, goal, closest, position_reached);
+    if (!turn_guide && !aligning) {
       const auto twist =
         controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
       if (!path_output_ && !validTwist(twist)) {
@@ -241,11 +293,11 @@ void AdapterNode::runControl(
       world_path = optimal;
       transformRolloutToBody(optimal, pose, goal, turn_guide);
     } else {
-      updateExecutiveLimits();
-      const bool outside_goal = goal_distance > goal_checker_.xy ||
-        std::abs(goal.pose.position.z - pose.pose.position.z) > goal_checker_.max_vertical_distance;
-      executive_.accept(controller_.getLastOptimalControlSequence(), controller_.getModelDt(),
-        outside_goal);
+      if (!aligning) {
+        updateExecutiveLimits();
+        executive_.accept(
+          controller_.getLastOptimalControlSequence(), controller_.getModelDt(), !position_reached);
+      }
       last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
     }
   } catch (const nav2_core::InvalidPath & error) {
@@ -302,6 +354,83 @@ void AdapterNode::runControl(
     last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
     force_replan_tick_ = false;
   }
+}
+
+bool AdapterNode::alignHeading(
+  Path & preview, const Pose & pose, const Path & plan, const Pose & goal, std::size_t closest,
+  bool position_reached)
+{
+  constexpr double enter_angle = M_PI / 2.0;
+  constexpr double exit_angle = 0.70;
+  constexpr double yaw_gain = 2.0;
+  constexpr double preview_duration = 0.4;
+  const double yaw = tf2::getYaw(pose.pose.orientation);
+  const double error = position_reached ? yawError(tf2::getYaw(goal.pose.orientation), yaw) :
+    pathHeadingError(plan, closest, pose.pose.position, yaw);
+  const double threshold = heading_alignment_ == HeadingAlignment::Path ? exit_angle : enter_angle;
+  auto alignment = HeadingAlignment::None;
+  if (position_reached && !goal_checker_.position_only) {
+    alignment = HeadingAlignment::Goal;
+  } else if (!position_reached && std::abs(error) > threshold) {
+    alignment = HeadingAlignment::Path;
+  }
+  if (alignment != HeadingAlignment::None && !rotationClear(pose, yaw, error)) {
+    if (alignment == HeadingAlignment::Goal) {
+      throw std::runtime_error("terminal heading alignment obstructed");
+    }
+    alignment = HeadingAlignment::None;
+  }
+  if (alignment != heading_alignment_) {
+    controller_.reset();
+    heading_alignment_ = alignment;
+  }
+  if (alignment == HeadingAlignment::None) {
+    return false;
+  }
+
+  const double yaw_limit = controller_.getActiveConstraints().wz;
+  const auto envelope = controller_.getOmniEnvelopeModel();
+  const auto rate = static_cast<float>(std::clamp(yaw_gain * error, -yaw_limit, yaw_limit));
+  models::Control target{0.0f, 0.0f, rate};
+  if (envelope) {
+    target = envelope->clampCommand(target);
+  }
+  models::ControlSequence turn;
+  turn.reset(1);
+  turn.wz(0) = target.wz;
+  updateExecutiveLimits();
+  executive_.accept(turn, controller_.getModelDt(), false);
+
+  preview.header = pose.header;
+  preview.poses = {pose, pose};
+  tf2::Quaternion heading;
+  heading.setRPY(0, 0, yaw + std::copysign(
+      std::min(std::abs(error), std::abs(target.wz) * preview_duration), error));
+  preview.poses.back().pose.orientation = tf2::toMsg(heading);
+  return true;
+}
+
+bool AdapterNode::rotationClear(const Pose & pose, double yaw, double error)
+{
+  auto * map = costmap_->getCostmap();
+  const std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
+  nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *> checker(map);
+  const auto & position = pose.pose.position;
+  const auto & footprint = costmap_->getRobotFootprint();
+  // Sample the sweep at most half a cell apart at the footprint's outer edge.
+  const double sweep_cells = std::abs(error) * footprint_radius_ / map->getResolution();
+  const int steps = std::max(1, static_cast<int>(std::ceil(2.0 * sweep_cells)));
+  for (int i = 0; i <= steps; ++i) {
+    const double cost = checker.footprintCostAtPose(
+      position.x, position.y, yaw + error * i / steps, footprint);
+    if (cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+      (cost == nav2_costmap_2d::NO_INFORMATION &&
+      !costmap_->getLayeredCostmap()->isTrackingUnknown()))
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 void AdapterNode::publishLocalPath(Path & path, bool clear_preview)
@@ -387,6 +516,7 @@ void AdapterNode::stop()
   last_planned_odom_stamp_ns_.reset();
   force_replan_tick_ = true;
   if (cmd_) {
+    heading_alignment_ = HeadingAlignment::None;
     executive_.stop([this](const Twist & twist) {cmd_->publish(twist);});
   }
   Path path;

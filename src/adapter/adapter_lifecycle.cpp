@@ -113,8 +113,8 @@ void AdapterNode::configureSegment(
   const auto identity = std::pair{req.task_id, req.segment_id};
   const auto current = std::pair{task_id_, segment_id_};
   const auto valid_limit = [](double value) {return std::isfinite(value) && value >= 0.0;};
-  if (!active_ || identity < current || !handoffs_.empty() || pending_gait_) {
-    res.message = "inactive adapter, stale segment or unsettled gait handoff";
+  if (!active_ || identity < current) {
+    res.message = "inactive adapter or stale segment";
     return;
   }
   if ((req.arrival_mode != "precise" && req.arrival_mode != "coarse" &&
@@ -164,7 +164,6 @@ void AdapterNode::configureSegment(
     state_ = IDLE;
     publishState();
     stop_since_ = clear_since_ = blockage_episode_ = {};
-    final_phase_ = false;
     abort_pending_ = false;
     if (abort_request_) {
       abort_client_->remove_pending_request(abort_request_->request_id);
@@ -249,10 +248,10 @@ void AdapterNode::modeCommand(
 
 void AdapterNode::handoff(
   rclcpp::Service<Task>::SharedPtr service, std::shared_ptr<rmw_request_id_t> header,
-  const Task::Request & request, bool restore)
+  const Task::Request & request, bool finish)
 {
   Task::Response response;
-  if (!active_ || (restore && (request.task_id != task_id_ || !normal_completion_))) {
+  if (!active_ || (finish && (request.task_id != task_id_ || !normal_completion_))) {
     response.message = "normal completion is stale or adapter is inactive";
     service->send_response(*header, response);
     return;
@@ -263,9 +262,8 @@ void AdapterNode::handoff(
     service->send_response(*header, response);
     return;
   }
-  if (!restore) {
+  if (!finish) {
     normal_completion_ = false;
-    return_gait_.reset();
   }
   abort_pending_ = false;
   if (abort_request_) {
@@ -274,36 +272,9 @@ void AdapterNode::handoff(
   }
   owns_motion_ = false;
   finishMotion();
-  handoffs_.push_back({service, std::move(header), restore});
-  completeHandoffs(Clock::now());
-}
-
-void AdapterNode::completeHandoffs(Clock::time_point time)
-{
-  if (handoffs_.empty() || pending_gait_) {
-    return;
-  }
-  if (return_gait_ && !stairs_ && gait_ != return_gait_ && !restoring_) {
-    if (restore_started_ == Clock::time_point{}) {
-      restore_started_ = time;
-    }
-    restoring_ = requestGait(*return_gait_);
-    if (restoring_ || elapsed(time, restore_started_) < gait_timeout_) {
-      return;
-    }
-  }
-  for (const auto & handoff : handoffs_) {
-    Task::Response response;
-    response.success = !handoff.restore ||
-      (normal_completion_ && (!return_gait_ || stairs_ || gait_ == return_gait_));
-    response.message = response.success ? "navigation handoff complete" :
-      "normal completion superseded or return gait unconfirmed";
-    handoff.service->send_response(*handoff.header, response);
-  }
-  handoffs_.clear();
-  return_gait_.reset();
-  restoring_ = false;
-  restore_started_ = {};
+  response.success = true;
+  response.message = "navigation handoff complete";
+  service->send_response(*header, response);
 }
 
 void AdapterNode::finishMotion(const char * reason)

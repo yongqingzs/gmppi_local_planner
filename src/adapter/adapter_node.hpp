@@ -119,8 +119,7 @@ private:
     const AtomicParameters::Request & request, AtomicParameters::Response & response, bool speed);
   void handoff(
     rclcpp::Service<Task>::SharedPtr service, std::shared_ptr<rmw_request_id_t> header,
-    const Task::Request & request, bool restore);
-  void completeHandoffs(Clock::time_point time);
+    const Task::Request & request, bool finish);
   void finishMotion(const char * reason = "motion_finished");
   void abortNavigation();
   void publishState();
@@ -141,7 +140,7 @@ private:
   void invalidateInputs(int64_t barrier);
   bool transformPose(Pose & pose, const std::string & frame);
   bool transformPlan(const Pose & pose, Path & result);
-  void trimPlan(const Pose & pose, Path & plan);
+  std::size_t trimPlan(const Pose & pose, Path & plan);
   void observeHealth(const diagnostic_msgs::msg::DiagnosticArray & message);
   void observeGuard(bool stop_requested);
   bool blockedByInputGuard(Clock::time_point time);
@@ -152,9 +151,6 @@ private:
   static bool validTwist(const Twist & twist);
 
   void observeGait(int gait);
-  bool requestGait(int gait);
-  void pollGait(Clock::time_point time);
-  bool gaitHold(double goal_distance);
 
   struct RouteObservation
   {
@@ -172,7 +168,12 @@ private:
   void tick(bool from_odom = false);
   void runControl(
     const Pose & pose, const Path & plan, const Pose & goal, const RouteObservation & route,
-    Clock::time_point time, double goal_distance, bool final_approach, bool clear_preview);
+    Clock::time_point time, std::size_t closest, bool position_reached, bool final_approach,
+    bool clear_preview);
+  bool alignHeading(
+    Path & preview, const Pose & pose, const Path & plan, const Pose & goal, std::size_t closest,
+    bool position_reached);
+  bool rotationClear(const Pose & pose, double yaw, double error);
   bool publishFallbackPath(const Pose & robot, const Pose & goal, Clock::time_point time);
   void transformRolloutToBody(
     Path & path, const Pose & robot, const Pose & goal, bool turn_guide);
@@ -190,6 +191,8 @@ private:
   rclcpp::TimerBase::SharedPtr control_, executive_timer_;
   rclcpp::CallbackGroup::SharedPtr executive_group_;
   CmdVelExecutive executive_;
+  enum class HeadingAlignment {None, Path, Goal};
+  HeadingAlignment heading_alignment_{HeadingAlignment::None};
 
   double frequency_, odom_timeout_, terrain_timeout_, plan_timeout_, health_timeout_,
     guard_timeout_;
@@ -197,10 +200,9 @@ private:
   double cmd_min_effective_speed_;
   std::optional<int64_t> last_cmd_attempt_odom_stamp_ns_;
   double stop_range_, stop_clearance_, stop_clear_time_, stop_abort_timeout_;
-  double final_enter_, final_exit_, gait_cooldown_, gait_timeout_;
+  double final_approach_distance_;
   double footprint_radius_{0.0}, speed_limit_{0.0};
-  bool require_health_, guard_enabled_, guard_fail_closed_, snapshots_, gait_switch_,
-    cruise_switch_;
+  bool require_health_, guard_enabled_, guard_fail_closed_, snapshots_;
   bool path_output_{false}, controller_configured_{false};
   TurnGuide turn_guide_;
   int64_t last_path_stamp_{0};
@@ -208,27 +210,10 @@ private:
   PathPostProcessor path_post_processor_;
   bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};
-  bool guard_stop_{false}, stairs_{false}, final_phase_{false}, restoring_{false};
-  int cruise_gait_, final_gait_;
+  bool guard_stop_{false}, stairs_{false};
   std::vector<int64_t> stair_gaits_;
-  std::optional<int> gait_, return_gait_;
-  Clock::time_point gait_received_{}, gait_requested_{}, guard_received_{};
-  struct PendingGait
-  {
-    int target;
-    rclcpp::Client<Parameters>::FutureAndRequestId result;
-    Clock::time_point sent;
-    bool accepted{false};
-  };
-  std::optional<PendingGait> pending_gait_;
-  struct Handoff
-  {
-    rclcpp::Service<Task>::SharedPtr service;
-    std::shared_ptr<rmw_request_id_t> header;
-    bool restore;
-  };
-  std::vector<Handoff> handoffs_;
-  Clock::time_point restore_started_{};
+  std::optional<int> gait_;
+  Clock::time_point guard_received_{};
 
   std::string frame_, base_, guard_topic_, policy_{"avoid"}, speed_command_id_;
   State state_{IDLE};
@@ -270,7 +255,6 @@ private:
   rclcpp::Service<Task>::SharedPtr quiesce_, finish_;
   rclcpp::Service<Parameters>::SharedPtr event_configure_;
   rclcpp::Service<AtomicParameters>::SharedPtr obstacle_command_, speed_command_;
-  rclcpp::Client<Parameters>::SharedPtr gait_client_;
   rclcpp::Client<Task>::SharedPtr abort_client_;
 };
 

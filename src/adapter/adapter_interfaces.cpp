@@ -133,14 +133,7 @@ AdapterNode::AdapterNode()
   stop_abort_timeout_ = positive("obstacle_stop_abort_timeout", 10.0);
   snapshots_ = declare_parameter("obstacle_snapshot_enabled", false);
   stair_gaits_ = declare_parameter("stair_gaits", std::vector<int64_t>{6, 7, 8, 36});
-  gait_switch_ = declare_parameter("gait_switch_enabled", false);
-  cruise_switch_ = declare_parameter("cruise_gait_switch_enabled", false);
-  cruise_gait_ = declare_parameter("cruise_gait", 33);
-  final_gait_ = declare_parameter("final_goal_gait", 32);
-  final_enter_ = positive("final_gait_enter_distance", 1.2);
-  final_exit_ = positive("final_gait_exit_distance", 1.6);
-  gait_cooldown_ = positive("gait_request_cooldown", 4.0);
-  gait_timeout_ = positive("gait_confirm_timeout", 2.0);
+  final_approach_distance_ = positive("final_approach_distance", 1.2);
   declare_parameter("FollowPath.motion_model", "OmniEnvelope");
   positive("FollowPath.vx_max", 2.2);
 }
@@ -256,7 +249,7 @@ void AdapterNode::observeOdometry(nav_msgs::msg::Odometry::ConstSharedPtr messag
     odom_stamp_ = stamp;
     odom_ = std::move(message);
     odom_received_ = Clock::now();
-    if (active_ && state_ == RUNNING && owns_motion_ && handoffs_.empty() && !pending_gait_ &&
+    if (active_ && state_ == RUNNING && owns_motion_ &&
       (!path_output_ || elapsed(odom_received_, last_odom_triggered_tick_) >= 0.75 / frequency_))
     {
       last_odom_triggered_tick_ = odom_received_;
@@ -361,7 +354,6 @@ void AdapterNode::createInterfaces()
         AtomicParameters::Response::SharedPtr response) {
           modeCommand(*request, *response, true);
       });
-    gait_client_ = create_client<Parameters>("/nav_bridge_node/set_gait");
   }
   abort_client_ = create_client<Task>("/multi_map_nav/abort_navigation");
 }

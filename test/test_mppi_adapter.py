@@ -17,8 +17,8 @@ from geometry_msgs.msg import PolygonStamped, PoseStamped, Twist
 from inspection_interfaces.srv import LocalPlannerConfigure, NavigationTask
 from nav2_msgs.msg import Costmap, CostmapUpdate
 from nav_msgs.msg import Odometry, Path as NavPath
-from rcl_interfaces.msg import SetParametersResult
-from rcl_interfaces.srv import GetParameters, SetParameters, SetParametersAtomically
+from rcl_interfaces.srv import GetParameters, ListParameters
+from rcl_interfaces.srv import SetParameters, SetParametersAtomically
 import rclpy
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile
@@ -216,7 +216,7 @@ def arc_length(path):
 
 
 @contextmanager
-def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_frame='map',
+def run_adapter(tmp_path, output_mode='cmd_vel', *, odom_frame='map',
                 overrides=None):
     """Start the real executable in an isolated DDS domain."""
     os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
@@ -234,7 +234,6 @@ def run_adapter(tmp_path, gait_switch=False, output_mode='cmd_vel', *, odom_fram
         process = subprocess.Popen(
             [executable, '--ros-args', '--params-file', config,
              '-p', f'output_mode:={output_mode}',
-             '-p', f'gait_switch_enabled:={str(gait_switch).lower()}',
              '-p', 'obstacle_stop_clear_time:=0.15',
              *[arg for name, value in overrides.items() for arg in ('-p', f'{name}:={value}')]],
             stdout=output, stderr=subprocess.STDOUT,
@@ -411,29 +410,111 @@ class TestMppiAdapter(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('invalid parameter cmd_min_effective_speed', result.stdout)
 
-    def test_gait_handoff_and_motion_block(self):
-        """Confirm final gait, restore cruise gait and diagnose a stationary robot."""
+    def test_cmd_odom_jitter_keeps_every_plan(self):
+        """Accept each 97–103 ms odometry interval and publish one plan per frame."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            with run_adapter(Path(directory), gait_switch=True) as adapter:
-                requests = []
+            with run_adapter(Path(directory)) as adapter:
+                adapter.configure(1)
+                adapter.active_plan = adapter.make_plan()
+                self.assertTrue(adapter.wait(adapter.has_rollout))
 
-                def set_gait(request, response):
-                    gait = request.parameters[0].value.integer_value
-                    requests.append(gait)
-                    adapter.gait.publish(Int32(data=gait))
-                    response.results = [SetParametersResult(successful=True)]
-                    return response
+                plans = []
+                adapter.node.create_subscription(
+                    NavPath, '/local_path',
+                    lambda path: plans.append(path) if path.poses else None, 10)
+                start = time.monotonic_ns() + 125_000_000
+                stamp = adapter.node.get_clock().now().nanoseconds + 125_000_000
+                offset = 0
+                for index, interval in enumerate((0, 97, 103, 98, 102, 99, 101, 100, 97, 103)):
+                    offset += interval * 1_000_000
+                    while time.monotonic_ns() < start + offset:
+                        rclpy.spin_once(adapter.node, timeout_sec=0.002)
+                    adapter.pulse(odom_stamp=RosTime(nanoseconds=stamp + offset).to_msg())
+                    self.assertTrue(adapter.wait(
+                        lambda: len(plans) > index, duration=0.09, publish_inputs=False),
+                        f'No plan for odometry interval {interval} ms')
+                    self.assertEqual(len(plans), index + 1)
 
-                adapter.node.create_service(SetParameters, '/nav_bridge_node/set_gait', set_gait)
-                adapter.gait.publish(Int32(data=33))
+    def test_cmd_aligns_backward_path_with_hysteresis(self):
+        """Keep turning below the entry angle and resume MPPI below the exit angle."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                plan = adapter.make_plan(30, heading_offset=math.pi)
+                adapter.configure(1, plan=plan)
+                adapter.active_plan = plan
+
+                def turning_in_place():
+                    return (adapter.path and len(adapter.path.poses) == 2
+                            and all(p.pose.position == adapter.path.poses[0].pose.position
+                                    for p in adapter.path.poses)
+                            and adapter.cmd and adapter.cmd.linear.x == 0.0
+                            and adapter.cmd.linear.y == 0.0 and adapter.cmd.angular.z > 0.1)
+
+                self.assertTrue(adapter.wait(turning_in_place))
+                adapter.yaw = math.pi - 1.0
+                previous = adapter.path.header.stamp
+                self.assertTrue(adapter.wait(
+                    lambda: turning_in_place() and adapter.path.header.stamp != previous))
+                adapter.yaw = math.pi - 0.4
+                self.assertTrue(adapter.wait(adapter.has_rollout))
+                self.assertGreaterEqual(adapter.cmd.linear.x, 0.0)
+
+    def test_cmd_uses_route_heading_during_a_detour(self):
+        """Keep using MPPI when the route is ahead but the centreline is off to the side."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                plan = adapter.make_plan(60)
+                adapter.configure(1, plan=plan)
+                adapter.x, adapter.y, adapter.yaw = 1.0, 1.5, math.pi / 4
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == adapter.time_steps + 1))
+
+    def test_cmd_aligns_terminal_yaw_in_place(self):
+        """Within position tolerance, correct final yaw and finish without reversing."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                plan = adapter.make_plan(1, heading_offset=-math.pi / 2)
+                adapter.configure(1, plan=plan)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == 2
+                    and adapter.cmd and adapter.cmd.angular.z < -0.1))
+                self.assertEqual(adapter.cmd.linear.x, 0.0)
+                self.assertEqual(adapter.cmd.linear.y, 0.0)
+                self.assertEqual(adapter.path.poses[0].pose.position,
+                                 adapter.path.poses[-1].pose.position)
+                adapter.yaw = -math.pi / 2
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.state.data == 2 and adapter.stopped()))
+
+    def test_passive_gait_and_motion_handoff(self):
+        """Check the ROS graph, immediate handoff and stationary-robot diagnosis."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                node_name = 'mppi_local_planner_node'
+                clients = adapter.node.get_client_names_and_types_by_node(node_name, '/')
+                self.assertNotIn('/nav_bridge_node/set_gait', dict(clients))
+                parameters = adapter.call(
+                    ListParameters, f'/{node_name}/list_parameters', ListParameters.Request())
+                names = set(parameters.result.names)
+                legacy_parameters = {
+                    'gait_switch_enabled', 'cruise_gait_switch_enabled', 'cruise_gait',
+                    'final_goal_gait', 'final_gait_enter_distance', 'final_gait_exit_distance',
+                    'gait_request_cooldown', 'gait_confirm_timeout',
+                }
+                self.assertFalse(names & legacy_parameters)
+                self.assertIn('stair_gaits', names)
+
                 plan = adapter.make_plan(9)
                 adapter.configure(1, plan=plan)
                 adapter.active_plan = plan
-                assert adapter.wait(lambda: requests == [32])
+                self.assertTrue(adapter.wait(adapter.has_rollout))
                 task = NavigationTask.Request(task_id=1)
-                assert adapter.call(NavigationTask, '/local_planner/finish', task).success
-                assert requests == [32, 33]
-                assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+                response = adapter.call(NavigationTask, '/local_planner/finish', task)
+                self.assertTrue(response.success)
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.state.data == 2 and adapter.stopped()))
 
                 adapter.active_plan = None
                 adapter.configure(2)
@@ -505,8 +586,9 @@ class TestMppiAdapter(unittest.TestCase):
                     self.assertFalse(adapter.wait(lambda: adapter.state.data == 2, duration=0.35))
 
                     adapter.z = goal_z * 2.0 / 3.0
-                    self.assertTrue(adapter.wait(lambda: adapter.state.data == 2))
-                    self.assertTrue(json.loads(adapter.goal.data)['final_approach'])
+                    self.assertTrue(adapter.wait(
+                        lambda: adapter.state.data == 2
+                        and json.loads(adapter.goal.data)['final_approach']))
 
     def test_path_output_uses_same_floor_follower_goal(self):
         """Publish the last reachable-height waypoint when the terminal pose is overhead."""
@@ -1352,7 +1434,7 @@ class TestMppiAdapter(unittest.TestCase):
         """Check the body-frame rollout, matched preview and stop paths."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(
-                    Path(directory), gait_switch=True, output_mode='path',
+                    Path(directory), output_mode='path',
                     odom_frame='world') as adapter:
                 def has_preview():
                     return (adapter.path and len(adapter.path.poses) >= 2
@@ -1372,17 +1454,6 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertEqual(adapter.node.count_services('/navigation/set_speed_limit'), 0)
                 self.assertTrue(adapter.atomic(
                     'set_obstacle_policy', policy='stop', command_id='path-test').successful)
-                gait_requests = []
-
-                def record_gait(request, response):
-                    gait_requests.append(request)
-                    response.results = [SetParametersResult(successful=True)]
-                    return response
-
-                adapter.node.create_service(
-                    SetParameters, '/nav_bridge_node/set_gait', record_gait)
-                # A short plan would request a final-approach gait in command mode.
-                adapter.gait.publish(Int32(data=33))
                 plan = adapter.make_plan(10)
                 adapter.configure(1, plan=plan, planner_only=True)
                 adapter.active_plan = plan
@@ -1453,7 +1524,6 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(
                     lambda: has_preview()
                     and adapter.clear_preview == adapter.path.poses[0].header))
-                self.assertEqual(gait_requests, [])
 
     def test_event_paths_require_matching_lease(self):
         """Verify event path ownership and lease expiry."""

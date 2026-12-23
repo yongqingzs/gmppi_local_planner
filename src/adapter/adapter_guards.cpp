@@ -334,7 +334,7 @@ bool AdapterNode::transformPlan(const Pose & pose, Path & result)
   return true;
 }
 
-void AdapterNode::trimPlan(const Pose & pose, Path & plan)
+std::size_t AdapterNode::trimPlan(const Pose & pose, Path & plan)
 {
   // Keep an anchor as the robot advances so later cycles do not search an
   // already traversed branch of a crossing or looping route.
@@ -358,6 +358,7 @@ void AdapterNode::trimPlan(const Pose & pose, Path & plan)
   }
   plan_anchor_ = closest > 0 ? closest - 1 : 0;
   points.erase(points.begin(), points.begin() + plan_anchor_);
+  return closest - plan_anchor_;
 }
 
 double AdapterNode::stampAge(int64_t stamp)
