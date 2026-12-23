@@ -35,7 +35,6 @@ private:
     const nav2_costmap_2d::Costmap2D & costmap, float limit, bool track_unknown);
 
   std::vector<float> lethal_distances_;
-  std::vector<size_t> hard_obstacle_counts_;
   size_t cached_width_{0};
   size_t cached_height_{0};
   float cached_limit_{0.0f};

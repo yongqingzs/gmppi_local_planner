@@ -687,6 +687,33 @@ TEST_F(Terrain25DCriticTest, RejectsLethalCellBetweenFootprintCorners)
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 
+TEST_F(Terrain25DCriticTest, ChecksHardCollisionsBetweenSoftSamples)
+{
+  setCost(0.0, 0.10, nav2_costmap_2d::LETHAL_OBSTACLE);
+  trajectories.x.fill(1.0f);
+  trajectories.x(0, 1) = 0.0f;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+}
+
+TEST_F(Terrain25DCriticTest, ChecksRotatedAsymmetricFootprintAtMapBoundary)
+{
+  std::vector<geometry_msgs::msg::Point> footprint(4);
+  footprint[0].x = footprint[1].x = 0.85;
+  footprint[2].x = footprint[3].x = -0.1;
+  footprint[0].y = footprint[3].y = 0.12;
+  footprint[1].y = footprint[2].y = -0.12;
+  costmap_ros->setRobotFootprint(footprint);
+  xt::view(trajectories.yaws, 0, xt::all()) = 1.5707963f;
+  xt::view(trajectories.y, 0, xt::all()) = 1.3f;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+}
+
 TEST_F(Terrain25DCriticTest, ChecksCornerBeyondCenterDistanceThreshold)
 {
   ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
@@ -791,8 +818,8 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
     setCost(x * 0.05, -0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
     setCost(x * 0.05, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
   }
-  // Inscribed cells contribute clearance even when no footprint sample touches them.
-  setCost(1.0, 0.10, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+  // An inscribed cell outside the circles still contributes soft clearance.
+  setCost(1.0, 0.20, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_NEAR(costs(0), 8.0f, 1e-5f);
