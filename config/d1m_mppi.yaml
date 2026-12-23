@@ -70,6 +70,9 @@ mppi_local_planner_node:
       ay_max: 1.2
       ay_min: -1.2
       az_max: 2.5
+      # Effective actuator startup deadzone (m/s, rad/s). Applied uniformly in planning and cmd_vel output.
+      min_effective_linear_speed: 0.15
+      min_effective_angular_speed: 0.15
       # Search for the nearest pose within the forward rollout distance plus 0.5 m.
       max_robot_pose_search_dist: -1.0
       prune_distance: 6.0

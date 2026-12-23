@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include "mppi_local_planner/models/constraints.hpp"
+#include "mppi_local_planner/models/effective_speed.hpp"
 
 namespace mppi_local_planner::models
 {
@@ -29,6 +30,7 @@ struct OptimizerSettings
 {
   models::ControlConstraints base_constraints{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   models::ControlConstraints constraints{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  EffectiveSpeedLimits effective_speed;
   models::SamplingStd sampling_std{0.0f, 0.0f, 0.0f};
   float model_dt{0.0f};
   float temperature{0.0f};

@@ -243,7 +243,14 @@ void AdapterNode::runControl(
     path_post_processor_.resetClamp();
   }
   controller_.setPlan(plan);
-  suspended_ = false;
+  const bool was_suspended = std::exchange(suspended_, false);
+  const auto odom_stamp = stampNs(pose.header.stamp);
+  const bool continuous_odom = !was_suspended && last_planned_odom_stamp_ns_ &&
+    odom_stamp > *last_planned_odom_stamp_ns_ &&
+    odom_stamp - *last_planned_odom_stamp_ns_ <= odom_timeout_ * 1e9;
+  if (!path_output_ && !continuous_odom) {
+    executive_.reset();
+  }
   Path optimal;
   Path world_path;
   bool turn_guide = false;
@@ -258,8 +265,11 @@ void AdapterNode::runControl(
     const bool aligning = !path_output_ &&
       alignHeading(optimal, pose, plan, goal, closest, position_reached);
     if (!turn_guide && !aligning) {
-      const auto twist =
-        controller_.computeVelocityCommands(pose, odom_->twist.twist, &goal_checker_).twist;
+      auto speed = odom_->twist.twist;
+      if (!path_output_ && continuous_odom) {
+        speed = executive_.planningSpeed(speed);
+      }
+      const auto twist = controller_.computeVelocityCommands(pose, speed, &goal_checker_).twist;
       if (!path_output_ && !validTwist(twist)) {
         throw std::runtime_error("nonfinite MPPI command");
       }
@@ -298,7 +308,7 @@ void AdapterNode::runControl(
         executive_.accept(
           controller_.getLastOptimalControlSequence(), controller_.getModelDt(), !position_reached);
       }
-      last_planned_odom_stamp_ns_ = stampNs(pose.header.stamp);
+      last_planned_odom_stamp_ns_ = odom_stamp;
     }
   } catch (const nav2_core::InvalidPath & error) {
     turn_guide_.reset();
@@ -382,6 +392,7 @@ bool AdapterNode::alignHeading(
   }
   if (alignment != heading_alignment_) {
     controller_.reset();
+    executive_.reset();
     heading_alignment_ = alignment;
   }
   if (alignment == HeadingAlignment::None) {
@@ -504,7 +515,8 @@ void AdapterNode::transformRolloutToBody(
 void AdapterNode::updateExecutiveLimits()
 {
   executive_.updateLimits({controller_.getActiveConstraints(), controller_.getOmniEnvelopeModel(),
-    speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_});
+    speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_,
+    controller_.getEffectiveSpeedLimits()});
 }
 
 void AdapterNode::stop()

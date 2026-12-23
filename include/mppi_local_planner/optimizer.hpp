@@ -121,6 +121,11 @@ public:
   // The rollout used for the last command, before shifting the warm start.
   const xt::xtensor<float, 2> & getLastOptimalTrajectory() const {return last_trajectory_;}
   const models::ControlSequence & getLastOptimalControlSequence() const {return last_controls_;}
+  models::EffectiveSpeedLimits getEffectiveSpeedLimits() const
+  {
+    return settings_.effective_speed;
+  }
+
   double getModelDt() const {return settings_.model_dt;}
   models::ControlConstraints getActiveConstraints() const {return settings_.constraints;}
   std::shared_ptr<const OmniEnvelopeMotionModel> getOmniEnvelopeModel() const;

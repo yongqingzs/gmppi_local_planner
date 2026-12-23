@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "geometry_msgs/msg/twist.hpp"
+#include "mppi_local_planner/models/effective_speed.hpp"
 #include "mppi_local_planner/omni_envelope_motion_model.hpp"
 
 namespace mppi_local_planner::adapter
@@ -35,6 +36,7 @@ public:
     double deadzone_x;
     double deadzone_y;
     double min_effective_speed;
+    models::EffectiveSpeedLimits effective_speed;
   };
 
   void updateLimits(Limits limits)
@@ -43,7 +45,9 @@ public:
     limits_ = std::move(limits);
   }
 
-  void accept(const models::ControlSequence & sequence, double model_dt, bool outside_goal)
+  void accept(
+    const models::ControlSequence & sequence, double model_dt, bool outside_goal,
+    Clock::time_point now = Clock::now())
   {
     const auto finite = [](const auto & axis) {
         return std::all_of(axis.begin(), axis.end(), [](float v) {return finiteFloat(v);});
@@ -57,10 +61,13 @@ public:
     }
 
     const std::scoped_lock lock(mutex_);
+    if (limits_.effective_speed.enabled()) {
+      expirePlan(now);
+    }
     sequence_ = sequence;
     model_dt_ = model_dt;
     outside_goal_ = outside_goal;
-    planned_at_ = Clock::now();
+    planned_at_ = now;
     failed_ = false;
   }
 
@@ -69,33 +76,73 @@ public:
     const std::scoped_lock lock(mutex_);
     sequence_.reset(0);
     planned_at_ = {};
-    failed_ = true;
+    // Keep the legacy failure ramp when the unified model is disabled.
+    failed_ = !limits_.effective_speed.enabled();
+    if (!failed_) {
+      last_ = {};
+    }
+  }
+
+  void reset()
+  {
+    const std::scoped_lock lock(mutex_);
+    if (limits_.effective_speed.enabled()) {
+      clearPlan();
+    }
+  }
+
+  geometry_msgs::msg::Twist planningSpeed(
+    geometry_msgs::msg::Twist odom, Clock::time_point now = Clock::now())
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto & limits = limits_.effective_speed;
+    if (!limits.enabled() || !enabled_ || failed_) {
+      return odom;
+    }
+    expirePlan(now);
+    if (planned_at_ == Clock::time_point{}) {
+      return odom;
+    }
+    const double linear = std::hypot(odom.linear.x, odom.linear.y);
+    if (static_cast<float>(linear) < limits.linear &&
+      std::hypot(static_cast<double>(last_.vx), static_cast<double>(last_.vy)) > linear)
+    {
+      odom.linear.x = last_.vx;
+      odom.linear.y = last_.vy;
+    }
+    if (static_cast<float>(std::abs(odom.angular.z)) < limits.angular &&
+      std::abs(last_.wz) > std::abs(odom.angular.z))
+    {
+      odom.angular.z = last_.wz;
+    }
+    return odom;
   }
 
   template<typename Publish>
   void stop(Publish publish, bool deactivate = false)
   {
     const std::scoped_lock lock(mutex_);
-    planned_at_ = {};
-    sequence_.reset(0);
-    last_ = {};
-    failed_ = false;
+    clearPlan();
     enabled_ = !deactivate;
     publish(geometry_msgs::msg::Twist{});
   }
 
   template<typename Publish>
-  void tick(Publish publish)
+  void tick(Publish publish, Clock::time_point now = Clock::now())
   {
     const std::scoped_lock lock(mutex_);
     if (!enabled_) {
       return;
     }
-    last_ = next(Clock::now());
+    last_ = next(now);
+    auto output = last_;
+    if (limits_.effective_speed.enabled()) {
+      models::applyEffectiveSpeedDeadzone(output.vx, output.vy, output.wz, limits_.effective_speed);
+    }
     geometry_msgs::msg::Twist command;
-    command.linear.x = last_.vx;
-    command.linear.y = last_.vy;
-    command.angular.z = last_.wz;
+    command.linear.x = output.vx;
+    command.linear.y = output.vy;
+    command.angular.z = output.wz;
     publish(command);
   }
 
@@ -117,6 +164,22 @@ private:
   }
 
   static constexpr float dt = std::chrono::duration<float>(period).count();
+  static constexpr auto plan_timeout = std::chrono::milliseconds(300);
+
+  void clearPlan()
+  {
+    planned_at_ = {};
+    sequence_.reset(0);
+    last_ = {};
+    failed_ = false;
+  }
+
+  void expirePlan(Clock::time_point now)
+  {
+    if (planned_at_ != Clock::time_point{} && now - planned_at_ >= plan_timeout) {
+      clearPlan();
+    }
+  }
 
   static float slew(float target, float previous, float braking, float accelerating)
   {
@@ -146,16 +209,12 @@ private:
         slew(0.0f, last_.vy, c.ay_min, c.ay_max),
         slew(0.0f, last_.wz, -c.az_max, c.az_max)});
     }
-    const double age = std::chrono::duration<double>(now - planned_at_).count();
+    expirePlan(now);
     if (planned_at_ == Clock::time_point{}) {
       return {};
     }
-    if (age >= 0.30) {
-      planned_at_ = {};
-      sequence_.reset(0);
-      return {};
-    }
-
+    const double age = std::chrono::duration<double>(
+      std::max(now, planned_at_) - planned_at_).count();
     const double position = std::min(age / model_dt_, static_cast<double>(sequence_.vx.size() - 1));
     const auto first = static_cast<std::size_t>(position);
     const auto second = std::min(first + 1, sequence_.vx.size() - 1);
@@ -164,11 +223,14 @@ private:
         return axis(first) + fraction * (axis(second) - axis(first));
       };
     auto target = bound({sample(sequence_.vx), sample(sequence_.vy), sample(sequence_.wz)});
-    if (std::abs(target.vx) < limits_.deadzone_x) {
-      target.vx = 0.0f;
-    }
-    if (std::abs(target.vy) < limits_.deadzone_y) {
-      target.vy = 0.0f;
+    const bool legacy = !limits_.effective_speed.enabled();
+    if (legacy) {
+      if (std::abs(target.vx) < limits_.deadzone_x) {
+        target.vx = 0.0f;
+      }
+      if (std::abs(target.vy) < limits_.deadzone_y) {
+        target.vy = 0.0f;
+      }
     }
 
     if (age >= 0.15) {
@@ -178,7 +240,7 @@ private:
       const auto fade = static_cast<float>(std::clamp((0.30 - age) / 0.20, 0.0, 1.0));
       target.vy *= fade;
       target.wz *= fade;
-    } else if (limits_.min_effective_speed > 0.0 &&
+    } else if (legacy && limits_.min_effective_speed > 0.0 &&
       limits_.min_effective_speed <= limits_.speed_cap && outside_goal_ &&
       std::abs(target.wz) < 0.25 && std::abs(target.vx) >= limits_.deadzone_x)
     {

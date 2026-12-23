@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -239,6 +240,26 @@ public:
   {
     return integrateStateVelocities(traj, state);
   }
+  void integrateFixture(
+    const std::string & motion_model, models::EffectiveSpeedLimits limits,
+    const models::State & state, models::Trajectories & batch, xt::xtensor<float, 2> & single)
+  {
+    settings_.model_dt = 0.05f;
+    settings_.effective_speed = limits;
+    state_.pose = state.pose;
+    setMotionModel(motion_model);
+    const bool holonomic = isHolonomic();
+    xt::xtensor<float, 2> sequence = xt::zeros<float>({state.vx.shape()[1], holonomic ? size_t{3} : size_t{2}});
+    xt::view(sequence, xt::all(), 0) = xt::view(state.vx, 0, xt::all());
+    xt::view(sequence, xt::all(), 1) = xt::view(state.wz, 0, xt::all());
+    if (holonomic) {
+      xt::view(sequence, xt::all(), 2) = xt::view(state.vy, 0, xt::all());
+    }
+    single.resize({state.vx.shape()[1], size_t{3}});
+    integrateStateVelocities(batch, state);
+    integrateStateVelocities(single, sequence);
+  }
+
 };
 
 TEST(OptimizerTests, BasicInitializedFunctions)
@@ -934,6 +955,77 @@ TEST(OptimizerTests, integrateStateVelocitiesTests)
     EXPECT_NEAR(traj.x(1, i), x, 1e-6);
     EXPECT_NEAR(traj.y(1, i), y, 1e-6);
   }
+}
+
+TEST(OptimizerTests, EffectiveSpeedThresholdsInBothIntegrators)
+{
+  using Model = std::pair<std::string, bool>;
+  const auto cases = {Model{"Omni", true}, Model{"DiffDrive", false}, Model{"Ackermann", false}};
+  for (const auto & [model, holonomic] : cases) {
+    SCOPED_TRACE(model);
+    OptimizerTester optimizer;
+    // These models use the parameter handler when creating their constraints.
+    auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("effective_speed_test");
+    ParametersHandler parameters(node);
+    auto costmap = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+      "dummy", "", "dummy", true);
+    costmap->on_configure(rclcpp_lifecycle::State());
+    node->declare_parameter("controller_frequency", 20.0);
+    optimizer.initialize(node, "FollowPath", costmap, &parameters);
+
+    models::State state;
+    state.reset(1, 6);
+    state.pose.pose.orientation.w = 1.0;
+    state.vx = {{0.0f, 0.10f, 0.10f, 0.11f, 0.0f, 0.15f}};
+    state.vy = {{0.10f, 0.0f, 0.10f, 0.11f, 0.0f, 0.0f}};
+    state.wz = {{0.0f, 0.0f, 0.10f, 0.0f, -0.16f, 0.15f}};
+    models::Trajectories batch;
+    xt::xtensor<float, 2> single;
+    optimizer.integrateFixture(model, {0.15f, 0.15f}, state, batch, single);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(batch.x(0, i), 0.0f);
+      EXPECT_EQ(batch.y(0, i), 0.0f);
+      EXPECT_EQ(batch.yaws(0, i), 0.0f);
+    }
+    EXPECT_NEAR(batch.x(0, 3), holonomic ? 0.0055 : 0.0, 1e-7);
+    EXPECT_NEAR(batch.y(0, 3), holonomic ? 0.0055 : 0.0, 1e-7);
+    EXPECT_NEAR(batch.yaws(0, 4), -0.008, 1e-7);
+    EXPECT_NEAR(batch.yaws(0, 5), -0.0005, 1e-7);
+    EXPECT_GT(batch.x(0, 5), batch.x(0, 4));
+    for (size_t i = 0; i < 6; ++i) {
+      EXPECT_FLOAT_EQ(batch.x(0, i), single(i, 0));
+      EXPECT_FLOAT_EQ(batch.y(0, i), single(i, 1));
+      EXPECT_FLOAT_EQ(batch.yaws(0, i), single(i, 2));
+    }
+    EXPECT_FLOAT_EQ(state.vy(0, 0), 0.10f);
+    EXPECT_FLOAT_EQ(state.wz(0, 2), 0.10f);
+  }
+}
+
+TEST(OptimizerTests, DisabledEffectiveSpeedPreservesIntegrationBits)
+{
+  OptimizerTester optimizer;
+  models::State state;
+  state.reset(1, 3);
+  state.pose.pose.orientation.w = 1.0;
+  state.pose.pose.position.x = -0.125;
+  state.pose.pose.position.y = 0.25;
+  state.vx = {{-0.10f, 0.25f, 0.50f}};
+  state.vy = {{0.25f, 0.10f, -0.25f}};
+  state.wz = {{0.10f, -0.25f, 0.12f}};
+  models::Trajectories batch, mapped;
+  xt::xtensor<float, 2> single, mapped_single;
+  optimizer.integrateFixture("Omni", {}, state, batch, single);
+  optimizer.integrateFixture("Omni", {0.01f, 0.01f}, state, mapped, mapped_single);
+  const auto same_bits = [](const auto & a, const auto & b) {
+      return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+  EXPECT_TRUE(same_bits(batch.x, mapped.x));
+  EXPECT_TRUE(same_bits(batch.y, mapped.y));
+  EXPECT_TRUE(same_bits(batch.yaws, mapped.yaws));
+  EXPECT_TRUE(same_bits(single, mapped_single));
+  EXPECT_LT(batch.x(0, 0), -0.125f);
+  EXPECT_GT(batch.yaws(0, 0), 0.0f);
 }
 
 TEST(OptimizerTests, Omni_openLoopMppiTest)

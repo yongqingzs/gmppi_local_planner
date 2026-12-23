@@ -15,10 +15,13 @@
 #include "mppi_local_planner/optimizer.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <cmath>
 #include <xtensor/xmath.hpp>
@@ -90,6 +93,29 @@ void Optimizer::getParams()
   getParam(configured_sampling_std_.wz, "wz_std", 0.4f);
   getParam(s.retry_attempt_limit, "retry_attempt_limit", 1);
   getParam(s.open_loop, "open_loop", false);
+
+  const auto effective_speed_limit = [this](const std::string & suffix) {
+      const auto node = parent_.lock();
+      const auto parameter = name_ + "." + suffix;
+      rcl_interfaces::msg::ParameterDescriptor descriptor;
+      descriptor.read_only = true;
+      const double value = node->has_parameter(parameter) ?
+        node->get_parameter(parameter).as_double() :
+        node->declare_parameter(parameter, 0.0, descriptor);
+      // Check the representation as this translation unit uses finite-math optimizations.
+      uint64_t bits;
+      static_assert(sizeof(bits) == sizeof(value) && std::numeric_limits<double>::is_iec559);
+      std::memcpy(&bits, &value, sizeof(bits));
+      if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL ||
+        value < 0.0 || value > std::numeric_limits<float>::max())
+      {
+        throw std::invalid_argument("invalid parameter " + parameter);
+      }
+      return static_cast<float>(value);
+    };
+  s.effective_speed = {
+    effective_speed_limit("min_effective_linear_speed"),
+    effective_speed_limit("min_effective_angular_speed")};
 
   s.base_constraints.ax_max = std::abs(s.base_constraints.ax_max);
   if (s.base_constraints.ax_min > 0.0) {
@@ -438,8 +464,26 @@ void Optimizer::integrateStateVelocities(
 {
   float initial_yaw = static_cast<float>(tf2::getYaw(state_.pose.pose.orientation));
 
-  const auto vx = xt::view(sequence, xt::all(), 0);
-  const auto wz = xt::view(sequence, xt::all(), 1);
+  const bool holonomic = isHolonomic();
+  const auto & limits = settings_.effective_speed;
+  const auto * velocities = &sequence;
+  xt::xtensor<float, 2> effective_sequence;
+  if (limits.enabled()) {
+    effective_sequence = sequence;
+    for (size_t step = 0; step < sequence.shape()[0]; ++step) {
+      auto & vx = effective_sequence(step, 0);
+      auto & wz = effective_sequence(step, 1);
+      float vy = holonomic ? sequence(step, 2) : 0.0f;
+      models::applyEffectiveSpeedDeadzone(vx, vy, wz, limits);
+      if (holonomic) {
+        effective_sequence(step, 2) = vy;
+      }
+    }
+    velocities = &effective_sequence;
+  }
+
+  const auto vx = xt::view(*velocities, xt::all(), 0);
+  const auto wz = xt::view(*velocities, xt::all(), 1);
 
   auto traj_x = xt::view(trajectory, xt::all(), 0);
   auto traj_y = xt::view(trajectory, xt::all(), 1);
@@ -455,8 +499,8 @@ void Optimizer::integrateStateVelocities(
   auto && dx = xt::eval(vx * yaw_cos);
   auto && dy = xt::eval(vx * yaw_sin);
 
-  if (isHolonomic()) {
-    const auto vy = xt::view(sequence, xt::all(), 2);
+  if (holonomic) {
+    const auto vy = xt::view(*velocities, xt::all(), 2);
     dx = dx - vy * yaw_sin;
     dy = dy + vy * yaw_cos;
   }
@@ -483,29 +527,42 @@ void Optimizer::integrateStateVelocities(
   const float initial_cosine = std::cos(initial_yaw);
   const float initial_sine = std::sin(initial_yaw);
 
-  for (size_t i = 0; i < count; ++i) {
-    // Keep the cumulative sums separate from the initial pose, as in cumsum.
-    float x = 0.0f;
-    float y = 0.0f;
-    float yaw_delta = 0.0f;
-    float yaw = initial_yaw;
-    for (size_t j = 0; j < steps; ++j) {
-      const float cosine = j == 0 ? initial_cosine : std::cos(yaw);
-      const float sine = j == 0 ? initial_sine : std::sin(yaw);
-      float dx = state.vx(i, j) * cosine;
-      float dy = state.vx(i, j) * sine;
-      if (holonomic) {
-        dx -= state.vy(i, j) * sine;
-        dy += state.vy(i, j) * cosine;
+  const auto integrate = [&](auto apply_deadzone) {
+      for (size_t i = 0; i < count; ++i) {
+        // Keep the cumulative sums separate from the initial pose, as in cumsum.
+        float x = 0.0f;
+        float y = 0.0f;
+        float yaw_delta = 0.0f;
+        float yaw = initial_yaw;
+        for (size_t j = 0; j < steps; ++j) {
+          const float cosine = j == 0 ? initial_cosine : std::cos(yaw);
+          const float sine = j == 0 ? initial_sine : std::sin(yaw);
+          float vx = state.vx(i, j);
+          float vy = holonomic ? state.vy(i, j) : 0.0f;
+          float wz = state.wz(i, j);
+          if constexpr (decltype(apply_deadzone)::value) {
+            models::applyEffectiveSpeedDeadzone(vx, vy, wz, settings_.effective_speed);
+          }
+          float dx = vx * cosine;
+          float dy = vx * sine;
+          if (holonomic) {
+            dx -= vy * sine;
+            dy += vy * cosine;
+          }
+          x += dx * model_dt;
+          y += dy * model_dt;
+          yaw_delta += wz * model_dt;
+          yaw = yaw_delta + initial_yaw;
+          trajectories.x(i, j) = initial_x + x;
+          trajectories.y(i, j) = initial_y + y;
+          trajectories.yaws(i, j) = yaw;
+        }
       }
-      x += dx * model_dt;
-      y += dy * model_dt;
-      yaw_delta += state.wz(i, j) * model_dt;
-      yaw = yaw_delta + initial_yaw;
-      trajectories.x(i, j) = initial_x + x;
-      trajectories.y(i, j) = initial_y + y;
-      trajectories.yaws(i, j) = yaw;
-    }
+    };
+  if (settings_.effective_speed.enabled()) {
+    integrate(std::true_type{});
+  } else {
+    integrate(std::false_type{});
   }
 }
 

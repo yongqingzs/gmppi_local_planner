@@ -209,6 +209,12 @@ AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::St
   }
   controller_configured_ = true;
   controller_.configure(shared_from_this(), "FollowPath", tf_, costmap_);
+  if (!path_output_ && controller_.getEffectiveSpeedLimits().enabled()) {
+    RCLCPP_INFO(
+      get_logger(),
+      "Using FollowPath effective speed limits; ignoring legacy cmd_deadzone_x, "
+      "cmd_deadzone_y and cmd_min_effective_speed");
+  }
   createInterfaces();
   return CallbackReturn::SUCCESS;
 }

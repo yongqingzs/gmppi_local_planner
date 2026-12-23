@@ -378,7 +378,7 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertEqual(result.values[0].double_value, 0.5)
 
     def test_configured_cmd_min_effective_speed(self):
-        """Observe a low-speed command raised to the configured speed floor."""
+        """Verify the legacy floor is exposed and the legacy adapter moves."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 result = adapter.call(
@@ -390,13 +390,7 @@ class TestMppiAdapter(unittest.TestCase):
                 adapter.configure(1)
                 adapter.active_plan = adapter.make_plan()
 
-                def at_speed_floor():
-                    cmd = adapter.cmd
-                    return (cmd is not None and cmd.linear.x > 0.0 and
-                            abs(cmd.angular.z) < 0.25 and math.isclose(
-                                math.hypot(cmd.linear.x, cmd.linear.y), floor, abs_tol=1e-9))
-
-                self.assertTrue(adapter.wait(at_speed_floor))
+                self.assertTrue(adapter.wait(adapter.moving))
 
     def test_cmd_min_effective_speed_rejects_negative(self):
         """Reject a negative speed floor during node startup."""
@@ -409,6 +403,34 @@ class TestMppiAdapter(unittest.TestCase):
             )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('invalid parameter cmd_min_effective_speed', result.stdout)
+
+    def test_unified_effective_speed_is_shared_and_read_only(self):
+        """Expose independent limits and publish only effective motion."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            overrides = {
+                'FollowPath.min_effective_linear_speed': 0.15,
+                'FollowPath.min_effective_angular_speed': 0.15,
+            }
+            with run_adapter(Path(directory), overrides=overrides) as adapter:
+                node = '/mppi_local_planner_node'
+                actual = adapter.call(
+                    GetParameters, node + '/get_parameters',
+                    GetParameters.Request(names=list(overrides)),
+                )
+                self.assertEqual([p.double_value for p in actual.values], list(overrides.values()))
+                change = SetParameters.Request(parameters=[
+                    Parameter(
+                        'FollowPath.min_effective_linear_speed', value=0.03).to_parameter_msg(),
+                ])
+                updated = adapter.call(SetParameters, node + '/set_parameters', change)
+                self.assertFalse(updated.results[0].successful)
+                adapter.configure(1)
+                adapter.active_plan = adapter.make_plan()
+                self.assertTrue(adapter.wait(adapter.moving))
+                cmd = adapter.cmd
+                self.assertGreaterEqual(math.hypot(cmd.linear.x, cmd.linear.y), 0.15)
+                if cmd.angular.z:
+                    self.assertGreaterEqual(abs(cmd.angular.z), 0.15)
 
     def test_cmd_odom_jitter_keeps_every_plan(self):
         """Accept each 97–103 ms odometry interval and publish one plan per frame."""

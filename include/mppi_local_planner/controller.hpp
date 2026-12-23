@@ -109,6 +109,11 @@ public:
     return optimizer_.getLastOptimalControlSequence();
   }
 
+  models::EffectiveSpeedLimits getEffectiveSpeedLimits() const
+  {
+    return optimizer_.getEffectiveSpeedLimits();
+  }
+
   double getModelDt() const {return optimizer_.getModelDt();}
   models::ControlConstraints getActiveConstraints() const {return optimizer_.getActiveConstraints();}
 
