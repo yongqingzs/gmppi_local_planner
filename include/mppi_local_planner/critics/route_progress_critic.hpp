@@ -16,8 +16,8 @@
 #ifndef MPPI_LOCAL_PLANNER__CRITICS__ROUTE_PROGRESS_CRITIC_HPP_
 #define MPPI_LOCAL_PLANNER__CRITICS__ROUTE_PROGRESS_CRITIC_HPP_
 
-#include <array>
 #include <optional>
+#include <vector>
 
 #include "Eigen/Core"
 #include "mppi_local_planner/critic_function.hpp"
@@ -32,23 +32,19 @@ public:
   void score(CriticData & data) override;
 
 private:
-  struct GateFrame
-  {
-    const CriticData * input;
-    const models::Path * path;
-    size_t sequence;
-    geometry_msgs::msg::PoseStamped pose;
-    std::optional<std::array<Eigen::Vector2f, 2>> detour;
-  };
-
-  bool updateDetour(CriticData & data);
+  bool updateGuide(CriticData & data);
   xt::xtensor<float, 1> scoreRoute(CriticData & data) const;
-  xt::xtensor<float, 1> scoreDetour(CriticData & data) const;
+  xt::xtensor<float, 1> scoreGuide(const CriticData & data) const;
   xt::xtensor<float, 1> scoreGoal(const CriticData & data) const;
 
-  std::optional<GateFrame> gate_frame_;
-  double enter_speed_, exit_speed_, blockage_distance_;
-  double gate_reset_time_, gate_reset_distance_, gate_reset_angle_;
+  const CriticData * guide_input_{nullptr};
+  size_t guide_sequence_{0};
+  std::vector<Eigen::Vector2f> guide_;
+  Eigen::Vector2f blockage_, guide_side_, obstacle_window_;
+  std::optional<Eigen::Vector2f> obstacle_center_;
+  float lateral_motion_{0.0f};
+  geometry_msgs::msg::PoseStamped guide_pose_;
+  double blockage_distance_;
   float weight_, lookahead_distance_, path_align_weight_, goal_approach_distance_;
   float route_heading_weight_, route_heading_deadband_;
   float goal_angle_weight_, backward_penalty_, vx_max_;

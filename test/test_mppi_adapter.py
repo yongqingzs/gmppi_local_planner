@@ -1144,8 +1144,14 @@ class TestMppiAdapter(unittest.TestCase):
 
     def test_path_output_braking_corridor(self):
         """Shorten a high-speed path only when an obstacle is within braking range."""
-        # Isolate follower path limiting from MPPI's own obstacle avoidance.
-        overrides = {'FollowPath.Terrain25DCritic.enabled': 'false'}
+        # Coast straight to isolate the follower's path limiter from the optimizer.
+        overrides = {
+            'FollowPath.Terrain25DCritic.enabled': 'false',
+            'FollowPath.ax_min': 0.0,
+            'FollowPath.ax_max': 0.0,
+            'FollowPath.vy_max': 0.0,
+            'FollowPath.wz_max': 0.0,
+        }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
                 plan = adapter.make_plan(45)

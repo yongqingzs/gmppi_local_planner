@@ -1436,7 +1436,7 @@ TEST_F(RouteProgressCriticTest, PenalizesMeanBackwardVelocityUsingParentLimit)
   EXPECT_NEAR(costs(1) - costs(0), 10.0f * 1.5f * 0.2f / 2.0f, 1e-5f);
 }
 
-class RouteProgressGateTest : public RouteProgressCriticTest
+class RouteProgressGuideTest : public RouteProgressCriticTest
 {
 protected:
   void SetUp() override
@@ -1453,7 +1453,6 @@ protected:
       {0.0f, 0.15f, 0.30f, 0.45f, 0.60f}};
     trajectories.y = {{0.0f, -0.12f, -0.24f, -0.36f, -0.48f},
       {0.0f, 0.12f, 0.24f, 0.36f, 0.48f}};
-    markObstacle(0.75);
   }
 
   void markObstacle(double front, bool full_width = false)
@@ -1490,60 +1489,117 @@ protected:
   }
 };
 
-TEST_F(RouteProgressGateTest, ActivatesFromRestForAnObstacleBetweenWaypoints)
+TEST_F(RouteProgressGuideTest, ClearRouteUsesExactBaselineScore)
 {
+  markObstacle(3.5);
+  nextSolve(0.8);
+  expectBaselineScore();
+}
+
+TEST_F(RouteProgressGuideTest, DetectsBlockageAtHighSpeed)
+{
+  markObstacle(2.0);
+  data.measured_planar_speed = 0.9;
+  nextSolve(0.9);
+  EXPECT_LT(costs(0), costs(1));
+}
+
+TEST_F(RouteProgressGuideTest, ChoosesTheOpenSideOfAHeadOnObstacle)
+{
+  markObstacle(0.75);
   nextSolve(0.0);
   EXPECT_LT(costs(0), costs(1));
 }
 
-TEST_F(RouteProgressGateTest, HighSpeedUsesExactBaselineScore)
+TEST_F(RouteProgressGuideTest, PrefersTheTrailingSideOfACrossingObstacle)
 {
-  nextSolve(0.6, 0.8);
-  expectBaselineScore();
+  auto * map = costmap_ros->getLayeredCostmap()->getCostmap();
+  const auto place_obstacle = [&](float lateral) {
+      for (unsigned int x = 0; x < map->getSizeInCellsX(); ++x) {
+        for (unsigned int y = 0; y < map->getSizeInCellsY(); ++y) {
+          double px, py;
+          map->mapToWorld(x, y, px, py);
+          const bool blocked = std::hypot(px - 1.15, py - lateral) < 0.22;
+          map->setCost(x, y, blocked ? nav2_costmap_2d::LETHAL_OBSTACLE : 0);
+        }
+      }
+    };
 
-  // Open-loop rollouts can start at a speed different from the measured one.
-  data.measured_planar_speed = 1.0;
-  nextSolve(0.0);
-  expectBaselineScore();
+  place_obstacle(-0.28f);
+  nextSolve(0.8);
+  ASSERT_LT(costs(1), costs(0));
+  place_obstacle(-0.13f);
+  nextSolve(0.8);
+  EXPECT_LT(costs(0), costs(1));
 }
 
-TEST_F(RouteProgressGateTest, HysteresisPreservesEitherStateAndReleasesAtExitSpeed)
+TEST_F(RouteProgressGuideTest, PreservesAClearPassageBetweenNativeObstacleCells)
 {
-  nextSolve(0.5);
-  expectBaselineScore();
-  nextSolve(0.35);
+  auto * layered = costmap_ros->getLayeredCostmap();
+  layered->setFootprint(nav2_costmap_2d::makeFootprintFromRadius(0.29));
+  auto * map = layered->getCostmap();
+  for (unsigned int x = 0; x < map->getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < map->getSizeInCellsY(); ++y) {
+      double px, py;
+      map->mapToWorld(x, y, px, py);
+      const bool obstacle = (px > 0.75) && (px < 1.05) && (py > -0.15) && (py < 0.30);
+      const bool wall = (py < -0.95) || (py > 0.45);
+      map->setCost(x, y, obstacle || wall ? nav2_costmap_2d::LETHAL_OBSTACLE : 0);
+    }
+  }
+
+  nextSolve(0.8);
   EXPECT_LT(costs(0), costs(1));
-  nextSolve(0.5);
-  EXPECT_LT(costs(0), costs(1));
-  nextSolve(0.65);
-  expectBaselineScore();
-  nextSolve(0.5);
-  expectBaselineScore();
 }
 
-TEST_F(RouteProgressGateTest, RequiresNearbyHardBlockageAndAClearDetour)
+TEST_F(RouteProgressGuideTest, DetoursBeyondThePreviousLookaheadCostLimit)
 {
-  nextSolve(0.0);
-  ASSERT_LT(costs(0), costs(1));
-  markObstacle(2.25);
-  nextSolve(0.5);
-  expectBaselineScore();
-  nextSolve(0.0);
-  expectBaselineScore();
+  param_handler.start();
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.RouteProgressCritic.lookahead_distance", 2.0)).successful);
+  auto * map = costmap_ros->getLayeredCostmap()->getCostmap();
+  for (unsigned int x = 0; x < map->getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < map->getSizeInCellsY(); ++y) {
+      double px, py;
+      map->mapToWorld(x, y, px, py);
+      // A 1.2 m offset is required in both directions around this wall.
+      const bool blocked = px > 0.65 && px < 1.35 && py > -0.95;
+      map->setCost(x, y, blocked ? nav2_costmap_2d::LETHAL_OBSTACLE : 0);
+    }
+  }
+
+  nextSolve(0.8);
+  EXPECT_LT(costs(0), costs(1));
+}
+
+TEST_F(RouteProgressGuideTest, RejoinsBeforeAnOutOfMapWaypoint)
+{
+  path.x(1) = 15.0f;
+  path.x(2) = 16.0f;
+  path.x(3) = 17.0f;
+  markObstacle(0.75);
+  nextSolve(0.8);
+  EXPECT_LT(costs(0), costs(1));
+}
+
+TEST_F(RouteProgressGuideTest, FallsBackToRouteScoreWhenNoGuideExists)
+{
   markObstacle(0.75, true);
-  nextSolve(0.0);
+  nextSolve(0.8);
   expectBaselineScore();
 }
 
-TEST_F(RouteProgressGateTest, IgnoresBlockageBehindTheRobotOnThePrunedPath)
+TEST_F(RouteProgressGuideTest, IgnoresBlockageBehindTheRobotOnThePrunedPath)
 {
+  markObstacle(0.75);
   state.pose.pose.position.x = 1.5;
   nextSolve(0.0);
   expectBaselineScore();
 }
 
-TEST_F(RouteProgressGateTest, ReusesFirstIterationOnlyWithinTheSameSolve)
+TEST_F(RouteProgressGuideTest, ReusesFirstIterationOnlyWithinTheSameSolve)
 {
+  markObstacle(0.75);
   nextSolve(0.0);
   ASSERT_LT(costs(0), costs(1));
   const auto active_costs = costs;
@@ -1559,25 +1615,6 @@ TEST_F(RouteProgressGateTest, ReusesFirstIterationOnlyWithinTheSameSolve)
   critic.score(data);
   expectBaselineScore();
   nextSolve(0.0);
-  expectBaselineScore();
-}
-
-TEST_F(RouteProgressGateTest, ClearsHysteresisAfterSkippedFramesOrPoseJumps)
-{
-  nextSolve(0.0);
-  ASSERT_LT(costs(0), costs(1));
-  ++data.solve_sequence;
-  nextSolve(0.5);
-  expectBaselineScore();
-  nextSolve(0.0);
-  ASSERT_LT(costs(0), costs(1));
-  state.pose.header.stamp.nanosec += 150000000;
-  nextSolve(0.5);
-  expectBaselineScore();
-  nextSolve(0.0);
-  ASSERT_LT(costs(0), costs(1));
-  state.pose.pose.position.z = 1.0;
-  nextSolve(0.5);
   expectBaselineScore();
 }
 
