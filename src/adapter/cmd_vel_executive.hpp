@@ -95,25 +95,30 @@ public:
     geometry_msgs::msg::Twist odom, Clock::time_point now = Clock::now())
   {
     const std::scoped_lock lock(mutex_);
-    const auto & limits = limits_.effective_speed;
-    if (!limits.enabled() || !enabled_ || failed_) {
+    if (!enabled_ || failed_) {
       return odom;
     }
     expirePlan(now);
-    if (planned_at_ == Clock::time_point{}) {
+    if (planned_at_ == Clock::time_point{} || !limits_.effective_speed.enabled()) {
       return odom;
     }
-    const double linear = std::hypot(odom.linear.x, odom.linear.y);
-    if (static_cast<float>(linear) < limits.linear &&
-      std::hypot(static_cast<double>(last_.vx), static_cast<double>(last_.vy)) > linear)
-    {
-      odom.linear.x = last_.vx;
-      odom.linear.y = last_.vy;
+    const float tau = std::chrono::duration<float>(plan_timeout).count();
+    const auto & c = limits_.constraints;
+    if (c.ax_max > 0.0f && c.ax_min < 0.0f) {
+      const auto odom_vx = static_cast<float>(odom.linear.x);
+      const float lo = odom_vx + tau * (odom_vx > 0.0f ? c.ax_min : -c.ax_max);
+      const float hi = odom_vx + tau * (odom_vx < 0.0f ? -c.ax_min : c.ax_max);
+      odom.linear.x = std::clamp(last_.vx, lo, hi);
     }
-    if (static_cast<float>(std::abs(odom.angular.z)) < limits.angular &&
-      std::abs(last_.wz) > std::abs(odom.angular.z))
-    {
-      odom.angular.z = last_.wz;
+    if (c.ay_max > 0.0f && c.ay_min < 0.0f) {
+      const auto odom_vy = static_cast<float>(odom.linear.y);
+      const float lo = odom_vy + tau * (odom_vy > 0.0f ? c.ay_min : -c.ay_max);
+      const float hi = odom_vy + tau * (odom_vy < 0.0f ? -c.ay_min : c.ay_max);
+      odom.linear.y = std::clamp(last_.vy, lo, hi);
+    }
+    if (c.az_max > 0.0f) {
+      const auto odom_wz = static_cast<float>(odom.angular.z);
+      odom.angular.z = std::clamp(last_.wz, odom_wz - tau * c.az_max, odom_wz + tau * c.az_max);
     }
     return odom;
   }

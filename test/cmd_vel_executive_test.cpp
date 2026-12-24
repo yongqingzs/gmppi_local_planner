@@ -46,7 +46,9 @@ TEST(CmdVelExecutive, ReplansFromContinuousSpeedAcrossThreeSolvePeriods)
   odom.linear.y = -0.12;
   odom.angular.z = 0.15;
   const auto feedback = executive.planningSpeed(odom, start + 151ms);
-  EXPECT_EQ(feedback, odom);
+  EXPECT_NEAR(feedback.linear.x, command.linear.x, 1e-6);
+  EXPECT_EQ(feedback.linear.y, 0.0);
+  EXPECT_NEAR(feedback.angular.z, command.angular.z, 1e-6);
 
   odom = geometry_msgs::msg::Twist{};
   EXPECT_GT(executive.planningSpeed(odom, start + 399ms).linear.x, 0.15);
@@ -70,6 +72,63 @@ TEST(CmdVelExecutive, ReplansFromContinuousSpeedAcrossThreeSolvePeriods)
   EXPECT_EQ(executive.planningSpeed(odom, start + 520ms), odom);
 }
 
+TEST(CmdVelExecutive, AnchorsToCurrentCommandDuringHighSpeedBraking)
+{
+  CmdVelExecutive executive;
+  executive.updateLimits({
+      {2.2f, -0.25f, 0.5f, 1.5f, 1.2f, -1.6f, 1.2f, -1.2f, 2.5f},
+      {}, 2.2, 0.05, 0.05, 0.17, {0.15f, 0.15f}});
+  geometry_msgs::msg::Twist odom, command;
+  const auto publish = [&](const auto & value) {command = value;};
+  executive.stop(publish);
+  models::ControlSequence sequence;
+  sequence.reset(1);
+  sequence.vx(0) = 1.55f;
+  const auto start = CmdVelExecutive::Clock::time_point{} + 1s;
+  for (int step = 0; step < 65; ++step) {
+    executive.accept(sequence, 0.05, true, start + step * 20ms);
+    executive.tick(publish, start + step * 20ms);
+  }
+  ASSERT_NEAR(command.linear.x, 1.55, 1e-6);
+  sequence.vx(0) = 1.39f;
+  executive.accept(sequence, 0.05, true, start + 1300ms);
+  for (int step = 65; step < 70; ++step) {
+    executive.tick(publish, start + step * 20ms);
+  }
+  ASSERT_NEAR(command.linear.x, 1.39, 1e-6);
+  odom.linear.x = 1.60;
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    const auto now = start + 1400ms + cycle * 100ms;
+    const auto anchor = executive.planningSpeed(odom, now);
+    EXPECT_NEAR(anchor.linear.x, 1.39, 1e-6);
+    sequence.vx(0) = anchor.linear.x;
+    executive.accept(sequence, 0.05, true, now);
+    executive.tick(publish, now);
+    EXPECT_NEAR(command.linear.x, 1.39, 1e-6);
+  }
+}
+
+TEST(CmdVelExecutive, BoundsPlanningSpeedWhenOdometryStalls)
+{
+  CmdVelExecutive executive;
+  executive.updateLimits({
+      {2.2f, -0.25f, 0.5f, 1.5f, 1.2f, -1.6f, 1.2f, -1.2f, 2.5f},
+      {}, 2.2, 0.05, 0.05, 0.17, {0.15f, 0.15f}});
+  geometry_msgs::msg::Twist command, odom;
+  const auto publish = [&](const auto & value) {command = value;};
+  executive.stop(publish);
+  models::ControlSequence sequence;
+  sequence.reset(1);
+  sequence.vx(0) = 1.50f;
+  const auto start = CmdVelExecutive::Clock::time_point{} + 1s;
+  for (int step = 0; step < 63; ++step) {
+    executive.accept(sequence, 0.05, true, start + step * 20ms);
+    executive.tick(publish, start + step * 20ms);
+  }
+  ASSERT_NEAR(command.linear.x, 1.50, 1e-6);
+  EXPECT_NEAR(executive.planningSpeed(odom, start + 1300ms).linear.x, 0.36, 1e-6);
+}
+
 TEST(CmdVelExecutive, ZeroUnifiedLimitsPreserveTheLegacyFloor)
 {
   CmdVelExecutive executive;
@@ -86,6 +145,9 @@ TEST(CmdVelExecutive, ZeroUnifiedLimitsPreserveTheLegacyFloor)
   executive.accept(sequence, 0.05, true);
   executive.tick(publish);
   EXPECT_EQ(command.linear.x, static_cast<double>(0.17f));
+  geometry_msgs::msg::Twist odom;
+  odom.linear.x = 0.08;
+  EXPECT_EQ(executive.planningSpeed(odom), odom);
 
   executive.stop(publish);
   sequence.vx(0) = 0.0f;
