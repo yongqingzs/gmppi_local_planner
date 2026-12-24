@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
@@ -9,9 +9,9 @@
 #include <nlohmann/json.hpp>
 
 #include "adapter_node.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 namespace
@@ -403,4 +403,4 @@ bool AdapterNode::blockedByInputGuard(Clock::time_point time)
          (guard_stop_ || (guard_fail_closed_ && elapsed(time, guard_received_) > guard_timeout_)));
 }
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

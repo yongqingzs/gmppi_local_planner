@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# Copyright 2026 mppi_local_planner contributors
+# Copyright 2026 gmppi_local_planner contributors
 # SPDX-License-Identifier: MIT
 
 """Replay a D1M rosbag in a local ROS domain and report planner verification metrics."""
@@ -40,7 +40,7 @@ import yaml
 
 NS = 10**9
 SYNC_TOLERANCE_NS = NS // 4
-COSTMAP = '/mppi_local_planner_node/costmap'
+COSTMAP = '/gmppi_local_planner_node/costmap'
 RECORDED_CMD_TOPICS = ('/cmd_vel_nav', '/cmd_vel')
 REQUIRED = {'/terrain_map', '/odometry_horizon'}
 INPUTS = REQUIRED | {
@@ -758,10 +758,10 @@ def parse_args():
 
 def evaluate(args, info, types):
     """Run one subprocess and shut it down even after failed checks."""
-    pkg = 'mppi_local_planner'
+    pkg = 'gmppi_local_planner'
     config = args.config or Path(get_package_share_directory(pkg)) / 'config/d1m_mppi.yaml'
-    params = yaml.safe_load(config.read_text())['mppi_local_planner_node']['ros__parameters']
-    executable = Path(get_package_prefix(pkg)) / 'lib' / pkg / 'mppi_local_planner_node'
+    params = yaml.safe_load(config.read_text())['gmppi_local_planner_node']['ros__parameters']
+    executable = Path(get_package_prefix(pkg)) / 'lib' / pkg / 'gmppi_local_planner_node'
     command = [str(executable), '--ros-args', '--params-file', str(config),
                '-p', 'output_mode:=cmd_vel', '-p', 'use_sim_time:=true',
                '-p', 'local_costmap.always_send_full_costmap:=true']

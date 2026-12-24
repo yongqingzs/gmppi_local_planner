@@ -17,8 +17,8 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/tools/path_handler.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/tools/path_handler.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 #include "tf2_ros/transform_broadcaster.h"
 
 // Tests path handling
@@ -31,7 +31,7 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 class PathHandlerWrapper : public PathHandler
 {

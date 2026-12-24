@@ -17,7 +17,7 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/tools/parameters_handler.hpp"
+#include "gmppi_local_planner/tools/parameters_handler.hpp"
 
 // Tests parameter handler object
 
@@ -30,7 +30,7 @@ public:
 
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 class ParametersHandlerWrapper : public ParametersHandler
 {
@@ -48,7 +48,7 @@ public:
   }
 };
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 TEST(ParameterHandlerTest, asTypeConversionTest)
 {

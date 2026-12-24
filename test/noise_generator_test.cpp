@@ -18,11 +18,11 @@
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
-#include "mppi_local_planner/tools/noise_generator.hpp"
-#include "mppi_local_planner/tools/parameters_handler.hpp"
-#include "mppi_local_planner/models/optimizer_settings.hpp"
-#include "mppi_local_planner/models/state.hpp"
-#include "mppi_local_planner/models/control_sequence.hpp"
+#include "gmppi_local_planner/tools/noise_generator.hpp"
+#include "gmppi_local_planner/tools/parameters_handler.hpp"
+#include "gmppi_local_planner/models/optimizer_settings.hpp"
+#include "gmppi_local_planner/models/state.hpp"
+#include "gmppi_local_planner/models/control_sequence.hpp"
 
 // Tests noise generator object
 
@@ -34,13 +34,13 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 TEST(NoiseGeneratorTest, NoiseGeneratorLifecycle)
 {
   // Tests shuts down internal thread cleanly
   NoiseGenerator generator;
-  mppi_local_planner::models::OptimizerSettings settings;
+  gmppi_local_planner::models::OptimizerSettings settings;
   settings.batch_size = 100;
   settings.time_steps = 25;
 
@@ -60,7 +60,7 @@ TEST(NoiseGeneratorTest, NoiseGeneratorMain)
   node->declare_parameter("test_name.regenerate_noises", rclcpp::ParameterValue(true));
   ParametersHandler handler(node);
   NoiseGenerator generator;
-  mppi_local_planner::models::OptimizerSettings settings;
+  gmppi_local_planner::models::OptimizerSettings settings;
   settings.batch_size = 100;
   settings.time_steps = 25;
   settings.sampling_std.vx = 0.1;
@@ -68,7 +68,7 @@ TEST(NoiseGeneratorTest, NoiseGeneratorMain)
   settings.sampling_std.wz = 0.1;
 
   // Populate a potential control sequence
-  mppi_local_planner::models::ControlSequence control_sequence;
+  gmppi_local_planner::models::ControlSequence control_sequence;
   control_sequence.reset(25);
   for (unsigned int i = 0; i != control_sequence.vx.shape(0); i++) {
     control_sequence.vx(i) = i;
@@ -76,7 +76,7 @@ TEST(NoiseGeneratorTest, NoiseGeneratorMain)
     control_sequence.wz(i) = i;
   }
 
-  mppi_local_planner::models::State state;
+  gmppi_local_planner::models::State state;
   state.reset(settings.batch_size, settings.time_steps);
 
   // Request an update with no noise yet generated, should result in identical outputs

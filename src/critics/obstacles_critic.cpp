@@ -14,11 +14,11 @@
 // limitations under the License.
 
 #include <cmath>
-#include "mppi_local_planner/critics/obstacles_critic.hpp"
+#include "gmppi_local_planner/critics/obstacles_critic.hpp"
 #include "nav2_costmap_2d/inflation_layer.hpp"
 #include "nav2_core/controller_exceptions.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 void ObstaclesCritic::initialize()
@@ -242,10 +242,10 @@ CollisionCost ObstaclesCritic::costAtPose(float x, float y, float theta)
   return collision_cost;
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::ObstaclesCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::ObstaclesCritic,
+  gmppi_local_planner::CriticFunction)

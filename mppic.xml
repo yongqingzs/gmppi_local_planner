@@ -1,6 +1,6 @@
 <class_libraries>
-  <library path="mppi_local_planner_core">
-    <class type="mppi_local_planner::MPPIController" base_class_type="nav2_core::Controller">
+  <library path="gmppi_local_planner_core">
+    <class type="gmppi_local_planner::MPPIController" base_class_type="nav2_core::Controller">
       <description>MPPI Controller for Nav2</description>
     </class>
   </library>

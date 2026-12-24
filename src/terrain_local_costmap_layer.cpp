@@ -1,7 +1,7 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
-#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "gmppi_local_planner/terrain_local_costmap_layer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +25,7 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "tf2_ros/buffer.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 namespace
 {
@@ -400,6 +400,6 @@ void TerrainLocalCostmapLayer::updateCosts(
   }
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner
 
-PLUGINLIB_EXPORT_CLASS(mppi_local_planner::TerrainLocalCostmapLayer, nav2_costmap_2d::Layer)
+PLUGINLIB_EXPORT_CLASS(gmppi_local_planner::TerrainLocalCostmapLayer, nav2_costmap_2d::Layer)

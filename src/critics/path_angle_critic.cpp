@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/path_angle_critic.hpp"
+#include "gmppi_local_planner/critics/path_angle_critic.hpp"
 
 #include <math.h>
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 using xt::evaluation_strategy::immediate;
@@ -153,10 +153,10 @@ void PathAngleCritic::score(CriticData & data)
   }
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::PathAngleCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::PathAngleCritic,
+  gmppi_local_planner::CriticFunction)

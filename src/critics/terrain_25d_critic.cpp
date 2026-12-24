@@ -18,13 +18,13 @@
 #include <cmath>
 #include <vector>
 
-#include "mppi_local_planner/critics/terrain_25d_critic.hpp"
-#include "mppi_local_planner/omni_envelope_motion_model.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/critics/terrain_25d_critic.hpp"
+#include "gmppi_local_planner/omni_envelope_motion_model.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "tf2/utils.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 namespace
@@ -346,10 +346,10 @@ void Terrain25DCritic::score(CriticData & data)
   data.fail_flag = all_collide;
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include "pluginlib/class_list_macros.hpp"
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::Terrain25DCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::Terrain25DCritic,
+  gmppi_local_planner::CriticFunction)

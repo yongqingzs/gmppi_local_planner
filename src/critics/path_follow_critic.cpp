@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/path_follow_critic.hpp"
+#include "gmppi_local_planner/critics/path_follow_critic.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <xtensor/xmath.hpp>
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 void PathFollowCritic::initialize()
@@ -83,10 +83,10 @@ void PathFollowCritic::score(CriticData & data)
   }
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::PathFollowCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::PathFollowCritic,
+  gmppi_local_planner::CriticFunction)

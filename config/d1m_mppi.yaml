@@ -1,4 +1,4 @@
-mppi_local_planner_node:
+gmppi_local_planner_node:
   ros__parameters:
     output_mode: path
     controller_frequency: 20.0
@@ -37,7 +37,7 @@ mppi_local_planner_node:
       footprint_padding: 0.05
       plugins: [terrain_layer]
       terrain_layer:
-        plugin: mppi_local_planner::TerrainLocalCostmapLayer
+        plugin: gmppi_local_planner::TerrainLocalCostmapLayer
         obstacle_traversability_threshold: 0.2
         cost_traversability_threshold: 1.0
         min_rel_z: -1.0

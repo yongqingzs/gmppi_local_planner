@@ -224,7 +224,7 @@ def run_adapter(tmp_path, output_mode='cmd_vel', *, odom_frame='map',
     executable = os.environ['MPPI_ADAPTER_EXECUTABLE']
     config = Path(os.environ['MPPI_ADAPTER_CONFIG'])
     with config.open() as config_file:
-        parameters = yaml.safe_load(config_file)['mppi_local_planner_node']['ros__parameters']
+        parameters = yaml.safe_load(config_file)['gmppi_local_planner_node']['ros__parameters']
     time_steps = parameters['FollowPath']['time_steps']
     overrides = overrides or {}
     time_steps = overrides.get('FollowPath.time_steps', time_steps)
@@ -245,7 +245,7 @@ def run_adapter(tmp_path, output_mode='cmd_vel', *, odom_frame='map',
             assert harness.wait(
                 lambda: harness.state is not None, publish_inputs=False), log.read_text()
             frequency = harness.call(
-                GetParameters, '/mppi_local_planner_node/local_costmap/get_parameters',
+                GetParameters, '/gmppi_local_planner_node/local_costmap/get_parameters',
                 GetParameters.Request(names=['update_frequency']))
             assert frequency.values[0].double_value == 0.0
             for topic in ('/tf', '/tf_static'):
@@ -285,12 +285,12 @@ def check_navigation_services_and_stop(adapter):
     for gait, expected in [(6, True), (33, False)]:
         adapter.gait.publish(Int32(data=gait))
         result = adapter.call(
-            GetParameters, '/mppi_local_planner_node/get_parameters',
+            GetParameters, '/gmppi_local_planner_node/get_parameters',
             GetParameters.Request(names=[gait_parameter]),
         )
         if result.values[0].bool_value != expected:
             assert adapter.wait(lambda: adapter.call(
-                GetParameters, '/mppi_local_planner_node/get_parameters',
+                GetParameters, '/gmppi_local_planner_node/get_parameters',
                 GetParameters.Request(names=[gait_parameter]),
             ).values[0].bool_value == expected)
 
@@ -372,7 +372,7 @@ class TestMppiAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 result = adapter.call(
-                    GetParameters, '/mppi_local_planner_node/get_parameters',
+                    GetParameters, '/gmppi_local_planner_node/get_parameters',
                     GetParameters.Request(names=['cmd_smoothing_alpha']),
                 )
                 self.assertEqual(result.values[0].double_value, 0.5)
@@ -382,7 +382,7 @@ class TestMppiAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 result = adapter.call(
-                    GetParameters, '/mppi_local_planner_node/get_parameters',
+                    GetParameters, '/gmppi_local_planner_node/get_parameters',
                     GetParameters.Request(names=['cmd_min_effective_speed']),
                 )
                 floor = result.values[0].double_value
@@ -412,7 +412,7 @@ class TestMppiAdapter(unittest.TestCase):
                 'FollowPath.min_effective_angular_speed': 0.15,
             }
             with run_adapter(Path(directory), overrides=overrides) as adapter:
-                node = '/mppi_local_planner_node'
+                node = '/gmppi_local_planner_node'
                 actual = adapter.call(
                     GetParameters, node + '/get_parameters',
                     GetParameters.Request(names=list(overrides)),
@@ -514,7 +514,7 @@ class TestMppiAdapter(unittest.TestCase):
         """Check the ROS graph, immediate handoff and stationary-robot diagnosis."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
-                node_name = 'mppi_local_planner_node'
+                node_name = 'gmppi_local_planner_node'
                 clients = adapter.node.get_client_names_and_types_by_node(node_name, '/')
                 self.assertNotIn('/nav_bridge_node/set_gait', dict(clients))
                 parameters = adapter.call(
@@ -563,7 +563,7 @@ class TestMppiAdapter(unittest.TestCase):
                     nonlocal costmap_has_obstacle
                     costmap_has_obstacle = 254 in message.data
 
-                topic = '/mppi_local_planner_node/costmap_raw'
+                topic = '/gmppi_local_planner_node/costmap_raw'
                 adapter.node.create_subscription(Costmap, topic, observe_costmap, 5)
                 adapter.node.create_subscription(
                     CostmapUpdate, topic + '_updates', observe_costmap, 5)
@@ -1204,7 +1204,7 @@ class TestMppiAdapter(unittest.TestCase):
                     nonlocal costmap_has_obstacle
                     costmap_has_obstacle = 254 in message.data
 
-                topic = '/mppi_local_planner_node/costmap_raw'
+                topic = '/gmppi_local_planner_node/costmap_raw'
                 adapter.node.create_subscription(Costmap, topic, observe_costmap, 5)
                 adapter.node.create_subscription(
                     CostmapUpdate, topic + '_updates', observe_costmap, 5)

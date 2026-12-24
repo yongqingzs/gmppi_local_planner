@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
@@ -11,12 +11,12 @@
 #include "adapter_node.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
-#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "gmppi_local_planner/terrain_local_costmap_layer.hpp"
 #include "nav2_util/node_thread.hpp"
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/int32.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 namespace
@@ -95,7 +95,7 @@ void SynchronousCostmap2DROS::syncAndPublish()
 }
 
 AdapterNode::AdapterNode()
-: LifecycleNode("mppi_local_planner_node", rclcpp::NodeOptions(), false)
+: LifecycleNode("gmppi_local_planner_node", rclcpp::NodeOptions(), false)
 {
   rcl_interfaces::msg::ParameterDescriptor output_descriptor;
   output_descriptor.read_only = true;
@@ -176,7 +176,7 @@ AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::St
         "[[0.5, 0.235], [0.5, -0.235], [-0.5, -0.235], [-0.5, 0.235]]"),
       rclcpp::Parameter("footprint_padding", 0.0),
       rclcpp::Parameter("plugins", std::vector<std::string>{"terrain_layer", "inflation_layer"}),
-      rclcpp::Parameter("terrain_layer.plugin", "mppi_local_planner::TerrainLocalCostmapLayer"),
+      rclcpp::Parameter("terrain_layer.plugin", "gmppi_local_planner::TerrainLocalCostmapLayer"),
       rclcpp::Parameter("terrain_layer.observation_timeout", terrain_timeout_),
       rclcpp::Parameter("inflation_layer.plugin", "nav2_costmap_2d::InflationLayer"),
       rclcpp::Parameter("inflation_layer.inflation_radius", 0.6),
@@ -364,4 +364,4 @@ void AdapterNode::createInterfaces()
   abort_client_ = create_client<Task>("/multi_map_nav/abort_navigation");
 }
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

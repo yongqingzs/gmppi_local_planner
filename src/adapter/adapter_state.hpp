@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -18,7 +18,7 @@
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 using Clock = std::chrono::steady_clock;
@@ -190,4 +190,4 @@ private:
   std::deque<Sample> samples_;
 };
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

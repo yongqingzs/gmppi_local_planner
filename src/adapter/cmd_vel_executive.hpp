@@ -1,8 +1,8 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
-#ifndef MPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
-#define MPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
+#ifndef GMPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
+#define GMPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
 
 #include <algorithm>
 #include <chrono>
@@ -16,10 +16,10 @@
 #include <utility>
 
 #include "geometry_msgs/msg/twist.hpp"
-#include "mppi_local_planner/models/effective_speed.hpp"
-#include "mppi_local_planner/omni_envelope_motion_model.hpp"
+#include "gmppi_local_planner/models/effective_speed.hpp"
+#include "gmppi_local_planner/omni_envelope_motion_model.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 class CmdVelExecutive
@@ -271,6 +271,6 @@ private:
   bool failed_{false};
 };
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter
 
-#endif  // MPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
+#endif  // GMPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_

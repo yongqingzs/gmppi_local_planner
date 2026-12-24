@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
@@ -10,7 +10,7 @@
 #include "adapter_node.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 void AdapterNode::field(Status & status, const std::string & key, const std::string & value)
@@ -254,4 +254,4 @@ void AdapterNode::monitorMotion(
   }
 }
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

@@ -23,7 +23,7 @@ foreach(name IN LISTS TEST_NAMES)
   )
 
   target_link_libraries(${name}
-    mppi_local_planner_core
+    gmppi_local_planner_core
   )
 
   if(${TEST_DEBUG_INFO})
@@ -35,7 +35,7 @@ endforeach()
 # This is a special case requiring linking against the critics library
 ament_add_gtest(critics_tests critics_tests.cpp)
 ament_target_dependencies(critics_tests ${dependencies_pkgs})
-target_link_libraries(critics_tests mppi_local_planner_core mppi_local_planner_critics)
+target_link_libraries(critics_tests gmppi_local_planner_core gmppi_local_planner_critics)
 if(${TEST_DEBUG_INFO})
   target_compile_definitions(critics_tests PUBLIC -DTEST_DEBUG_INFO)
 endif()
@@ -43,4 +43,4 @@ endif()
 ament_add_gtest(terrain_local_costmap_layer_test terrain_local_costmap_layer_test.cpp)
 target_compile_options(terrain_local_costmap_layer_test PRIVATE -fno-fast-math)
 ament_target_dependencies(terrain_local_costmap_layer_test ${dependencies_pkgs})
-target_link_libraries(terrain_local_costmap_layer_test mppi_local_planner_terrain_layer)
+target_link_libraries(terrain_local_costmap_layer_test gmppi_local_planner_terrain_layer)

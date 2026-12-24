@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/omni_constraint_critic.hpp"
+#include "gmppi_local_planner/critics/omni_constraint_critic.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 void OmniConstraintCritic::initialize()
@@ -64,10 +64,10 @@ void OmniConstraintCritic::score(CriticData & data)
   }
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::OmniConstraintCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::OmniConstraintCritic,
+  gmppi_local_planner::CriticFunction)

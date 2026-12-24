@@ -24,8 +24,8 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
-#include "mppi_local_planner/models/path.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/models/path.hpp"
 
 // Tests noise generator object
 
@@ -37,8 +37,8 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner::utils;  // NOLINT
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner::utils;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 class TestGoalChecker : public nav2_core::GoalChecker
 {
@@ -358,7 +358,7 @@ TEST(UtilsTests, SmootherTest)
   noisey_sequence.wz += noises;
   sequence_init = noisey_sequence;
 
-  std::array<mppi_local_planner::models::Control, 4> history, history_init;
+  std::array<gmppi_local_planner::models::Control, 4> history, history_init;
   history[3].vx = 0.1;
   history[3].vy = 0.0;
   history[3].wz = 0.3;

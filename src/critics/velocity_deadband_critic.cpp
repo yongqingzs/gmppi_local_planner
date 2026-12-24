@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/velocity_deadband_critic.hpp"
+#include "gmppi_local_planner/critics/velocity_deadband_critic.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 void VelocityDeadbandCritic::initialize()
@@ -97,9 +97,9 @@ void VelocityDeadbandCritic::score(CriticData & data)
   return;
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
-PLUGINLIB_EXPORT_CLASS(mppi_local_planner::critics::VelocityDeadbandCritic,
-  mppi_local_planner::CriticFunction)
+PLUGINLIB_EXPORT_CLASS(gmppi_local_planner::critics::VelocityDeadbandCritic,
+  gmppi_local_planner::CriticFunction)

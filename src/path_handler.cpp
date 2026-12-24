@@ -16,11 +16,11 @@
 
 #include <cmath>
 
-#include "mppi_local_planner/tools/path_handler.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/tools/path_handler.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 void PathHandler::initialize(
@@ -241,4 +241,4 @@ bool PathHandler::isWithinInversionTolerances(const geometry_msgs::msg::PoseStam
   return distance <= inversion_xy_tolerance_ && fabs(angle_distance) <= inversion_yaw_tolerance;
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

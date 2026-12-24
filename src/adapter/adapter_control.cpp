@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
@@ -8,11 +8,11 @@
 #include <utility>
 
 #include "adapter_node.hpp"
-#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "gmppi_local_planner/terrain_local_costmap_layer.hpp"
 #include "nav2_core/controller_exceptions.hpp"
 #include "nav2_costmap_2d/footprint_collision_checker.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 namespace
@@ -560,4 +560,4 @@ void AdapterNode::suspend(const char * reason)
   }
 }
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

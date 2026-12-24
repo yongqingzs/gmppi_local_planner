@@ -18,33 +18,33 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
-#include "mppi_local_planner/motion_models.hpp"
-#include "mppi_local_planner/critics/constraint_critic.hpp"
-#include "mppi_local_planner/critics/goal_angle_critic.hpp"
-#include "mppi_local_planner/critics/goal_critic.hpp"
-#include "mppi_local_planner/critics/mecanum_critic.hpp"
-#include "mppi_local_planner/critics/obstacles_critic.hpp"
-#include "mppi_local_planner/critics/omni_constraint_critic.hpp"
-#include "mppi_local_planner/critics/cost_critic.hpp"
-#include "mppi_local_planner/critics/terrain_25d_critic.hpp"
-#include "mppi_local_planner/omni_envelope_motion_model.hpp"
-#include "mppi_local_planner/critics/path_align_critic.hpp"
-#include "mppi_local_planner/critics/path_angle_critic.hpp"
-#include "mppi_local_planner/critics/path_follow_critic.hpp"
-#include "mppi_local_planner/critics/prefer_forward_critic.hpp"
-#include "mppi_local_planner/critics/route_progress_critic.hpp"
-#include "mppi_local_planner/critics/twirling_critic.hpp"
-#include "mppi_local_planner/critics/velocity_deadband_critic.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/motion_models.hpp"
+#include "gmppi_local_planner/critics/constraint_critic.hpp"
+#include "gmppi_local_planner/critics/goal_angle_critic.hpp"
+#include "gmppi_local_planner/critics/goal_critic.hpp"
+#include "gmppi_local_planner/critics/mecanum_critic.hpp"
+#include "gmppi_local_planner/critics/obstacles_critic.hpp"
+#include "gmppi_local_planner/critics/omni_constraint_critic.hpp"
+#include "gmppi_local_planner/critics/cost_critic.hpp"
+#include "gmppi_local_planner/critics/terrain_25d_critic.hpp"
+#include "gmppi_local_planner/omni_envelope_motion_model.hpp"
+#include "gmppi_local_planner/critics/path_align_critic.hpp"
+#include "gmppi_local_planner/critics/path_angle_critic.hpp"
+#include "gmppi_local_planner/critics/path_follow_critic.hpp"
+#include "gmppi_local_planner/critics/prefer_forward_critic.hpp"
+#include "gmppi_local_planner/critics/route_progress_critic.hpp"
+#include "gmppi_local_planner/critics/twirling_critic.hpp"
+#include "gmppi_local_planner/critics/velocity_deadband_critic.hpp"
 #include "utils_test.cpp"  // NOLINT
 
 // Tests the various critic plugin functions
 
 // ROS lock used from utils_test.cpp
 
-using namespace mppi_local_planner;  // NOLINT
-using namespace mppi_local_planner::critics;  // NOLINT
-using namespace mppi_local_planner::utils;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner::critics;  // NOLINT
+using namespace gmppi_local_planner::utils;  // NOLINT
 using xt::evaluation_strategy::immediate;
 
 class PathAngleCriticWrapper : public PathAngleCritic

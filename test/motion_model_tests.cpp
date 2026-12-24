@@ -21,10 +21,10 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/motion_models.hpp"
-#include "mppi_local_planner/models/state.hpp"
-#include "mppi_local_planner/models/control_sequence.hpp"
-#include "mppi_local_planner/optimizer.hpp"
+#include "gmppi_local_planner/motion_models.hpp"
+#include "gmppi_local_planner/models/state.hpp"
+#include "gmppi_local_planner/models/control_sequence.hpp"
+#include "gmppi_local_planner/optimizer.hpp"
 
 // Tests motion models
 
@@ -36,7 +36,7 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 class OmniEnvelopeTest : public ::testing::Test
 {

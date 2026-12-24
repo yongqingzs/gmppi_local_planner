@@ -22,7 +22,7 @@
 #include "gtest/gtest.h"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/optimizer.hpp"
+#include "gmppi_local_planner/optimizer.hpp"
 
 // Tests main optimizer functions
 
@@ -34,9 +34,9 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
-using namespace mppi_local_planner::critics;  // NOLINT
-using namespace mppi_local_planner::utils;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner::critics;  // NOLINT
+using namespace gmppi_local_planner::utils;  // NOLINT
 using xt::evaluation_strategy::immediate;
 
 class OptimizerTester : public Optimizer

@@ -27,10 +27,10 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
-#include "mppi_local_planner/motion_models.hpp"
-#include "mppi_local_planner/optimizer.hpp"
-#include "mppi_local_planner/tools/parameters_handler.hpp"
-#include "mppi_local_planner/controller.hpp"
+#include "gmppi_local_planner/motion_models.hpp"
+#include "gmppi_local_planner/optimizer.hpp"
+#include "gmppi_local_planner/tools/parameters_handler.hpp"
+#include "gmppi_local_planner/controller.hpp"
 
 #include "models.hpp"
 
@@ -148,11 +148,11 @@ getDummyNode(rclcpp::NodeOptions options, std::string node_name = std::string("d
 }
 
 template<typename TNode, typename TCostMap, typename TParamHandler>
-std::shared_ptr<mppi_local_planner::Optimizer> getDummyOptimizer(
+std::shared_ptr<gmppi_local_planner::Optimizer> getDummyOptimizer(
   TNode node, TCostMap costmap_ros,
   TParamHandler * params_handler)
 {
-  auto optimizer = std::make_shared<mppi_local_planner::Optimizer>();
+  auto optimizer = std::make_shared<gmppi_local_planner::Optimizer>();
   std::weak_ptr<rclcpp_lifecycle::LifecycleNode> weak_ptr_node{node};
 
   optimizer->initialize(weak_ptr_node, node->get_name(), costmap_ros, params_handler);
@@ -161,11 +161,11 @@ std::shared_ptr<mppi_local_planner::Optimizer> getDummyOptimizer(
 }
 
 template<typename TNode, typename TCostMap, typename TFBuffer, typename TParamHandler>
-mppi_local_planner::PathHandler getDummyPathHandler(
+gmppi_local_planner::PathHandler getDummyPathHandler(
   TNode node, TCostMap costmap_ros, TFBuffer tf_buffer,
   TParamHandler * params_handler)
 {
-  mppi_local_planner::PathHandler path_handler;
+  gmppi_local_planner::PathHandler path_handler;
   std::weak_ptr<rclcpp_lifecycle::LifecycleNode> weak_ptr_node{node};
 
   path_handler.initialize(weak_ptr_node, node->get_name(), costmap_ros, tf_buffer, params_handler);
@@ -174,11 +174,11 @@ mppi_local_planner::PathHandler getDummyPathHandler(
 }
 
 template<typename TNode, typename TCostMap, typename TFBuffer>
-std::shared_ptr<mppi_local_planner::MPPIController> getDummyController(
+std::shared_ptr<gmppi_local_planner::MPPIController> getDummyController(
   TNode node, TFBuffer tf_buffer,
   TCostMap costmap_ros)
 {
-  auto controller = std::make_shared<mppi_local_planner::MPPIController>();
+  auto controller = std::make_shared<gmppi_local_planner::MPPIController>();
   std::weak_ptr<rclcpp_lifecycle::LifecycleNode> weak_ptr_node{node};
 
   controller->configure(weak_ptr_node, node->get_name(), tf_buffer, costmap_ros);

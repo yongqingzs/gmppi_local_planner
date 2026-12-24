@@ -1,20 +1,32 @@
-# mppi_local_planner
+# gmppi_local_planner
 
-A ROS 2 Jazzy Model Predictive Path Integral (MPPI) local planner and Nav2
-controller. It samples and scores candidate trajectories using xtensor and xsimd.
-The controller and its critics use their own plugin registrations, so the
-package can be installed alongside the system Nav2 MPPI controller.
+**G-MPPI** (*Guided Model Predictive Path Integral*) is a ROS 2 Jazzy local
+planner and Nav2 controller built on xtensor and xsimd. It extends stock MPPI
+with a geometry-triggered local A\* guide, 2.5D terrain and three-circle
+distance-field collision checking, unified actuator deadzone modeling, and
+generic kinematic support (Omni / DiffDrive / Ackermann), with both `path` and
+direct `cmd_vel` output modes.
+
+The controller, critics, and terrain local costmap layer use their own plugin
+registrations, so the package can be installed alongside the system Nav2 MPPI
+controller.
+
+## Configuration
 
 Set the controller's `plugin` parameter to
-`mppi_local_planner::MPPIController` in your Nav2 controller server configuration.
-The `critics` parameter takes short names such as `ConstraintCritic`,
-`CostCritic`, and `PathFollowCritic`.
+`gmppi_local_planner::MPPIController` in your Nav2 controller server
+configuration, and the terrain costmap layer plugin to
+`gmppi_local_planner::TerrainLocalCostmapLayer`. The `critics` parameter takes
+short names such as `Terrain25DCritic`, `RouteProgressCritic`, and
+`TwirlingCritic`.
 
-From the workspace root, build and test with Jazzy sourced.
+## Build & Test
+
+From the workspace root, build and test with Jazzy sourced:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-colcon build --base-paths src/mppi_local_planner --packages-select mppi_local_planner --cmake-args -DCMAKE_BUILD_TYPE=Release
-colcon test --base-paths src/mppi_local_planner --packages-select mppi_local_planner --event-handlers console_direct+
-colcon test-result --test-result-base build/mppi_local_planner --verbose
+colcon build --base-paths src/gmppi_local_planner --packages-select gmppi_local_planner --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon test --base-paths src/gmppi_local_planner --packages-select gmppi_local_planner --event-handlers console_direct+
+colcon test-result --test-result-base build/gmppi_local_planner --verbose
 ```

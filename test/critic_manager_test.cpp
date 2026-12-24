@@ -17,7 +17,7 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/critic_manager.hpp"
+#include "gmppi_local_planner/critic_manager.hpp"
 
 // Tests critic manager
 
@@ -29,7 +29,7 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 class DummyCritic : public CriticFunction
 {
@@ -131,7 +131,7 @@ TEST(CriticManagerTests, BasicCriticOperations)
 
   // This should get the full namespaced name of the critics
   EXPECT_EQ(critic_manager.getFullNameWrapper("name"),
-    std::string("mppi_local_planner::critics::name"));
+    std::string("gmppi_local_planner::critics::name"));
 }
 
 TEST(CriticManagerTests, CriticLoadingTest)

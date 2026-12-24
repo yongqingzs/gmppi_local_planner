@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/tools/parameters_handler.hpp"
+#include "gmppi_local_planner/tools/parameters_handler.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 ParametersHandler::ParametersHandler(
@@ -78,4 +78,4 @@ ParametersHandler::dynamicParamsCallback(
   return result;
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

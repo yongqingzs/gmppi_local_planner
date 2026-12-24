@@ -44,7 +44,7 @@ SENSOR_RANGE = 4.0
 CONTACT_EPSILON = 1e-12
 POINT = struct.Struct('<ffff')
 NOISE_COLOR = '#7b3294'
-PLANNER_NAMES = {'mppi': 'mppi_local_planner', 'local_planner': 'local_planner'}
+PLANNER_NAMES = {'mppi': 'gmppi_local_planner', 'local_planner': 'local_planner'}
 PLANNER_COLORS = {'mppi': '#0072b2', 'local_planner': '#d55e00'}
 METRIC_COLUMNS = (
     ('termination', 'Termination'),
@@ -1217,7 +1217,7 @@ def planner_command(planner, args):
             raise FileNotFoundError(f'Parameter file missing: {config}')
         mppi_params = ['--params-file', str(config)]
         commands.append([
-            str(prefix / 'lib' / package / 'mppi_local_planner_node'), '--ros-args', *mppi_params,
+            str(prefix / 'lib' / package / 'gmppi_local_planner_node'), '--ros-args', *mppi_params,
             '-p', f'output_mode:={args.mppi_output_mode}', *sim_time,
             '-p', 'local_costmap.always_send_full_costmap:=true',
         ])

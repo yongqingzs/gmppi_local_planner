@@ -14,12 +14,12 @@
 
 #include <stdint.h>
 #include <chrono>
-#include "mppi_local_planner/controller.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/controller.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 
 // #define BENCHMARK_TESTING
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 void MPPIController::configure(
@@ -126,7 +126,7 @@ void MPPIController::setSpeedLimit(const double & speed_limit, const bool & perc
   optimizer_.setSpeedLimit(speed_limit, percentage);
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner
 
 #include "pluginlib/class_list_macros.hpp"
-PLUGINLIB_EXPORT_CLASS(mppi_local_planner::MPPIController, nav2_core::Controller)
+PLUGINLIB_EXPORT_CLASS(gmppi_local_planner::MPPIController, nav2_core::Controller)

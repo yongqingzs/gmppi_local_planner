@@ -17,7 +17,7 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/tools/trajectory_visualizer.hpp"
+#include "gmppi_local_planner/tools/trajectory_visualizer.hpp"
 
 // Tests trajectory visualization
 
@@ -29,7 +29,7 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner;  // NOLINT
+using namespace gmppi_local_planner;  // NOLINT
 
 TEST(TrajectoryVisualizerTests, StateTransition)
 {

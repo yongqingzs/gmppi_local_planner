@@ -1,63 +1,63 @@
 <class_libraries>
-  <library path="mppi_local_planner_critics">
+  <library path="gmppi_local_planner_critics">
 
-    <class type="mppi_local_planner::critics::ObstaclesCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::ObstaclesCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for obstacle avoidance</description>
     </class>
 
-    <class type="mppi_local_planner::critics::CostCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::CostCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for obstacle avoidance using costmap score</description>
     </class>
 
-    <class type="mppi_local_planner::critics::Terrain25DCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::Terrain25DCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for terrain traversability and clearance from lethal cells</description>
     </class>
 
-    <class type="mppi_local_planner::critics::RouteProgressCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::RouteProgressCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for normalized route progress and goal approach</description>
     </class>
 
-    <class type="mppi_local_planner::critics::GoalCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::GoalCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for driving towards the goal</description>
     </class>
 
-    <class type="mppi_local_planner::critics::GoalAngleCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::GoalAngleCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for achieving the goal heading angle</description>
     </class>
 
-    <class type="mppi_local_planner::critics::PathAlignCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::PathAlignCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for aligning to path</description>
     </class>
 
-    <class type="mppi_local_planner::critics::PathAngleCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::PathAngleCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for tracking the path in the correct heading</description>
     </class>
 
-    <class type="mppi_local_planner::critics::PathFollowCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::PathFollowCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for driving towards the goal that is furthest among trajectories nearest path points</description>
     </class>
 
-    <class type="mppi_local_planner::critics::PreferForwardCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::PreferForwardCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description></description>
     </class>
 
-    <class type="mppi_local_planner::critics::TwirlingCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::TwirlingCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for preventing twirling behavior when using omnidirectional models</description>
     </class>
 
-    <class type="mppi_local_planner::critics::MecanumCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::MecanumCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for bounding the translational and rotational velocity of mecanum models</description>
     </class>
 
-    <class type="mppi_local_planner::critics::OmniConstraintCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::OmniConstraintCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for bounding the translational velocity of omnidirectional models</description>
     </class>
 
-    <class type="mppi_local_planner::critics::ConstraintCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::ConstraintCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for incentivizing moving within kinematic and dynamic bounds</description>
     </class>
 
-    <class type="mppi_local_planner::critics::VelocityDeadbandCritic" base_class_type="mppi_local_planner::CriticFunction">
+    <class type="gmppi_local_planner::critics::VelocityDeadbandCritic" base_class_type="gmppi_local_planner::CriticFunction">
       <description>mppi critic for restricting command velocities in deadband range</description>
     </class>
 

@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <chrono>
@@ -13,7 +13,7 @@
 #include "adapter_node.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 namespace
@@ -346,4 +346,4 @@ void AdapterNode::publishPolicy(const std::string & id)
     Json{{"schema_version", 1}, {"command_id", id}, {"policy", policy_}}.dump()));
 }
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

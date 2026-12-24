@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5)
-project(mppi_local_planner)
+project(gmppi_local_planner)
 
 add_definitions(-DXTENSOR_ENABLE_XSIMD)
 add_definitions(-DXTENSOR_USE_XSIMD)
@@ -80,7 +80,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   add_compile_options(-finline-limit=10000000)
 endif()
 
-add_library(mppi_local_planner_core SHARED
+add_library(gmppi_local_planner_core SHARED
   src/controller.cpp
   src/optimizer.cpp
   src/critic_manager.cpp
@@ -90,7 +90,7 @@ add_library(mppi_local_planner_core SHARED
   src/noise_generator.cpp
 )
 
-add_library(mppi_local_planner_critics SHARED
+add_library(gmppi_local_planner_critics SHARED
   src/critics/obstacles_critic.cpp
   src/critics/cost_critic.cpp
   src/critics/terrain_25d_critic.cpp
@@ -108,11 +108,11 @@ add_library(mppi_local_planner_critics SHARED
   src/critics/omni_constraint_critic.cpp
 )
 
-add_library(mppi_local_planner_terrain_layer SHARED
+add_library(gmppi_local_planner_terrain_layer SHARED
   src/terrain_local_costmap_layer.cpp
 )
-target_compile_options(mppi_local_planner_terrain_layer PRIVATE -fno-fast-math)
-ament_target_dependencies(mppi_local_planner_terrain_layer
+target_compile_options(gmppi_local_planner_terrain_layer PRIVATE -fno-fast-math)
+ament_target_dependencies(gmppi_local_planner_terrain_layer
   rclcpp
   rclcpp_lifecycle
   nav2_costmap_2d
@@ -124,7 +124,7 @@ ament_target_dependencies(mppi_local_planner_terrain_layer
   tf2_geometry_msgs
 )
 
-set(libraries mppi_local_planner_core mppi_local_planner_critics)
+set(libraries gmppi_local_planner_core gmppi_local_planner_critics)
 
 foreach(lib IN LISTS libraries)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -138,14 +138,14 @@ foreach(lib IN LISTS libraries)
   ament_target_dependencies(${lib} ${dependencies_pkgs})
 endforeach()
 
-install(TARGETS mppi_local_planner_core mppi_local_planner_critics mppi_local_planner_terrain_layer
+install(TARGETS gmppi_local_planner_core gmppi_local_planner_critics gmppi_local_planner_terrain_layer
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
 )
 
-add_executable(mppi_local_planner_node
-  src/mppi_local_planner_node.cpp
+add_executable(gmppi_local_planner_node
+  src/gmppi_local_planner_node.cpp
   src/adapter/adapter_interfaces.cpp
   src/adapter/adapter_lifecycle.cpp
   src/adapter/adapter_guards.cpp
@@ -153,14 +153,14 @@ add_executable(mppi_local_planner_node
   src/adapter/adapter_monitoring.cpp
   src/adapter/adapter_control.cpp
 )
-target_compile_options(mppi_local_planner_node PRIVATE -fno-fast-math)
-target_link_libraries(mppi_local_planner_node
-  mppi_local_planner_core mppi_local_planner_terrain_layer nlohmann_json::nlohmann_json)
-ament_target_dependencies(mppi_local_planner_node
+target_compile_options(gmppi_local_planner_node PRIVATE -fno-fast-math)
+target_link_libraries(gmppi_local_planner_node
+  gmppi_local_planner_core gmppi_local_planner_terrain_layer nlohmann_json::nlohmann_json)
+ament_target_dependencies(gmppi_local_planner_node
   ${dependencies_pkgs} builtin_interfaces inspection_interfaces diagnostic_msgs lifecycle_msgs
   rcl_interfaces)
 
-install(TARGETS mppi_local_planner_node DESTINATION lib/${PROJECT_NAME})
+install(TARGETS gmppi_local_planner_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 
 install(DIRECTORY include/
@@ -186,17 +186,17 @@ if(BUILD_TESTING)
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_mppi_adapter.py"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     ENV
-      MPPI_ADAPTER_EXECUTABLE=$<TARGET_FILE:mppi_local_planner_node>
+      MPPI_ADAPTER_EXECUTABLE=$<TARGET_FILE:gmppi_local_planner_node>
       MPPI_ADAPTER_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/d1m_mppi.yaml
     TIMEOUT 90
   )
 endif()
 
-ament_export_libraries(${libraries} mppi_local_planner_terrain_layer)
+ament_export_libraries(${libraries} gmppi_local_planner_terrain_layer)
 ament_export_dependencies(${dependencies_pkgs})
 ament_export_include_directories(include)
 pluginlib_export_plugin_description_file(nav2_core mppic.xml)
-pluginlib_export_plugin_description_file(mppi_local_planner critics.xml)
+pluginlib_export_plugin_description_file(gmppi_local_planner critics.xml)
 pluginlib_export_plugin_description_file(nav2_costmap_2d terrain_local_costmap_layer.xml)
 
 ament_package()

@@ -14,10 +14,10 @@
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
-#include "mppi_local_planner/models/control_sequence.hpp"
-#include "mppi_local_planner/models/path.hpp"
-#include "mppi_local_planner/models/state.hpp"
-#include "mppi_local_planner/models/trajectories.hpp"
+#include "gmppi_local_planner/models/control_sequence.hpp"
+#include "gmppi_local_planner/models/path.hpp"
+#include "gmppi_local_planner/models/state.hpp"
+#include "gmppi_local_planner/models/trajectories.hpp"
 
 // Tests model classes with methods
 
@@ -29,7 +29,7 @@ public:
 };
 RosLockGuard g_rclcpp;
 
-using namespace mppi_local_planner::models;  // NOLINT
+using namespace gmppi_local_planner::models;  // NOLINT
 
 TEST(ModelsTest, ControlSequenceTest)
 {

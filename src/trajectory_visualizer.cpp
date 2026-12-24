@@ -13,9 +13,9 @@
 // limitations under the License.
 
 #include <memory>
-#include "mppi_local_planner/tools/trajectory_visualizer.hpp"
+#include "gmppi_local_planner/tools/trajectory_visualizer.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 void TrajectoryVisualizer::on_configure(
@@ -161,4 +161,4 @@ void TrajectoryVisualizer::visualize(const nav_msgs::msg::Path & plan)
   }
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

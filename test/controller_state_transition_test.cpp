@@ -20,7 +20,7 @@
 #include <nav2_costmap_2d/costmap_2d.hpp>
 #include <nav2_costmap_2d/costmap_2d_ros.hpp>
 
-#include "mppi_local_planner/controller.hpp"
+#include "gmppi_local_planner/controller.hpp"
 
 #include "utils/utils.hpp"
 

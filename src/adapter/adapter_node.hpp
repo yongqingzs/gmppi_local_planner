@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #ifndef ADAPTER__ADAPTER_NODE_HPP_
@@ -19,7 +19,7 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "inspection_interfaces/srv/local_planner_configure.hpp"
 #include "inspection_interfaces/srv/navigation_task.hpp"
-#include "mppi_local_planner/controller.hpp"
+#include "gmppi_local_planner/controller.hpp"
 #include "nav2_core/goal_checker.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -41,12 +41,12 @@ namespace nav2_util
 class NodeThread;
 }  // namespace nav2_util
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 class TerrainLocalCostmapLayer;
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 class SynchronousCostmap2DROS : public nav2_costmap_2d::Costmap2DROS
@@ -258,6 +258,6 @@ private:
   rclcpp::Client<Task>::SharedPtr abort_client_;
 };
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter
 
 #endif  // ADAPTER__ADAPTER_NODE_HPP_

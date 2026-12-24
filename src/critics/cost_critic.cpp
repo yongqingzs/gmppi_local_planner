@@ -14,11 +14,11 @@
 // limitations under the License.
 
 #include <algorithm>
-#include "mppi_local_planner/critics/cost_critic.hpp"
+#include "gmppi_local_planner/critics/cost_critic.hpp"
 #include "nav2_core/controller_exceptions.hpp"
 #include "tf2/utils.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 void CostCritic::initialize()
@@ -234,10 +234,10 @@ void CostCritic::score(CriticData & data)
   data.fail_flag = all_trajectories_collide;
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::CostCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::CostCritic,
+  gmppi_local_planner::CriticFunction)

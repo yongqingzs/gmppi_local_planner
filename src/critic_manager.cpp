@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critic_manager.hpp"
+#include "gmppi_local_planner/critic_manager.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 void CriticManager::on_configure(
@@ -43,7 +43,7 @@ void CriticManager::loadCritics()
 {
   if (!loader_) {
     loader_ = std::make_unique<pluginlib::ClassLoader<CriticFunction>>(
-      "mppi_local_planner", "mppi_local_planner::CriticFunction");
+      "gmppi_local_planner", "gmppi_local_planner::CriticFunction");
   }
 
   critics_.clear();
@@ -61,7 +61,7 @@ void CriticManager::loadCritics()
 
 std::string CriticManager::getFullName(const std::string & name)
 {
-  return "mppi_local_planner::critics::" + name;
+  return "gmppi_local_planner::critics::" + name;
 }
 
 void CriticManager::evalTrajectoriesScores(
@@ -75,4 +75,4 @@ void CriticManager::evalTrajectoriesScores(
   }
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

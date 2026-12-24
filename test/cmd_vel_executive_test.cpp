@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <memory>
@@ -6,7 +6,7 @@
 #include "gtest/gtest.h"
 #include "../src/adapter/cmd_vel_executive.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 using namespace std::chrono_literals;
 
@@ -130,4 +130,4 @@ TEST(CmdVelExecutive, UnifiedDeadzonePreservesTheProjectedRamp)
   }
   rclcpp::shutdown();
 }
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter

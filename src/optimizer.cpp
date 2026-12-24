@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/optimizer.hpp"
+#include "gmppi_local_planner/optimizer.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -31,7 +31,7 @@
 #include "nav2_core/controller_exceptions.hpp"
 #include "nav2_costmap_2d/costmap_filters/filter_values.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 using namespace xt::placeholders;  // NOLINT
@@ -696,4 +696,4 @@ models::Trajectories & Optimizer::getGeneratedTrajectories()
   return generated_trajectories_;
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

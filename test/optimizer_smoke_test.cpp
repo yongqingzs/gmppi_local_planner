@@ -26,9 +26,9 @@
 #include <xtensor/xio.hpp>
 #include <xtensor/xview.hpp>
 
-#include "mppi_local_planner/optimizer.hpp"
-#include "mppi_local_planner/tools/parameters_handler.hpp"
-#include "mppi_local_planner/motion_models.hpp"
+#include "gmppi_local_planner/optimizer.hpp"
+#include "gmppi_local_planner/tools/parameters_handler.hpp"
+#include "gmppi_local_planner/motion_models.hpp"
 
 #include "utils/utils.hpp"
 
@@ -78,7 +78,7 @@ TEST_P(OptimizerSuite, OptimizerTest) {
 
   printInfo(optimizer_settings, path_settings, critics);
   auto node = getDummyNode(optimizer_settings, critics);
-  auto parameters_handler = std::make_unique<mppi_local_planner::ParametersHandler>(node);
+  auto parameters_handler = std::make_unique<gmppi_local_planner::ParametersHandler>(node);
   auto optimizer = getDummyOptimizer(node, costmap_ros, parameters_handler.get());
 
   // evalControl args

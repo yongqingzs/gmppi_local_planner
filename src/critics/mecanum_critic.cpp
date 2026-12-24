@@ -14,9 +14,9 @@
 
 #include <algorithm>
 
-#include "mppi_local_planner/critics/mecanum_critic.hpp"
+#include "gmppi_local_planner/critics/mecanum_critic.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 void MecanumCritic::initialize()
@@ -61,10 +61,10 @@ void MecanumCritic::score(CriticData & data)
   }
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::MecanumCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::MecanumCritic,
+  gmppi_local_planner::CriticFunction)

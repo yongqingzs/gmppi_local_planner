@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/path_align_critic.hpp"
+#include "gmppi_local_planner/critics/path_align_critic.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 using namespace xt::placeholders;  // NOLINT
@@ -157,10 +157,10 @@ void PathAlignCritic::score(CriticData & data)
   }
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::PathAlignCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::PathAlignCritic,
+  gmppi_local_planner::CriticFunction)

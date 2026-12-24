@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/tools/noise_generator.hpp"
+#include "gmppi_local_planner/tools/noise_generator.hpp"
 
 #include <memory>
 #include <mutex>
@@ -20,11 +20,11 @@
 #include <xtensor/xrandom.hpp>
 #include <xtensor/xnoalias.hpp>
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 
 void NoiseGenerator::initialize(
-  mppi_local_planner::models::OptimizerSettings & settings, bool is_holonomic,
+  gmppi_local_planner::models::OptimizerSettings & settings, bool is_holonomic,
   const std::string & name, ParametersHandler * param_handler)
 {
   settings_ = settings;
@@ -122,4 +122,4 @@ void NoiseGenerator::generateNoisedControls()
   }
 }
 
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

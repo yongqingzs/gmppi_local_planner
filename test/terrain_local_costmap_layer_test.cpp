@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #include <array>
@@ -10,7 +10,7 @@
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "gtest/gtest.h"
-#include "mppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "gmppi_local_planner/terrain_local_costmap_layer.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/layered_costmap.hpp"
 #include "nav2_util/lifecycle_node.hpp"
@@ -18,7 +18,7 @@
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "tf2_ros/buffer.hpp"
 
-namespace mppi_local_planner
+namespace gmppi_local_planner
 {
 namespace
 {
@@ -368,4 +368,4 @@ TEST_P(TerrainLocalCostmapLayerTest, DropsExpiredCloud)
 INSTANTIATE_TEST_SUITE_P(WindowModes, TerrainLocalCostmapLayerTest, testing::Bool());
 
 }  // namespace
-}  // namespace mppi_local_planner
+}  // namespace gmppi_local_planner

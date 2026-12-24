@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/route_progress_critic.hpp"
+#include "gmppi_local_planner/critics/route_progress_critic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,11 +27,11 @@
 
 #include "Eigen/Core"
 #include "xsimd/xsimd.hpp"
-#include "mppi_local_planner/tools/utils.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "pluginlib/class_list_macros.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 namespace
@@ -959,8 +959,8 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreGoal(const CriticData & data) co
   return cost;
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 PLUGINLIB_EXPORT_CLASS(
-  mppi_local_planner::critics::RouteProgressCritic,
-  mppi_local_planner::CriticFunction)
+  gmppi_local_planner::critics::RouteProgressCritic,
+  gmppi_local_planner::CriticFunction)

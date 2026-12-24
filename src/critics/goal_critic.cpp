@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mppi_local_planner/critics/goal_critic.hpp"
+#include "gmppi_local_planner/critics/goal_critic.hpp"
 
-namespace mppi_local_planner::critics
+namespace gmppi_local_planner::critics
 {
 
 using xt::evaluation_strategy::immediate;
@@ -59,8 +59,8 @@ void GoalCritic::score(CriticData & data)
   }
 }
 
-}  // namespace mppi_local_planner::critics
+}  // namespace gmppi_local_planner::critics
 
 #include <pluginlib/class_list_macros.hpp>
 
-PLUGINLIB_EXPORT_CLASS(mppi_local_planner::critics::GoalCritic, mppi_local_planner::CriticFunction)
+PLUGINLIB_EXPORT_CLASS(gmppi_local_planner::critics::GoalCritic, gmppi_local_planner::CriticFunction)

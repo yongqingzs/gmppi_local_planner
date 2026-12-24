@@ -1,4 +1,4 @@
-// Copyright 2026 mppi_local_planner contributors
+// Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -13,7 +13,7 @@
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d.hpp"
 
-namespace mppi_local_planner::adapter
+namespace gmppi_local_planner::adapter
 {
 
 // The caller holds the costmap mutex while querying the map.
@@ -153,4 +153,4 @@ private:
   }
 };
 
-}  // namespace mppi_local_planner::adapter
+}  // namespace gmppi_local_planner::adapter
