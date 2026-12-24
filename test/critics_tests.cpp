@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <initializer_list>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -616,6 +619,22 @@ TEST_F(CostCriticFootprintTest, RejectsEarlyCollisionFromFreePose)
   EXPECT_TRUE(data.fail_flag);
 }
 
+namespace gmppi_local_planner::critics
+{
+struct Terrain25DTestAccess
+{
+  static bool usedFallback(const Terrain25DCritic & critic)
+  {
+    return critic.used_exact_fallback_;
+  }
+
+  static bool packed(const Terrain25DCritic & critic)
+  {
+    return !critic.obstacle_words_.empty();
+  }
+};
+}  // namespace gmppi_local_planner::critics
+
 class Terrain25DCriticTest : public testing::Test
 {
 protected:
@@ -645,6 +664,52 @@ protected:
     costmap->setCost(mx, my, cost);
   }
 
+  void setFootprint(std::initializer_list<std::array<double, 2>> vertices)
+  {
+    std::vector<geometry_msgs::msg::Point> footprint;
+    for (const auto & [x, y] : vertices) {
+      geometry_msgs::msg::Point point;
+      point.x = x;
+      point.y = y;
+      footprint.push_back(point);
+    }
+    costmap_ros->setRobotFootprint(footprint);
+  }
+
+  void setPaddedRectangle()
+  {
+    setFootprint({{0.55, 0.285}, {0.55, -0.285}, {-0.55, -0.285}, {-0.55, 0.285}});
+  }
+
+  void setCorridor(int free_cells)
+  {
+    // Choose a map origin that puts the centerline between the two middle rows.
+    costmap->resizeMap(80, 80, 0.05, -2.0, -2.0);
+    for (unsigned int x = 0; x < 80; ++x) {
+      costmap->setCost(x, 39 - free_cells / 2, nav2_costmap_2d::LETHAL_OBSTACLE);
+      costmap->setCost(x, 40 + free_cells / 2, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+
+  bool collides(float x = 0.0f, float y = 0.0f, float yaw = 0.0f)
+  {
+    // Even one feasible rollout is below the default threshold in this batch.
+    // The other rollouts leave the map, so they cannot mask the probe result.
+    trajectories.reset(21, 16);
+    trajectories.x.fill(100.0f);
+    xt::view(trajectories.x, 0, xt::all()) = x;
+    xt::view(trajectories.y, 0, xt::all()) = y;
+    xt::view(trajectories.yaws, 0, xt::all()) = yaw;
+    costs.resize({21});
+    costs.fill(0.0f);
+    data.fail_flag = false;
+    critic.score(data);
+    EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
+    EXPECT_TRUE(Terrain25DTestAccess::packed(critic));
+    EXPECT_EQ(data.fail_flag, costs(0) == 3000000.0f);
+    return data.fail_flag;
+  }
+
   std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node =
     std::make_shared<rclcpp_lifecycle::LifecycleNode>("terrain_critic_test");
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros =
@@ -665,6 +730,8 @@ protected:
 
 TEST_F(Terrain25DCriticTest, RejectsLethalCornerAndInscribedCenter)
 {
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.soft_footprint_padding", 0.0))
+    .successful);
   setCost(0.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
@@ -685,6 +752,218 @@ TEST_F(Terrain25DCriticTest, RejectsLethalCellBetweenFootprintCorners)
   EXPECT_FALSE(data.fail_flag);
   EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
+}
+
+TEST_F(Terrain25DCriticTest, WideCorridorUsesOriginalCostsAndNeverPacks)
+{
+  setPaddedRectangle();
+  setCorridor(24);
+  setCost(0.0, 0.0, 126);
+  costs.fill(7.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FALSE(Terrain25DTestAccess::usedFallback(critic));
+  EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
+  const auto fast_costs = costs;
+  EXPECT_GT(fast_costs(0), 7.0f);
+
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", -1.0))
+    .successful);
+  costs.fill(7.0f);
+  critic.score(data);
+  EXPECT_EQ(fast_costs(0), costs(0));
+  EXPECT_EQ(fast_costs(1), costs(1));
+  EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
+}
+
+TEST_F(Terrain25DCriticTest, TightCorridorRescoresOnlyBelowFeasibleThreshold)
+{
+  setPaddedRectangle();
+  setCorridor(16);
+  trajectories.reset(60, 16);
+  xt::view(trajectories.yaws, xt::range(3, 60), xt::all()) = static_cast<float>(M_PI / 2);
+  xt::view(trajectories.y, 1, xt::all()) = -0.05f;
+  xt::view(trajectories.y, 2, xt::all()) = 0.05f;
+  costs.resize({60});
+  costs.fill(7.0f);
+
+  // Three feasible rollouts equal the 5% threshold.
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FALSE(Terrain25DTestAccess::usedFallback(critic));
+  EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
+  EXPECT_LT(costs(2), 3000007.0f);
+  EXPECT_FLOAT_EQ(costs(3), 3000007.0f);
+
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", 0.0))
+    .successful);
+  costs.fill(7.0f);
+  critic.score(data);
+  EXPECT_FALSE(Terrain25DTestAccess::usedFallback(critic));
+
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", 0.051))
+    .successful);
+  costs.fill(7.0f);
+  critic.score(data);
+  EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_GE(costs(0), 7.0f);
+  EXPECT_LT(costs(0), costs(1));
+  EXPECT_LT(costs(0), costs(2));
+  EXPECT_LT(costs(1), 3000007.0f);
+  EXPECT_LT(costs(2), 3000007.0f);
+  EXPECT_FLOAT_EQ(costs(3), 3000007.0f);
+
+  // The next frame can return to the fast path.
+  trajectories.yaws.fill(0.0f);
+  costs.fill(7.0f);
+  critic.score(data);
+  EXPECT_FALSE(Terrain25DTestAccess::usedFallback(critic));
+}
+
+TEST_F(Terrain25DCriticTest, SoftBandPenaltyIncreasesContinuouslyTowardRawBody)
+{
+  setPaddedRectangle();
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
+  // The obstacle cell's near face is at y = 0.270. The raw edge is at y + 0.235.
+  costmap->resizeMap(80, 80, 0.05, -2.025, -2.03);
+  setCost(0.0, 0.295, nav2_costmap_2d::LETHAL_OBSTACLE);
+  float previous = 0.0f;
+  for (const float y : {-0.01f, 0.0f, 0.01f, 0.02f, 0.03f}) {
+    EXPECT_FALSE(collides(0.0f, y));
+    const float expected = 18.0f * (1.0f - (0.035f - y) / 0.05f);
+    EXPECT_NEAR(costs(0), expected, 1e-4f);
+    EXPECT_GT(costs(0), previous);
+    previous = costs(0);
+  }
+  EXPECT_TRUE(collides(0.0f, 0.036f));
+}
+
+TEST_F(Terrain25DCriticTest, ZeroRatioFallsBackOnlyWhenAllCollide)
+{
+  setPaddedRectangle();
+  setCost(0.0, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
+  trajectories.reset(1, 16);
+  costs.resize({1});
+  costs.fill(0.0f);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", -1.0))
+    .successful);
+  critic.score(data);
+  EXPECT_TRUE(data.fail_flag);
+  EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
+
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", 0.0))
+    .successful);
+  costs.fill(0.0f);
+  data.fail_flag = false;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
+  EXPECT_LT(costs(0), 3000000.0f);
+}
+
+TEST_F(Terrain25DCriticTest, ClearsCellsStrictlyOutsidePaddedRectangle)
+{
+  setPaddedRectangle();
+  // Use an origin that centers the first cell at y = 0.315, so its lower
+  // face at 0.290 leaves a 5 mm gap from the rectangle.
+  costmap->resizeMap(80, 80, 0.05, -2.025, -2.010);
+  const std::array<std::array<double, 2>, 4> outside{{
+    {0.0, 0.315}, {0.0, -0.335}, {0.60, 0.0}, {-0.60, 0.0}
+  }};
+  for (const auto & [x, y] : outside) {
+    SCOPED_TRACE(testing::Message() << x << ", " << y);
+    setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    EXPECT_FALSE(collides());
+    setCost(x, y, nav2_costmap_2d::FREE_SPACE);
+  }
+}
+
+TEST_F(Terrain25DCriticTest, DetectsRawBodyAtCornersEdgesSeamsAndCenter)
+{
+  setPaddedRectangle();
+  const std::array<std::array<double, 2>, 13> inside{{
+    {0.50, 0.235}, {0.50, -0.235}, {-0.50, 0.235}, {-0.50, -0.235},
+    {0.50, 0.0}, {-0.50, 0.0}, {0.0, 0.235}, {0.0, -0.235},
+    {0.183, 0.235}, {0.183, -0.235}, {-0.183, 0.235}, {-0.183, -0.235}, {0.0, 0.0}
+  }};
+  // Put the robot off the cell center to exercise sub-cell translation.
+  constexpr float px = 0.018f, py = -0.021f;
+  for (const double degrees : {0.0, 2.49, 30.0, 45.0, 90.0, 175.0, -177.49}) {
+    const float yaw = degrees * M_PI / 180.0;
+    for (const auto & [x, y] : inside) {
+      SCOPED_TRACE(testing::Message() << degrees << " deg, " << x << ", " << y);
+      const double rx = px + std::cos(yaw) * x - std::sin(yaw) * y;
+      const double ry = py + std::sin(yaw) * x + std::cos(yaw) * y;
+      setCost(rx, ry, nav2_costmap_2d::LETHAL_OBSTACLE);
+      EXPECT_TRUE(collides(px, py, yaw));
+      setCost(rx, ry, nav2_costmap_2d::FREE_SPACE);
+    }
+
+    // Even the nearest point of this cell stays outside the rotated long edge.
+    const double rx = px - std::sin(yaw) * 0.36;
+    const double ry = py + std::cos(yaw) * 0.36;
+    setCost(rx, ry, nav2_costmap_2d::LETHAL_OBSTACLE);
+    EXPECT_FALSE(collides(px, py, yaw)) << degrees << " deg";
+    setCost(rx, ry, nav2_costmap_2d::FREE_SPACE);
+  }
+}
+
+TEST_F(Terrain25DCriticTest, KeepsConcaveNotchAndOffCenterOriginClear)
+{
+  // The footprint lies entirely to one side of the robot origin.
+  setFootprint({{0.10, -0.30}, {0.65, -0.30}, {0.65, -0.10}, {0.30, -0.10},
+      {0.30, 0.10}, {0.65, 0.10}, {0.65, 0.30}, {0.10, 0.30}});
+  constexpr float yaw = M_PI / 2.0;
+  setCost(0.0, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  setCost(0.0, 0.50, nav2_costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_FALSE(collides(0.0f, 0.0f, yaw));
+  setCost(-0.22, 0.50, nav2_costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_TRUE(collides(0.0f, 0.0f, yaw));
+}
+
+TEST_F(Terrain25DCriticTest, ChecksMultipleWordsAfterResolutionChange)
+{
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.soft_footprint_padding", 0.0))
+    .successful);
+  setPaddedRectangle();
+  costmap->resizeMap(240, 240, 0.05, -1.205, -1.205);
+  EXPECT_FALSE(collides());
+  costmap->resizeMap(240, 240, 0.01, -1.205, -1.205);
+  ++data.iteration;
+  setCost(0.54, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_TRUE(collides());
+
+  data.iteration = 0;
+  setCost(0.54, 0.0, nav2_costmap_2d::FREE_SPACE);
+  setCost(-0.54, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_TRUE(collides());
+  setCost(-0.54, 0.0, nav2_costmap_2d::FREE_SPACE);
+  setCost(0.56, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_FALSE(collides());
+}
+
+TEST_F(Terrain25DCriticTest, AppliesUnknownPolicyAtMapBordersAndInsidePartialWord)
+{
+  setPaddedRectangle();
+  costmap->resizeMap(70, 80, 0.05, -2.0, -2.0);
+  EXPECT_TRUE(collides(-1.8f, 0.0f));
+  EXPECT_TRUE(collides(1.3f, 0.0f));
+
+  costmap->setDefaultValue(nav2_costmap_2d::NO_INFORMATION);
+  ++data.iteration;
+  EXPECT_FALSE(collides(-1.8f, 0.0f));
+  EXPECT_FALSE(collides(1.3f, 0.0f));
+
+  data.iteration = 0;
+  costmap->setCost(69, 40, nav2_costmap_2d::NO_INFORMATION);
+  EXPECT_FALSE(collides(1.3f, 0.0f));
+  costmap->setCost(69, 40, nav2_costmap_2d::LETHAL_OBSTACLE);
+  EXPECT_TRUE(collides(1.3f, 0.0f));
+
+  costmap->setDefaultValue(nav2_costmap_2d::FREE_SPACE);
+  setCost(0.0, 0.0, nav2_costmap_2d::NO_INFORMATION);
+  EXPECT_TRUE(collides());
 }
 
 TEST_F(Terrain25DCriticTest, ChecksHardCollisionsBetweenSoftSamples)
@@ -716,6 +995,8 @@ TEST_F(Terrain25DCriticTest, ChecksRotatedAsymmetricFootprintAtMapBoundary)
 
 TEST_F(Terrain25DCriticTest, ChecksCornerBeyondCenterDistanceThreshold)
 {
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.soft_footprint_padding", 0.0))
+    .successful);
   ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
   // The grid distance to this cell exceeds the radius, but the footprint corner touches it.
   setCost(0.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
@@ -747,6 +1028,8 @@ TEST_F(Terrain25DCriticTest, ChecksCornerBeyondCenterDistanceThreshold)
 
 TEST_F(Terrain25DCriticTest, AllowsRecoveryUntilEscapeWindowExpires)
 {
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.soft_footprint_padding", 0.0))
+    .successful);
   ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
   setCost(-1.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
   trajectories.reset(2, 16);
@@ -818,7 +1101,7 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
     setCost(x * 0.05, -0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
     setCost(x * 0.05, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
   }
-  // An inscribed cell outside the circles still contributes soft clearance.
+  // An inscribed cell outside the footprint still contributes soft clearance.
   setCost(1.0, 0.20, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);

@@ -15,7 +15,9 @@
 #ifndef GMPPI_LOCAL_PLANNER__CRITICS__TERRAIN_25D_CRITIC_HPP_
 #define GMPPI_LOCAL_PLANNER__CRITICS__TERRAIN_25D_CRITIC_HPP_
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "gmppi_local_planner/critic_function.hpp"
@@ -31,10 +33,51 @@ public:
   void score(CriticData & data) override;
 
 private:
+  friend struct Terrain25DBenchmark;
+  friend struct Terrain25DTestAccess;
+
+  static constexpr size_t yaw_bins_ = 72;
+  struct FootprintMask
+  {
+    int x{0};
+    int y{0};
+    int rows{0};
+    int words_per_row{0};
+    std::vector<uint64_t> words;
+  };
+
+  template<bool Exact, typename Evaluate>
+  size_t scoreBatch(
+    const CriticData & data, const Evaluate & evaluate_pose, bool score_clearance, float margin);
+  size_t scoreExact(
+    const CriticData & data, bool score_clearance, float margin, float footprint_reach,
+    float clearance_reach);
+
+  void updateFootprint(
+    const std::vector<geometry_msgs::msg::Point> & footprint, double resolution);
+  void packObstacles(const nav2_costmap_2d::Costmap2D & costmap, bool track_unknown);
   void computeClearance(
     const nav2_costmap_2d::Costmap2D & costmap, float limit, bool track_unknown);
 
+  std::array<FootprintMask, yaw_bins_> footprint_masks_;
+  std::vector<geometry_msgs::msg::Point> cached_footprint_;
+  std::vector<geometry_msgs::msg::Point> inner_footprint_;
+  std::vector<std::array<float, 2>> inner_offsets_;
+  double footprint_resolution_{0.0};
+  float cached_padding_{0.0f};
+  double inner_radius_{0.0};
+  bool footprint_contains_origin_{false};
+
+  std::vector<uint64_t> obstacle_words_;
+  size_t obstacle_stride_{0};
+  bool obstacles_packed_{false};
+  bool used_exact_fallback_{false};
+  std::vector<float> batch_costs_;
   std::vector<float> lethal_distances_;
+  size_t cached_solve_sequence_{0};
+  double cached_resolution_{0.0};
+  double cached_origin_x_{0.0};
+  double cached_origin_y_{0.0};
   size_t cached_width_{0};
   size_t cached_height_{0};
   float cached_limit_{0.0f};
@@ -48,6 +91,9 @@ private:
   float clearance_weight_;
   float stair_clearance_scale_;
   float near_goal_distance_;
+  float lazy_exact_fallback_ratio_;
+  float soft_footprint_padding_;
+  float soft_padding_cost_;
   double max_vertical_distance_;
   bool consider_footprint_;
   int trajectory_point_step_;

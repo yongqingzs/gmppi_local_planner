@@ -219,7 +219,7 @@ def arc_length(path):
 def run_adapter(tmp_path, output_mode='cmd_vel', *, odom_frame='map',
                 overrides=None):
     """Start the real executable in an isolated DDS domain."""
-    os.environ['ROS_DOMAIN_ID'] = str(100 + os.getpid() % 100)
+    os.environ.setdefault('ROS_DOMAIN_ID', str(100 + os.getpid() % 100))
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
     executable = os.environ['MPPI_ADAPTER_EXECUTABLE']
     config = Path(os.environ['MPPI_ADAPTER_CONFIG'])
@@ -1320,6 +1320,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.time_steps': 10, 'FollowPath.vx_min': 0.44, 'FollowPath.vx_max': 0.44,
             'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
             'FollowPath.retry_attempt_limit': 0, 'local_costmap.footprint_padding': 0.02,
+            # Keep the grazing cell a hard contact to exercise optimizer failure.
+            'FollowPath.Terrain25DCritic.soft_footprint_padding': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1419,6 +1421,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.time_steps': 10, 'FollowPath.vx_min': 0.44,
             'FollowPath.vx_max': 0.44, 'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
             'FollowPath.retry_attempt_limit': 0, 'local_costmap.footprint_padding': 0.02,
+            # Keep the grazing cell a hard contact to exercise optimizer failure.
+            'FollowPath.Terrain25DCritic.soft_footprint_padding': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
