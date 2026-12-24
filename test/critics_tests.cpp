@@ -1719,6 +1719,59 @@ TEST_F(RouteProgressCriticTest, PenalizesMeanBackwardVelocityUsingParentLimit)
   EXPECT_NEAR(costs(1) - costs(0), 10.0f * 1.5f * 0.2f / 2.0f, 1e-5f);
 }
 
+TEST_F(RouteProgressCriticTest, SkipsTerminalStopCostWhenPathIsPrunedBeforeGoal)
+{
+  // Path ends at x=4.0 while the real goal is at x=12.0 (sliding prune window).
+  path.x = {0.0f, 2.0f, 4.0f};
+  path.y = {0.0f, 0.0f, 0.0f};
+  goal.position.x = 12.0;
+  goal.position.y = 0.0;
+  data.furthest_reached_path_point = 0;
+  data.path_pts_valid = std::vector<bool>(2, true);
+  state.reset(2, 50);
+  trajectories.reset(2, 50);
+  costs = xt::zeros<float>({2});
+  xt::view(trajectories.x, 0, xt::all()) = xt::linspace<float>(0.0f, 2.2f * 2.45f, 50);
+  xt::view(trajectories.x, 1, xt::all()) = xt::linspace<float>(0.0f, 2.2f * 2.45f, 50);
+
+  node->declare_parameter("NoStop.RouteProgressCritic.terminal_stop_weight", 0.0);
+  RouteProgressCritic no_stop;
+  no_stop.on_configure(
+    node, "NoStop", "NoStop.RouteProgressCritic", costmap_ros, &param_handler);
+
+  critic.score(data);
+  const float with_stop = costs(0);
+  costs.fill(0.0f);
+  no_stop.score(data);
+  EXPECT_NEAR(with_stop, costs(0), 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, PenalizesOverspeedWhenPathReachesGoal)
+{
+  path.x = {0.0f, 1.0f, 2.0f, 3.0f};
+  path.y = {0.0f, 0.0f, 0.0f, 0.0f};
+  goal.position.x = 3.0;
+  goal.position.y = 0.0;
+  data.furthest_reached_path_point = 0;
+  data.path_pts_valid = std::vector<bool>(3, true);
+  state.reset(2, 50);
+  trajectories.reset(2, 50);
+  costs = xt::zeros<float>({2});
+  xt::view(trajectories.x, 0, xt::all()) = xt::linspace<float>(0.0f, 2.2f * 2.45f, 50);
+  xt::view(trajectories.x, 1, xt::all()) = xt::linspace<float>(0.0f, 2.2f * 2.45f, 50);
+
+  node->declare_parameter("NoStopGoal.RouteProgressCritic.terminal_stop_weight", 0.0);
+  RouteProgressCritic no_stop;
+  no_stop.on_configure(
+    node, "NoStopGoal", "NoStopGoal.RouteProgressCritic", costmap_ros, &param_handler);
+
+  critic.score(data);
+  const float with_stop = costs(0);
+  costs.fill(0.0f);
+  no_stop.score(data);
+  EXPECT_GT(with_stop, costs(0));
+}
+
 class RouteProgressGuideTest : public RouteProgressCriticTest
 {
 protected:
@@ -1752,6 +1805,31 @@ protected:
     }
   }
 
+  void markSlot(double upper_clearance)
+  {
+    auto * layered = costmap_ros->getLayeredCostmap();
+    auto footprint = nav2_costmap_2d::makeFootprintFromRadius(1.0);
+    const double apothem = nav2_costmap_2d::calculateMinAndMaxDistances(footprint).first;
+    for (auto & point : footprint) {
+      point.x *= 0.285 / apothem;
+      point.y *= 0.285 / apothem;
+    }
+    layered->setFootprint(footprint);
+    auto * map = layered->getCostmap();
+    map->resizeMap(220, 102, 0.05, -1.0, -2.525);
+    for (unsigned int x = 0; x < map->getSizeInCellsX(); ++x) {
+      for (unsigned int y = 0; y < map->getSizeInCellsY(); ++y) {
+        double px, py;
+        map->mapToWorld(x, y, px, py);
+        const bool slot = px > 0.85 && px < 1.4;
+        const bool upper_wall = py > upper_clearance + 0.02;
+        const bool lower_wall = std::abs(py + 0.40) < 0.074;
+        map->setCost(x, y, slot && (upper_wall || lower_wall) ?
+          nav2_costmap_2d::LETHAL_OBSTACLE : 0);
+      }
+    }
+  }
+
   void nextSolve(double vx, double vy = 0.0)
   {
     state.speed.linear.x = vx;
@@ -1763,20 +1841,36 @@ protected:
     critic.score(data);
   }
 
-  void expectBaselineScore() const
+  void expectRouteScore() const
   {
     const float expected = 10.0f * (
       std::hypot(0.60f - 6.0f, 0.48f) / 5.5f + 0.35f * 0.48f / 2.0f);
-    EXPECT_EQ(costs(0), expected);
-    EXPECT_EQ(costs(1), expected);
+    EXPECT_NEAR(costs(0), expected, 1e-5f);
+    EXPECT_NEAR(costs(1), expected, 1e-5f);
   }
 };
 
-TEST_F(RouteProgressGuideTest, ClearRouteUsesExactBaselineScore)
+TEST_F(RouteProgressGuideTest, ClearRouteUsesArcProgressScore)
 {
   markObstacle(3.5);
   nextSolve(0.8);
-  expectBaselineScore();
+  expectRouteScore();
+}
+
+TEST_F(RouteProgressGuideTest, KeepsTheRouteThroughAPassableSlotAcrossSolves)
+{
+  markSlot(0.325);
+  nextSolve(0.4);
+  expectRouteScore();
+  nextSolve(0.4);
+  expectRouteScore();
+}
+
+TEST_F(RouteProgressGuideTest, DetoursWhenTheSlotIntrudesOnTheInscribedDisc)
+{
+  markSlot(0.275);
+  nextSolve(0.4);
+  EXPECT_LT(costs(0), costs(1));
 }
 
 TEST_F(RouteProgressGuideTest, DetectsBlockageAtHighSpeed)
@@ -1846,7 +1940,7 @@ TEST_F(RouteProgressGuideTest, DetoursBeyondThePreviousLookaheadCostLimit)
       double px, py;
       map->mapToWorld(x, y, px, py);
       // A 1.2 m offset is required in both directions around this wall.
-      const bool blocked = px > 0.65 && px < 1.35 && py > -0.95;
+      const bool blocked = px > 0.65 && px<1.35 && py>-0.95;
       map->setCost(x, y, blocked ? nav2_costmap_2d::LETHAL_OBSTACLE : 0);
     }
   }
@@ -1869,7 +1963,7 @@ TEST_F(RouteProgressGuideTest, FallsBackToRouteScoreWhenNoGuideExists)
 {
   markObstacle(0.75, true);
   nextSolve(0.8);
-  expectBaselineScore();
+  expectRouteScore();
 }
 
 TEST_F(RouteProgressGuideTest, IgnoresBlockageBehindTheRobotOnThePrunedPath)
@@ -1877,7 +1971,7 @@ TEST_F(RouteProgressGuideTest, IgnoresBlockageBehindTheRobotOnThePrunedPath)
   markObstacle(0.75);
   state.pose.pose.position.x = 1.5;
   nextSolve(0.0);
-  expectBaselineScore();
+  expectRouteScore();
 }
 
 TEST_F(RouteProgressGuideTest, ReusesFirstIterationOnlyWithinTheSameSolve)
@@ -1896,9 +1990,9 @@ TEST_F(RouteProgressGuideTest, ReusesFirstIterationOnlyWithinTheSameSolve)
   costs.fill(0.0f);
   ++data.solve_sequence;
   critic.score(data);
-  expectBaselineScore();
+  expectRouteScore();
   nextSolve(0.0);
-  expectBaselineScore();
+  expectRouteScore();
 }
 
 TEST_F(RouteProgressCriticTest, PrefersConvergingToGoalPositionAndYaw)

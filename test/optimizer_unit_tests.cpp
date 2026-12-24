@@ -249,7 +249,8 @@ public:
     state_.pose = state.pose;
     setMotionModel(motion_model);
     const bool holonomic = isHolonomic();
-    xt::xtensor<float, 2> sequence = xt::zeros<float>({state.vx.shape()[1], holonomic ? size_t{3} : size_t{2}});
+    xt::xtensor<float, 2> sequence = xt::zeros<float>(
+      {state.vx.shape()[1], holonomic ? size_t{3} : size_t{2}});
     xt::view(sequence, xt::all(), 0) = xt::view(state.vx, 0, xt::all());
     xt::view(sequence, xt::all(), 1) = xt::view(state.wz, 0, xt::all());
     if (holonomic) {
@@ -259,7 +260,6 @@ public:
     integrateStateVelocities(batch, state);
     integrateStateVelocities(single, sequence);
   }
-
 };
 
 TEST(OptimizerTests, BasicInitializedFunctions)

@@ -1,8 +1,8 @@
 // Copyright 2026 gmppi_local_planner contributors
 // SPDX-License-Identifier: MIT
 
-#ifndef GMPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
-#define GMPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
+#ifndef ADAPTER__CMD_VEL_EXECUTIVE_HPP_
+#define ADAPTER__CMD_VEL_EXECUTIVE_HPP_
 
 #include <algorithm>
 #include <chrono>
@@ -206,8 +206,8 @@ private:
     const auto & c = limits_.constraints;
     if (failed_) {
       return bound({slew(0.0f, last_.vx, c.ax_min, c.ax_max),
-        slew(0.0f, last_.vy, c.ay_min, c.ay_max),
-        slew(0.0f, last_.wz, -c.az_max, c.az_max)});
+                 slew(0.0f, last_.vy, c.ay_min, c.ay_max),
+                 slew(0.0f, last_.wz, -c.az_max, c.az_max)});
     }
     expirePlan(now);
     if (planned_at_ == Clock::time_point{}) {
@@ -240,15 +240,17 @@ private:
       const auto fade = static_cast<float>(std::clamp((0.30 - age) / 0.20, 0.0, 1.0));
       target.vy *= fade;
       target.wz *= fade;
-    } else if (legacy && limits_.min_effective_speed > 0.0 &&
-      limits_.min_effective_speed <= limits_.speed_cap && outside_goal_ &&
-      std::abs(target.wz) < 0.25 && std::abs(target.vx) >= limits_.deadzone_x)
-    {
-      const double speed = std::hypot(target.vx, target.vy);
-      if (speed > 1e-4 && speed < limits_.min_effective_speed) {
-        const auto scale = limits_.min_effective_speed / speed;
-        target = bound({static_cast<float>(target.vx * scale),
-          static_cast<float>(target.vy * scale), target.wz});
+    } else {
+      if (legacy && limits_.min_effective_speed > 0.0 &&
+        limits_.min_effective_speed <= limits_.speed_cap && outside_goal_ &&
+        std::abs(target.wz) < 0.25 && std::abs(target.vx) >= limits_.deadzone_x)
+      {
+        const double speed = std::hypot(target.vx, target.vy);
+        if (speed > 1e-4 && speed < limits_.min_effective_speed) {
+          const auto scale = limits_.min_effective_speed / speed;
+          target = bound({static_cast<float>(target.vx * scale),
+                static_cast<float>(target.vy * scale), target.wz});
+        }
       }
     }
 
@@ -257,7 +259,8 @@ private:
       return bound(limits_.model->projectCommand(target, last_, c, dt));
     }
     return bound({slew(target.vx, last_.vx, c.ax_min, c.ax_max),
-      slew(target.vy, last_.vy, c.ay_min, c.ay_max), slew(target.wz, last_.wz, -c.az_max, c.az_max)});
+               slew(target.vy, last_.vy, c.ay_min, c.ay_max),
+               slew(target.wz, last_.wz, -c.az_max, c.az_max)});
   }
 
   std::mutex mutex_;
@@ -273,4 +276,4 @@ private:
 
 }  // namespace gmppi_local_planner::adapter
 
-#endif  // GMPPI_LOCAL_PLANNER__ADAPTER__CMD_VEL_EXECUTIVE_HPP_
+#endif  // ADAPTER__CMD_VEL_EXECUTIVE_HPP_

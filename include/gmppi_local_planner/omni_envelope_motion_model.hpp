@@ -102,7 +102,7 @@ public:
     const auto lateral = accelerationRange(previous.vy, dt * limits.ay_min, dt * limits.ay_max);
     const float yaw_delta = dt * limits.az_max;
     return projectStep(target, previous.vx, forward, lateral,
-      {previous.wz - yaw_delta, previous.wz + yaw_delta}, isStairMode());
+             {previous.wz - yaw_delta, previous.wz + yaw_delta}, isStairMode());
   }
 
   models::Control clampCommand(models::Control command) const

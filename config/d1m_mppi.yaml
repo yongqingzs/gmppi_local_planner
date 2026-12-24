@@ -109,6 +109,9 @@ gmppi_local_planner_node:
         goal_approach_distance: 1.4
         goal_angle_weight: 0.25
         backward_penalty: 1.5
+        terminal_stop_weight: 2.0
+        terminal_stop_braking: 1.2
+        terminal_stop_lag: 0.15
         trajectory_point_step: 4
         cost_power: 1
       TwirlingCritic:

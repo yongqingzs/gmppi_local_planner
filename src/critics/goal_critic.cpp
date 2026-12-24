@@ -63,4 +63,6 @@ void GoalCritic::score(CriticData & data)
 
 #include <pluginlib/class_list_macros.hpp>
 
-PLUGINLIB_EXPORT_CLASS(gmppi_local_planner::critics::GoalCritic, gmppi_local_planner::CriticFunction)
+PLUGINLIB_EXPORT_CLASS(
+  gmppi_local_planner::critics::GoalCritic,
+  gmppi_local_planner::CriticFunction)

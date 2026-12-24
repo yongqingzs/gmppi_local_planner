@@ -48,6 +48,8 @@ private:
   float weight_, lookahead_distance_, path_align_weight_, goal_approach_distance_;
   float route_heading_weight_, route_heading_deadband_;
   float goal_angle_weight_, backward_penalty_, vx_max_;
+  float terminal_stop_weight_, terminal_stop_braking_, terminal_stop_lag_;
+  float model_dt_;
   double max_vertical_distance_;
   int trajectory_point_step_;
   unsigned int power_;

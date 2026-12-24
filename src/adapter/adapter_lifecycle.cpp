@@ -72,7 +72,7 @@ AdapterNode::CallbackReturn AdapterNode::on_activate(const rclcpp_lifecycle::Sta
   stop();
   if (executive_group_) {
     executive_timer_ = create_wall_timer(CmdVelExecutive::period, [this, publisher = cmd_]() {
-        executive_.tick([&](const Twist & twist) {publisher->publish(twist);});
+          executive_.tick([&](const Twist & twist) {publisher->publish(twist);});
     }, executive_group_);
   }
   control_ = create_wall_timer(std::chrono::duration<double>(1.0 / frequency_), [this]() {

@@ -379,10 +379,17 @@ bool AdapterNode::alignHeading(
     pathHeadingError(plan, closest, pose.pose.position, yaw);
   const double threshold = heading_alignment_ == HeadingAlignment::Path ? exit_angle : enter_angle;
   auto alignment = HeadingAlignment::None;
-  if (position_reached && !goal_checker_.position_only) {
-    alignment = HeadingAlignment::Goal;
-  } else if (!position_reached && std::abs(error) > threshold) {
-    alignment = HeadingAlignment::Path;
+  const double planar_speed = std::hypot(
+    odom_ ? odom_->twist.twist.linear.x : 0.0,
+    odom_ ? odom_->twist.twist.linear.y : 0.0);
+  const double settling_speed = controller_.getEffectiveSpeedLimits().linear > 0.0f ?
+    controller_.getEffectiveSpeedLimits().linear : 0.15;
+  if (planar_speed <= settling_speed) {
+    if (position_reached && !goal_checker_.position_only) {
+      alignment = HeadingAlignment::Goal;
+    } else if (!position_reached && std::abs(error) > threshold) {
+      alignment = HeadingAlignment::Path;
+    }
   }
   if (alignment != HeadingAlignment::None && !rotationClear(pose, yaw, error)) {
     if (alignment == HeadingAlignment::Goal) {
@@ -515,8 +522,8 @@ void AdapterNode::transformRolloutToBody(
 void AdapterNode::updateExecutiveLimits()
 {
   executive_.updateLimits({controller_.getActiveConstraints(), controller_.getOmniEnvelopeModel(),
-    speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_,
-    controller_.getEffectiveSpeedLimits()});
+      speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_,
+      controller_.getEffectiveSpeedLimits()});
 }
 
 void AdapterNode::stop()
