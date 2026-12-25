@@ -34,8 +34,14 @@ struct OptimizerSettings
   models::SamplingStd sampling_std{0.0f, 0.0f, 0.0f};
   float model_dt{0.0f};
   float temperature{0.0f};
+  float ess_target{0.0f};
+  float ess_temp_min{0.03f};
+  float ess_temp_max{0.25f};
   float gamma{0.0f};
   unsigned int batch_size{0u};
+  int frenet_samples{0};
+  float frenet_offset{0.30f};
+  float frenet_lateral_acceleration{1.5f};
   int deterministic_straight_samples{0};
   int deterministic_turn_samples{0};
   unsigned int time_steps{0u};

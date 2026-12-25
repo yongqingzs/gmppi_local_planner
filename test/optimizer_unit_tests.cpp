@@ -54,6 +54,24 @@ public:
     EXPECT_FALSE(isHolonomic());
   }
 
+  float updateTwoCandidateSequence(float ess_target)
+  {
+    setMotionModel("DiffDrive");
+    settings_.batch_size = 2;
+    settings_.sampling_std = {1.0f, 0.0f, 1.0f};
+    settings_.constraints.vx_max = 1.0f;
+    settings_.temperature = 0.25f;
+    settings_.ess_target = ess_target;
+    settings_.ess_temp_min = 0.02f;
+    settings_.ess_temp_max = 0.2f;
+    state_.reset(2, 1);
+    state_.cvx(1, 0) = 1.0f;
+    control_sequence_.reset(1);
+    costs_ = {10.0f, 10.1f};
+    updateControlSequence();
+    return control_sequence_.vx(0);
+  }
+
   void testSetOmniModel()
   {
     EXPECT_EQ(motion_model_.get(), nullptr);
@@ -261,6 +279,16 @@ public:
     integrateStateVelocities(single, sequence);
   }
 };
+
+TEST(OptimizerTests, AdaptiveTemperatureMatchesTargetAndClampsToBounds)
+{
+  OptimizerTester optimizer;
+  EXPECT_NEAR(optimizer.updateTwoCandidateSequence(0.0f), 1.0 / (1.0 + std::exp(0.4)), 1e-6);
+  // Weights 0.75 and 0.25 have ESS 1 / (0.75^2 + 0.25^2) = 1.6.
+  EXPECT_NEAR(optimizer.updateTwoCandidateSequence(1.6f), 0.25, 1e-3);
+  EXPECT_NEAR(optimizer.updateTwoCandidateSequence(1.0f), 1.0 / (1.0 + std::exp(5.0)), 1e-6);
+  EXPECT_NEAR(optimizer.updateTwoCandidateSequence(3.0f), 1.0 / (1.0 + std::exp(0.5)), 1e-6);
+}
 
 TEST(OptimizerTests, BasicInitializedFunctions)
 {

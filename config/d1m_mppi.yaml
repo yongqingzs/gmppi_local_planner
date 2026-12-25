@@ -48,6 +48,7 @@ gmppi_local_planner_node:
       motion_model: OmniEnvelope
       iteration_count: 2
       batch_size: 900
+      frenet_samples: 64
       deterministic_straight_samples: 24
       # Unconditional in-place turn seeds pull softmax averages toward zero forward
       # speed during normal obstacle-avoidance cruising.
@@ -55,6 +56,9 @@ gmppi_local_planner_node:
       time_steps: 50
       model_dt: 0.05
       temperature: 0.25
+      ess_target: 15.0
+      ess_temp_min: 0.03
+      ess_temp_max: 0.25
       gamma: 0.08
       # Negative standard deviations use the velocity limits below.
       vx_std: 0.45

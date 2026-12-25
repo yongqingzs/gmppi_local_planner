@@ -15,6 +15,7 @@
 #ifndef GMPPI_LOCAL_PLANNER__OPTIMIZER_HPP_
 #define GMPPI_LOCAL_PLANNER__OPTIMIZER_HPP_
 
+#include <array>
 #include <string>
 #include <memory>
 
@@ -126,6 +127,28 @@ public:
     return settings_.effective_speed;
   }
 
+  struct FrenetDiagnostics
+  {
+    struct Group
+    {
+      float min_critic_cost;
+      float gamma_at_min_critic;
+      float min_total_cost;
+      float gamma_at_min_total;
+      float best_vx;
+      float best_wz;
+      float softmax_mass;
+    };
+    Group frenet{};
+    Group other{};
+    float reference_us{0.0f};
+    float sampling_us{0.0f};
+    float ess{0.0f};
+    bool scored{false};
+  };
+
+  const FrenetDiagnostics & getFrenetDiagnostics() const {return frenet_diagnostics_;}
+
   double getModelDt() const {return settings_.model_dt;}
   models::ControlConstraints getActiveConstraints() const {return settings_.constraints;}
   std::shared_ptr<const OmniEnvelopeMotionModel> getOmniEnvelopeModel() const;
@@ -185,6 +208,9 @@ protected:
    * from the last cycle's optimal control
    */
   void generateNoisedTrajectories();
+
+  void prepareFrenetReference();
+  void sampleFrenet(unsigned int first_row, unsigned int count);
 
   /**
    * @brief Apply hard vehicle constraints on control sequence
@@ -283,6 +309,18 @@ protected:
   models::ControlSequence last_controls_;
   models::Trajectories generated_trajectories_;
   models::Path path_;
+  static constexpr float frenet_spacing_ = 0.05f;
+  struct FrenetPoint
+  {
+    float x, y, yaw, curvature, speed_limit;
+  };
+  std::array<FrenetPoint, 101> frenet_reference_{};
+  unsigned int frenet_size_{0};
+  unsigned int frenet_first_row_{0};
+  unsigned int frenet_row_count_{0};
+  bool collect_frenet_diagnostics_{false};
+  FrenetDiagnostics frenet_diagnostics_;
+  xt::xtensor<float, 1> critic_costs_;
   geometry_msgs::msg::Pose goal_;
   xt::xtensor<float, 1> costs_;
 
