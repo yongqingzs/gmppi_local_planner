@@ -46,6 +46,7 @@ private:
   geometry_msgs::msg::PoseStamped guide_pose_;
   double blockage_distance_;
   float weight_, lookahead_distance_, path_align_weight_, goal_approach_distance_;
+  float route_mean_progress_weight_;
   float route_heading_weight_, route_heading_deadband_;
   float goal_angle_weight_, backward_penalty_, vx_max_;
   float terminal_stop_weight_, terminal_stop_braking_, terminal_stop_lag_;

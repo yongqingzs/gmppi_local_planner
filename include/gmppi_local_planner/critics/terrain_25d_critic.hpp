@@ -48,9 +48,10 @@ private:
 
   template<bool Exact, typename Evaluate>
   size_t scoreBatch(
-    const CriticData & data, const Evaluate & evaluate_pose, bool score_clearance, float margin);
+    const CriticData & data, const Evaluate & evaluate_pose, float clearance_weight, float margin,
+    bool check_exact = false);
   size_t scoreExact(
-    const CriticData & data, bool score_clearance, float margin, float footprint_reach,
+    const CriticData & data, float clearance_weight, float margin, float footprint_reach,
     float clearance_reach);
 
   void updateFootprint(
@@ -73,6 +74,7 @@ private:
   bool obstacles_packed_{false};
   bool used_exact_fallback_{false};
   std::vector<float> batch_costs_;
+  std::vector<size_t> collided_rollouts_;
   std::vector<float> lethal_distances_;
   size_t cached_solve_sequence_{0};
   double cached_resolution_{0.0};
@@ -82,6 +84,7 @@ private:
   size_t cached_height_{0};
   float cached_limit_{0.0f};
   bool cached_track_unknown_{false};
+  bool has_hard_obstacles_{false};
   bool has_soft_terrain_{false};
   float weight_;
   float collision_cost_;

@@ -693,8 +693,7 @@ protected:
 
   bool collides(float x = 0.0f, float y = 0.0f, float yaw = 0.0f)
   {
-    // Even one feasible rollout is below the default threshold in this batch.
-    // The other rollouts leave the map, so they cannot mask the probe result.
+    // Include out-of-bounds rollouts to trigger the narrow phase while probing one pose.
     trajectories.reset(21, 16);
     trajectories.x.fill(100.0f);
     xt::view(trajectories.x, 0, xt::all()) = x;
@@ -705,7 +704,6 @@ protected:
     data.fail_flag = false;
     critic.score(data);
     EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
-    EXPECT_TRUE(Terrain25DTestAccess::packed(critic));
     EXPECT_EQ(data.fail_flag, costs(0) == 3000000.0f);
     return data.fail_flag;
   }
@@ -747,6 +745,8 @@ TEST_F(Terrain25DCriticTest, RejectsLethalCornerAndInscribedCenter)
 
 TEST_F(Terrain25DCriticTest, RejectsLethalCellBetweenFootprintCorners)
 {
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.soft_footprint_padding", 0.0))
+    .successful);
   setCost(0.25, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
@@ -776,45 +776,48 @@ TEST_F(Terrain25DCriticTest, WideCorridorUsesOriginalCostsAndNeverPacks)
   EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
 }
 
-TEST_F(Terrain25DCriticTest, TightCorridorRescoresOnlyBelowFeasibleThreshold)
+TEST_F(Terrain25DCriticTest, RescuesNarrowCorridorRolloutWithMostRolloutsFeasible)
 {
   setPaddedRectangle();
   setCorridor(16);
-  trajectories.reset(60, 16);
-  xt::view(trajectories.yaws, xt::range(3, 60), xt::all()) = static_cast<float>(M_PI / 2);
-  xt::view(trajectories.y, 1, xt::all()) = -0.05f;
-  xt::view(trajectories.y, 2, xt::all()) = 0.05f;
-  costs.resize({60});
+  // A protruding cell enters the middle circle beside the corner but clears the raw body.
+  setCost(0.0, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
+  trajectories.reset(10, 16);
+  xt::view(trajectories.x, xt::range(2, 10), xt::all()) = 1.0f;
+  xt::view(trajectories.yaws, 1, xt::all()) = static_cast<float>(M_PI / 2);
+  costs.resize({10});
   costs.fill(7.0f);
 
-  // Three feasible rollouts equal the 5% threshold.
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", -1.0))
+    .successful);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_FALSE(Terrain25DTestAccess::usedFallback(critic));
   EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
-  EXPECT_LT(costs(2), 3000007.0f);
-  EXPECT_FLOAT_EQ(costs(3), 3000007.0f);
+  EXPECT_FLOAT_EQ(costs(0), 3000007.0f);
+  EXPECT_FLOAT_EQ(costs(1), 3000007.0f);
+  for (size_t i = 2; i < 10; ++i) {
+    EXPECT_LT(costs(i), 3000007.0f);
+  }
+  const auto broad_costs = costs;
 
-  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", 0.0))
-    .successful);
-  costs.fill(7.0f);
-  critic.score(data);
-  EXPECT_FALSE(Terrain25DTestAccess::usedFallback(critic));
+  for (const double ratio : {0.05, 0.0}) {
+    SCOPED_TRACE(ratio);
+    ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", ratio))
+      .successful);
+    costs.fill(7.0f);
+    critic.score(data);
+    EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
+    EXPECT_TRUE(Terrain25DTestAccess::packed(critic));
+    EXPECT_FALSE(data.fail_flag);
+    EXPECT_LT(costs(0), 3000007.0f);
+    EXPECT_FLOAT_EQ(costs(1), 3000007.0f);
+    for (size_t i = 2; i < 10; ++i) {
+      EXPECT_FLOAT_EQ(costs(i), broad_costs(i));
+    }
+  }
 
-  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.lazy_exact_fallback_ratio", 0.051))
-    .successful);
-  costs.fill(7.0f);
-  critic.score(data);
-  EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
-  EXPECT_FALSE(data.fail_flag);
-  EXPECT_GE(costs(0), 7.0f);
-  EXPECT_LT(costs(0), costs(1));
-  EXPECT_LT(costs(0), costs(2));
-  EXPECT_LT(costs(1), 3000007.0f);
-  EXPECT_LT(costs(2), 3000007.0f);
-  EXPECT_FLOAT_EQ(costs(3), 3000007.0f);
-
-  // The next frame can return to the fast path.
+  trajectories.x.fill(1.0f);
   trajectories.yaws.fill(0.0f);
   costs.fill(7.0f);
   critic.score(data);
@@ -839,7 +842,7 @@ TEST_F(Terrain25DCriticTest, SoftBandPenaltyIncreasesContinuouslyTowardRawBody)
   EXPECT_TRUE(collides(0.0f, 0.036f));
 }
 
-TEST_F(Terrain25DCriticTest, ZeroRatioFallsBackOnlyWhenAllCollide)
+TEST_F(Terrain25DCriticTest, ZeroRatioRescuesWhenAllBroadPhaseRolloutsCollide)
 {
   setPaddedRectangle();
   setCost(0.0, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
@@ -949,6 +952,7 @@ TEST_F(Terrain25DCriticTest, AppliesUnknownPolicyAtMapBordersAndInsidePartialWor
   costmap->resizeMap(70, 80, 0.05, -2.0, -2.0);
   EXPECT_TRUE(collides(-1.8f, 0.0f));
   EXPECT_TRUE(collides(1.3f, 0.0f));
+  EXPECT_FALSE(Terrain25DTestAccess::packed(critic));
 
   costmap->setDefaultValue(nav2_costmap_2d::NO_INFORMATION);
   ++data.iteration;
@@ -1092,6 +1096,24 @@ TEST_F(Terrain25DCriticTest, IncreasesConfiguredClearanceWithForwardSpeedUpToCap
   EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 
+TEST_F(Terrain25DCriticTest, ScalesClearanceWeightWithPlanarSpeed)
+{
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.consider_footprint", false))
+    .successful);
+  setCost(0.0, 0.20, nav2_costmap_2d::LETHAL_OBSTACLE);
+  const float full_clearance_cost = 18.0f * std::pow(1.0f - 0.20f / 0.45f, 2);
+  // Lateral motion changes the weight while keeping the forward-speed margin fixed.
+  for (const double speed : {0.0, 0.5, 1.0, 2.0}) {
+    SCOPED_TRACE(speed);
+    state.speed.linear.y = speed;
+    costs.fill(0.0f);
+    critic.score(data);
+    EXPECT_FALSE(data.fail_flag);
+    EXPECT_NEAR(costs(0), full_clearance_cost * (0.2 + 0.8 * std::min(speed, 1.0)), 1e-5f);
+    EXPECT_FLOAT_EQ(costs(1), 0.0f);
+  }
+}
+
 TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardCollisions)
 {
   node->declare_parameter("mppi.OmniEnvelope.stair_mode_enabled", false);
@@ -1105,8 +1127,8 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
   setCost(1.0, 0.20, nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
-  EXPECT_NEAR(costs(0), 8.0f, 1e-5f);
-  EXPECT_NEAR(costs(1), 18.0f * std::pow(1.0f - 0.05f / 0.45f, 2), 1e-5f);
+  EXPECT_NEAR(costs(0), 0.2f * 8.0f, 1e-5f);
+  EXPECT_NEAR(costs(1), 0.2f * 18.0f * std::pow(1.0f - 0.05f / 0.45f, 2), 1e-5f);
 
   motion_model->setStairMode(true);
   state.speed.linear.x = 2.0;
@@ -1114,7 +1136,7 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_FLOAT_EQ(costs(0), 0.0f);
-  setCost(0.25, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
+  setCost(0.20, 0.10, nav2_costmap_2d::LETHAL_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
@@ -1667,7 +1689,7 @@ TEST_F(RouteProgressCriticTest, PrefersFasterForwardProgress)
   critic.score(data);
 
   EXPECT_LT(costs(0), costs(1));
-  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 2.0f / 5.5f + 3.5f, 1e-5f);
+  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 2.5f / 5.5f, 1e-5f);
 }
 
 TEST_F(RouteProgressCriticTest, DerivesNonpositiveLookaheadFromParentHorizon)
@@ -1682,28 +1704,67 @@ TEST_F(RouteProgressCriticTest, DerivesNonpositiveLookaheadFromParentHorizon)
   data.furthest_reached_path_point = 0;
   trajectories.x.fill(1.0f);
 
-  // The 2.5 m lookahead selects the waypoint at 3 m.
+  // Twice the 2.5 m lookahead reaches the waypoint at 6 m.
   auto_critic.score(data);
-  EXPECT_FLOAT_EQ(costs(0), 8.0f);
+  EXPECT_FLOAT_EQ(costs(0), 30.0f);
 
   param_handler.start();
   ASSERT_TRUE(node->set_parameter(
     rclcpp::Parameter("AutoRoute.RouteProgressCritic.lookahead_distance", 0.0)).successful);
   costs.fill(0.0f);
   auto_critic.score(data);
-  EXPECT_FLOAT_EQ(costs(0), 8.0f);
+  EXPECT_FLOAT_EQ(costs(0), 30.0f);
 }
 
 TEST_F(RouteProgressCriticTest, PrefersStayingOnPathBetweenWaypoints)
 {
   data.furthest_reached_path_point = 0;
-  trajectories.x = {{1.5f, 2.0f, 2.5f, 3.0f, 3.5f}, {1.5f, 2.0f, 2.5f, 3.0f, 3.5f}};
+  trajectories.x = {{0.5f, 1.0f, 1.5f, 2.0f, 2.5f}, {0.5f, 1.0f, 1.5f, 2.0f, 2.5f}};
   trajectories.y(1, 0) = 1.0f;
 
   critic.score(data);
 
   EXPECT_LT(costs(0), costs(1));
   EXPECT_NEAR(costs(1) - costs(0), 10.0f * 0.35f / 2.0f, 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, PrefersFollowingUTurnOverFacingReturnLegAcrossWall)
+{
+  param_handler.start();
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.RouteProgressCritic.route_heading_weight", 0.5)).successful);
+  path.x = {0.0f, 1.8f, 1.8f, -2.4f};
+  path.y = {0.0f, 0.0f, 0.65f, 0.65f};
+  goal.position.x = -2.4;
+  goal.position.y = 0.65;
+  state.reset(2, 50);
+  trajectories.reset(2, 50);
+  for (size_t j = 0; j < 50; ++j) {
+    const float arc = 0.055f * j;
+    trajectories.x(0, j) = std::min(arc, 1.8f) - std::max(arc - 2.45f, 0.0f);
+    trajectories.y(0, j) = std::clamp(arc - 1.8f, 0.0f, 0.65f);
+    trajectories.x(1, j) = 1.05f;
+    trajectories.y(1, j) = 0.40f;
+    trajectories.yaws(1, j) = M_PIF_2;
+  }
+  trajectories.yaws(0, 49) = M_PIF;
+
+  critic.score(data);
+
+  ASSERT_TRUE(data.furthest_reached_path_point.has_value());
+  EXPECT_EQ(*data.furthest_reached_path_point, 0u);
+  EXPECT_LT(costs(0), costs(1));
+}
+
+TEST_F(RouteProgressCriticTest, UsesTerminalPoseBetweenSampledSteps)
+{
+  state.reset(2, 50);
+  trajectories.reset(2, 50);
+  trajectories.x(0, 49) = 0.25f;
+
+  critic.score(data);
+
+  EXPECT_NEAR(costs(1) - costs(0), 10.0f * 0.25f / 5.5f, 1e-5f);
 }
 
 TEST_F(RouteProgressCriticTest, PenalizesMeanBackwardVelocityUsingParentLimit)
@@ -1844,7 +1905,7 @@ protected:
   void expectRouteScore() const
   {
     const float expected = 10.0f * (
-      std::hypot(0.60f - 6.0f, 0.48f) / 5.5f + 0.35f * 0.48f / 2.0f);
+      (9.0f - 0.60f + 0.5f * (9.0f - 0.30f)) / 5.5f + 0.35f * 0.48f / 2.0f);
     EXPECT_NEAR(costs(0), expected, 1e-5f);
     EXPECT_NEAR(costs(1), expected, 1e-5f);
   }

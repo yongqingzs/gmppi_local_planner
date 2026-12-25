@@ -260,6 +260,7 @@ void Terrain25DCritic::computeClearance(
   // A one-cell border keeps neighbor lookups inside the grid in both passes.
   lethal_distances_.assign(stride * (height + 2), limit);
   auto * distances = lethal_distances_.data();
+  has_hard_obstacles_ = false;
   has_soft_terrain_ = false;
   for (size_t y = 0; y < height; ++y) {
     for (size_t x = 0; x < width; ++x) {
@@ -268,6 +269,7 @@ void Terrain25DCritic::computeClearance(
       const bool hard = isHardObstacle(cost, track_unknown);
       has_soft_terrain_ |= cost > 0 && cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
       if (hard) {
+        has_hard_obstacles_ = true;
         distances[i] = 0.0f;
       } else {
         const float orthogonal = std::min(distances[i - 1], distances[i - stride]);
@@ -292,10 +294,11 @@ void Terrain25DCritic::computeClearance(
 
 template<bool Exact, typename Evaluate>
 size_t Terrain25DCritic::scoreBatch(
-  const CriticData & data, const Evaluate & evaluate_pose, bool score_clearance, float margin)
+  const CriticData & data, const Evaluate & evaluate_pose, float clearance_weight, float margin,
+  bool check_exact)
 {
   static_assert(decltype(data.trajectories.x)::static_layout == xt::layout_type::row_major);
-  const size_t count = data.trajectories.x.shape(0);
+  const size_t count = Exact ? collided_rollouts_.size() : data.trajectories.x.shape(0);
   const size_t steps = data.trajectories.x.shape(1);
   const auto & current = data.state.pose.pose;
   const bool recovering = evaluate_pose(
@@ -305,7 +308,8 @@ size_t Terrain25DCritic::scoreBatch(
   const size_t point_step = recovering ? 1 : std::max(1, trajectory_point_step_);
   const float inverse_steps = 1.0f / static_cast<float>(steps);
   size_t feasible_count = 0;
-  for (size_t i = 0; i < count; ++i) {
+  for (size_t index = 0; index < count; ++index) {
+    const size_t i = Exact ? collided_rollouts_[index] : index;
     const auto * x = &data.trajectories.x(i, 0);
     const auto * y = &data.trajectories.y(i, 0);
     const auto * yaws = &data.trajectories.yaws(i, 0);
@@ -320,6 +324,11 @@ size_t Terrain25DCritic::scoreBatch(
       const bool in_escape_window = recovering && point * data.model_dt < escape_window;
       // Average the time-integrated soft terms over the prediction horizon.
       if (pose.collided) {
+        // Resolve broad-phase contacts before applying the recovery window.
+        if (!Exact && check_exact) {
+          collided = true;
+          break;
+        }
         if (in_escape_window) {
           cost += critical_cost_ * inverse_steps;
           continue;
@@ -336,13 +345,19 @@ size_t Terrain25DCritic::scoreBatch(
         cost += soft_padding_cost_ * pose.padding * dt_scale;
       }
       cost += terrain_cost_weight_ * (pose.terrain / 252.0f) * dt_scale;
-      if (score_clearance && pose.distance < margin) {
+      if (clearance_weight > 0.0f && pose.distance < margin) {
         const float proximity = 1.0f - pose.distance / margin;
-        cost += clearance_weight_ * proximity * proximity * dt_scale;
+        cost += clearance_weight * proximity * proximity * dt_scale;
       }
     }
     if (collided || !escaped) {
-      cost = collision_cost_;
+      if constexpr (Exact) {
+        // The broad phase already assigned the collision cost.
+        continue;
+      } else {
+        collided_rollouts_.push_back(i);
+        cost = collision_cost_;
+      }
     } else {
       ++feasible_count;
     }
@@ -374,6 +389,10 @@ void Terrain25DCritic::score(CriticData & data)
   const bool score_clearance = margin > 0.0f && clearance_weight_ > 0.0f &&
     !utils::withinPositionGoalTolerance(
     near_goal_distance_, data.state.pose.pose, data.goal, max_vertical_distance_);
+  const float speed = std::hypot(
+    static_cast<float>(data.state.speed.linear.x), static_cast<float>(data.state.speed.linear.y));
+  const float clearance_scale = 0.20f + 0.80f * std::clamp(speed / 1.0f, 0.0f, 1.0f);
+  const float clearance_weight = score_clearance ? clearance_weight_ * clearance_scale : 0.0f;
   std::vector<std::array<float, 2>> offsets;
   std::array<std::array<float, 2>, 3> circles{};
   float circle_radius = 0.0f;
@@ -558,14 +577,15 @@ void Terrain25DCritic::score(CriticData & data)
   };
 
   batch_costs_.resize(count);
-  size_t feasible_count = scoreBatch<false>(data, evaluate, score_clearance, margin);
-  // For integer counts, comparing against the product is equivalent to
-  // comparing against its ceiling.
-  used_exact_fallback_ = consider_footprint_ && footprint.size() >= 3 &&
-    lazy_exact_fallback_ratio_ >= 0.0f &&
-    (feasible_count == 0 || feasible_count < lazy_exact_fallback_ratio_ * count);
+  collided_rollouts_.clear();
+  collided_rollouts_.reserve(count);
+  // Keep the legacy parameter as an enable switch. A negative value disables exact checking.
+  const bool check_exact = consider_footprint_ && footprint.size() >= 3 &&
+    lazy_exact_fallback_ratio_ >= 0.0f;
+  size_t feasible_count = scoreBatch<false>(data, evaluate, clearance_weight, margin, check_exact);
+  used_exact_fallback_ = check_exact && feasible_count < count;
   if (used_exact_fallback_) {
-    feasible_count = scoreExact(data, score_clearance, margin, footprint_reach, clearance_reach);
+    feasible_count += scoreExact(data, clearance_weight, margin, footprint_reach, clearance_reach);
   }
   for (size_t i = 0; i < count; ++i) {
     data.costs(i) += batch_costs_[i];
@@ -574,7 +594,7 @@ void Terrain25DCritic::score(CriticData & data)
 }
 
 size_t Terrain25DCritic::scoreExact(
-  const CriticData & data, bool score_clearance, float margin, float footprint_reach,
+  const CriticData & data, float clearance_weight, float margin, float footprint_reach,
   float clearance_reach)
 {
   const auto & costmap = *costmap_ros_->getCostmap();
@@ -591,8 +611,10 @@ size_t Terrain25DCritic::scoreExact(
       return x >= 0.0 && y >= 0.0 && x < width && y < height;
     };
 
+  const bool score_clearance = clearance_weight > 0.0f;
+
   updateFootprint(footprint, resolution);
-  if (!obstacles_packed_) {
+  if (has_hard_obstacles_ && !obstacles_packed_) {
     packObstacles(costmap, track_unknown);
     obstacles_packed_ = true;
   }
@@ -645,27 +667,26 @@ size_t Terrain25DCritic::scoreExact(
           have_rotation = true;
         };
 
-      if (center_distance <= footprint_reach || near_edge) {
-        bool have_polygon = false;
-        const auto rotate_polygon = [&]() {
-            rotate();
-            for (size_t i = 0; i < inner_footprint_.size(); ++i) {
-              const auto & corner = inner_footprint_[i];
-              rotated[i] = {corner.x * c - corner.y * s, corner.x * s + corner.y * c};
-            }
-            have_polygon = true;
-          };
-        if (near_edge && !track_unknown) {
-          rotate_polygon();
-          for (const auto & [dx, dy] : rotated) {
-            if (gx + dx <= contact_epsilon || gy + dy <= contact_epsilon ||
-              gx + dx >= width - contact_epsilon || gy + dy >= height - contact_epsilon)
-            {
-              return {0, margin, true};
-            }
+      bool have_polygon = false;
+      const auto rotate_polygon = [&]() {
+          rotate();
+          for (size_t i = 0; i < inner_footprint_.size(); ++i) {
+            const auto & corner = inner_footprint_[i];
+            rotated[i] = {corner.x * c - corner.y * s, corner.x * s + corner.y * c};
+          }
+          have_polygon = true;
+        };
+      if (near_edge && !track_unknown) {
+        rotate_polygon();
+        for (const auto & [dx, dy] : rotated) {
+          if (gx + dx <= contact_epsilon || gy + dy <= contact_epsilon ||
+            gx + dx >= width - contact_epsilon || gy + dy >= height - contact_epsilon)
+          {
+            return {0, margin, true};
           }
         }
-
+      }
+      if (has_hard_obstacles_ && center_distance <= footprint_reach) {
         constexpr double bins_per_radian = yaw_bins_ / full_turn;
         const double wrapped_yaw = std::abs(yaw) <= full_turn ? yaw :
           std::remainder(static_cast<double>(yaw), full_turn);
@@ -748,7 +769,7 @@ size_t Terrain25DCritic::scoreExact(
       }
       return pose;
     };
-  return scoreBatch<true>(data, evaluate_exact, score_clearance, margin);
+  return scoreBatch<true>(data, evaluate_exact, clearance_weight, margin);
 }
 
 }  // namespace gmppi_local_planner::critics

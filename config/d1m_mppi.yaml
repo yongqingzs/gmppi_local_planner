@@ -103,6 +103,7 @@ gmppi_local_planner_node:
         # Non-positive lookahead uses the forward rollout distance.
         lookahead_distance: -1.0
         path_align_weight: 0.25
+        route_mean_progress_weight: 0.65
         # Free angular cone before penalizing heading error toward the route target.
         route_heading_weight: 0.50
         route_heading_deadband: 1.04719755

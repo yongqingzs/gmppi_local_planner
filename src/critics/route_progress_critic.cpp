@@ -596,50 +596,6 @@ struct Segment
 using Batch = xsimd::batch<float>;
 using IndexBatch = xsimd::batch<int, Batch::arch_type>;
 
-size_t furthestRoutePoint(const CriticData & data)
-{
-  const auto & path = data.path;
-  const auto & traj = data.trajectories;
-  const size_t last_step = traj.x.shape(1) - 1;
-  const size_t batch_end = path.x.size() / Batch::size * Batch::size;
-  std::array<int, Batch::size> lanes;
-  for (size_t lane = 0; lane < Batch::size; ++lane) {
-    lanes[lane] = static_cast<int>(lane);
-  }
-  const auto lane_indices = IndexBatch::load_unaligned(lanes.data());
-  size_t furthest = 0;
-  // Match each terminal pose independently. Restricting each search to the
-  // preceding rollout's index can force a stopped rollout onto a return leg.
-  for (size_t i = 0; i < traj.x.shape(0); ++i) {
-    const float x = traj.x(i, last_step), y = traj.y(i, last_step);
-    Batch minimum(std::numeric_limits<float>::max());
-    IndexBatch nearest_indices(0);
-    for (size_t j = 0; j < batch_end; j += Batch::size) {
-      const Batch dx = Batch::load_unaligned(path.x.data() + j) - Batch(x);
-      const Batch dy = Batch::load_unaligned(path.y.data() + j) - Batch(y);
-      const Batch distance_sq = dx * dx + dy * dy;
-      nearest_indices = xsimd::select(
-        xsimd::batch_bool_cast<int>(distance_sq < minimum), IndexBatch(j) + lane_indices,
-        nearest_indices);
-      minimum = xsimd::min(minimum, distance_sq);
-    }
-    float best_distance = xsimd::reduce_min(minimum);
-    size_t nearest = xsimd::reduce_min(xsimd::select(
-          xsimd::batch_bool_cast<int>(minimum == Batch(best_distance)), nearest_indices,
-          IndexBatch(std::numeric_limits<int>::max())));
-    for (size_t j = batch_end; j < path.x.size(); ++j) {
-      const Point delta{path.x(j) - x, path.y(j) - y};
-      const float distance_sq = delta.squaredNorm();
-      if (distance_sq < best_distance) {
-        best_distance = distance_sq;
-        nearest = j;
-      }
-    }
-    furthest = std::max(furthest, nearest);
-  }
-  return furthest;
-}
-
 class ReferencePath
 {
 public:
@@ -670,6 +626,22 @@ public:
     length += segment_length;
   }
 
+  std::vector<Segment>::const_iterator segmentAtArc(float arc) const
+  {
+    return std::lower_bound(
+      segments.begin(), segments.end(), arc, [](const Segment & segment, float value) {
+        return segment.arc_start + segment.length < value;
+      });
+  }
+
+  Point pointAtArc(float arc) const
+  {
+    const auto it = segmentAtArc(arc);
+    const auto & segment = it == segments.end() ? segments.back() : *it;
+    const float fraction = std::clamp((arc - segment.arc_start) / segment.length, 0.0f, 1.0f);
+    return Point(segment.x + fraction * segment.dx, segment.y + fraction * segment.dy);
+  }
+
   std::vector<Segment> segments;
   float length{0.0f};
 };
@@ -681,27 +653,27 @@ struct Projection
 };
 
 template<typename T>
-Projection<T> project(const T & x, const T & y, const Segment & segment)
+Projection<T> project(
+  const T & x, const T & y, const Segment & segment, float lower = 0.0f, float upper = 1.0f)
 {
   const T dx = x - T(segment.x);
   const T dy = y - T(segment.y);
   const T along = (dx * T(segment.dx) + dy * T(segment.dy)) * T(segment.inverse_length_sq);
   T fraction;
   if constexpr (std::is_same_v<T, float>) {
-    fraction = std::clamp(along, 0.0f, 1.0f);
+    fraction = std::clamp(along, lower, upper);
   } else {
-    fraction = xsimd::min(xsimd::max(along, T(0.0f)), T(1.0f));
+    fraction = xsimd::min(xsimd::max(along, T(lower)), T(upper));
   }
   const T ex = dx - fraction * T(segment.dx);
   const T ey = dy - fraction * T(segment.dy);
   return {fraction, ex * ex + ey * ey};
 }
 
-template<bool MeanProgress>
 xt::xtensor<float, 1> scoreReference(
   const CriticData & data, const ReferencePath & reference, const Point & target,
   float progress_scale, int trajectory_point_step, float backward_penalty,
-  float vx_max, float path_align_weight, float heading_weight = 0.0f, float heading_deadband = 0.0f)
+  float vx_max, float path_align_weight)
 {
   const auto & traj = data.trajectories;
   const size_t last_step = traj.x.shape(1) - 1;
@@ -731,10 +703,8 @@ xt::xtensor<float, 1> scoreReference(
         dx * dx + dy * dy : Batch(std::numeric_limits<float>::max());
       for (const auto & segment : reference.segments) {
         const auto projection = project(x, y, segment);
-        if constexpr (MeanProgress) {
-          arc = xsimd::select(projection.distance_sq < minimum,
-              Batch(segment.arc_start) + projection.fraction * Batch(segment.length), arc);
-        }
+        arc = xsimd::select(projection.distance_sq < minimum,
+            Batch(segment.arc_start) + projection.fraction * Batch(segment.length), arc);
         minimum = xsimd::min(minimum, projection.distance_sq);
       }
       std::array<float, Batch::size> distances;
@@ -743,39 +713,13 @@ xt::xtensor<float, 1> scoreReference(
       for (size_t lane = 0; lane < valid; ++lane) {
         alignment += distances[lane];
       }
-      if constexpr (MeanProgress) {
-        std::array<float, Batch::size> arcs;
-        arc.store_unaligned(arcs.data());
-        for (size_t lane = 0; lane < valid; ++lane) {
-          remaining += reference.length - arcs[lane];
-        }
+      std::array<float, Batch::size> arcs;
+      arc.store_unaligned(arcs.data());
+      for (size_t lane = 0; lane < valid; ++lane) {
+        remaining += reference.length - arcs[lane];
       }
     }
-    if constexpr (MeanProgress) {
-      remaining /= sample_count;
-    } else {
-      const float x = traj.x(i, last_step), y = traj.y(i, last_step);
-      float minimum = std::numeric_limits<float>::max();
-      float arc = 0.0f, heading = 0.0f;
-      for (const auto & segment : reference.segments) {
-        const auto projection = project(x, y, segment);
-        if (projection.distance_sq < minimum) {
-          minimum = projection.distance_sq;
-          arc = segment.arc_start + projection.fraction * segment.length;
-          heading = segment.heading;
-        }
-      }
-      if (reference.segments.empty()) {
-        remaining = std::hypot(x - target.x(), y - target.y());
-      } else {
-        remaining = reference.length - arc;
-        if (heading_weight > 0.0f) {
-          const float error = std::abs(
-            angles::shortest_angular_distance(traj.yaws(i, last_step), heading));
-          cost(i) += heading_weight * std::max(error - heading_deadband, 0.0f);
-        }
-      }
-    }
+    remaining /= sample_count;
     cost(i) += remaining / progress_scale + path_align_weight * alignment / sample_count;
   }
   return cost;
@@ -790,6 +734,7 @@ void RouteProgressCritic::initialize()
   float lookahead_distance;
   getParam(lookahead_distance, "lookahead_distance", 5.5f, ParameterType::Static);
   getParam(path_align_weight_, "path_align_weight", 0.35f);
+  getParam(route_mean_progress_weight_, "route_mean_progress_weight", 0.5f);
   getParam(route_heading_weight_, "route_heading_weight", 0.0f);
   getParam(route_heading_deadband_, "route_heading_deadband", 0.78539816f);
   getParam(goal_approach_distance_, "goal_approach_distance", 1.4f);
@@ -1000,64 +945,91 @@ bool RouteProgressCritic::updateGuide(CriticData & data)
 xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
 {
   if (!data.furthest_reached_path_point) {
-    data.furthest_reached_path_point = furthestRoutePoint(data);
+    data.furthest_reached_path_point = 0;
   }
   utils::setPathCostsIfNotSet(data, costmap_ros_);
 
   const auto & path = data.path;
-  const size_t last_idx = path.x.shape(0) - 1;
-  const size_t furthest_idx = *data.furthest_reached_path_point;
-  size_t target_idx = furthest_idx;
-  float arc_length = 0.0f;
-  while (target_idx < last_idx && arc_length < lookahead_distance_) {
-    arc_length += std::hypot(
-      path.x(target_idx + 1) - path.x(target_idx), path.y(target_idx + 1) - path.y(target_idx));
-    ++target_idx;
-  }
-  // The path validity cache excludes the final pose.
-  while (target_idx < last_idx && !(*data.path_pts_valid)[target_idx]) {
-    ++target_idx;
+  const float progress_scale = std::max(lookahead_distance_, 0.5f);
+  const size_t last_idx = path.x.size() - 1;
+  const Point start(path.x(0), path.y(0));
+  ReferencePath reference(last_idx);
+  for (size_t i = 0; i < last_idx && reference.length < 2.0f * progress_scale; ++i) {
+    reference.append(Point(path.x(i), path.y(i)), Point(path.x(i + 1), path.y(i + 1)), true);
   }
 
-  // Restore v0.2.1 Euclidean lookahead progress and alignment over [furthest_idx, target_idx].
-  ReferencePath reference(std::max<size_t>(target_idx - furthest_idx, 1));
-  for (size_t i = furthest_idx; i < target_idx; ++i) {
-    reference.append(Point(path.x(i), path.y(i)), Point(path.x(i + 1), path.y(i + 1)));
-  }
-  const Point target(path.x(target_idx), path.y(target_idx));
-  const float progress_scale = std::max(lookahead_distance_, 0.5f);
+  struct RouteProjection
+  {
+    float distance_sq, arc, heading;
+  };
+  const auto project_in_window = [&](float x, float y, float lower, float upper) {
+      if (reference.segments.empty()) {
+        return RouteProjection{(Point(x, y) - start).squaredNorm(), 0.0f, 0.0f};
+      }
+
+      const auto search = [&](float from, float to) {
+          RouteProjection best{std::numeric_limits<float>::max(), 0.0f, 0.0f};
+          for (auto it = reference.segmentAtArc(from);
+            it != reference.segments.end() && it->arc_start <= to; ++it)
+          {
+            const auto & segment = *it;
+            const auto projection = project(
+              x, y, segment,
+              std::clamp((from - segment.arc_start) / segment.length, 0.0f, 1.0f),
+              std::clamp((to - segment.arc_start) / segment.length, 0.0f, 1.0f));
+            if (projection.distance_sq < best.distance_sq) {
+              const float arc = segment.arc_start + projection.fraction * segment.length;
+              best = {projection.distance_sq, arc, segment.heading};
+            }
+          }
+          return best;
+        };
+
+      const auto best = search(lower, upper);
+      return best.distance_sq < std::numeric_limits<float>::max() ?
+             best : search(0.0f, reference.length);
+    };
+
   const auto & traj = data.trajectories;
   const size_t last_step = traj.x.shape(1) - 1;
   const size_t step = std::max(trajectory_point_step_, 1);
   const size_t sample_count = last_step / step + 1;
+  const float deadband = std::clamp(route_heading_deadband_, 0.0f, M_PIF - 0.1f);
   xt::xtensor<float, 1> cost = xt::mean(xt::maximum(-data.state.vx, 0.0f), {1});
   cost *= backward_penalty_ / std::max(vx_max_, 0.5f);
   for (size_t i = 0; i < traj.x.shape(0); ++i) {
-    const float progress = std::hypot(
-      traj.x(i, last_step) - target.x(), traj.y(i, last_step) - target.y()) / progress_scale;
-    float alignment = 0.0f;
+    float alignment = 0.0f, sum_arc = 0.0f, base_arc = 0.0f;
+    float prev_x = traj.x(i, 0), prev_y = traj.y(i, 0);
     for (size_t j = 0; j <= last_step; j += step) {
       const float x = traj.x(i, j), y = traj.y(i, j);
-      float minimum = reference.segments.empty() ?
-        (x - target.x()) * (x - target.x()) + (y - target.y()) * (y - target.y()) :
-        std::numeric_limits<float>::max();
-      for (const auto & segment : reference.segments) {
-        minimum = std::min(minimum, project(x, y, segment).distance_sq);
-      }
-      alignment += std::sqrt(minimum);
+      const float lower = j == 0 ? 0.0f : std::max(0.0f, base_arc - 0.35f);
+      const float upper = j == 0 ? 1.0f : base_arc + std::hypot(x - prev_x, y - prev_y) + 0.50f;
+      const auto projection = project_in_window(x, y, lower, upper);
+      alignment += std::sqrt(projection.distance_sq);
+      sum_arc += projection.arc;
+      base_arc = projection.arc;
+      prev_x = x;
+      prev_y = y;
     }
-    cost(i) += progress + path_align_weight_ * alignment / sample_count;
-  }
-  if (route_heading_weight_ > 0.0f) {
-    const auto dx = target.x() - xt::view(traj.x, xt::all(), -1);
-    const auto dy = target.y() - xt::view(traj.y, xt::all(), -1);
-    const auto terminal_yaw = xt::view(traj.yaws, xt::all(), -1);
-    const auto target_yaw = xt::atan2(dy, dx);
-    const auto heading_error = xt::abs(utils::shortest_angular_distance(terminal_yaw, target_yaw));
-    const float deadband = std::clamp(route_heading_deadband_, 0.0f, M_PIF - 0.1f);
-    const auto excess = xt::maximum(heading_error - deadband, 0.0f);
-    cost += xt::where(
-      xt::hypot(dx, dy) > 0.1f, excess * (route_heading_weight_ / (M_PIF - deadband)), 0.0f);
+
+    const float tx = traj.x(i, last_step), ty = traj.y(i, last_step);
+    const float last_moved = std::hypot(tx - prev_x, ty - prev_y);
+    const auto terminal = project_in_window(
+      tx, ty, std::max(0.0f, base_arc - 0.35f), base_arc + last_moved + 0.50f);
+    const float mean_remaining = reference.length - sum_arc / sample_count;
+    const float remaining = reference.length - terminal.arc +
+      route_mean_progress_weight_ * mean_remaining;
+    cost(i) += remaining / progress_scale + path_align_weight_ * alignment / sample_count;
+
+    if (route_heading_weight_ > 0.0f && !reference.segments.empty()) {
+      const Point chord = reference.pointAtArc(std::min(reference.length, terminal.arc + 0.8f)) -
+        reference.pointAtArc(terminal.arc);
+      const float heading = chord.squaredNorm() > 1e-4f ?
+        std::atan2(chord.y(), chord.x()) : terminal.heading;
+      const float error = std::abs(angles::shortest_angular_distance(traj.yaws(i, last_step),
+          heading));
+      cost(i) += route_heading_weight_ * std::max(error - deadband, 0.0f) / (M_PIF - deadband);
+    }
   }
   return cost + terminalStopCost(
     data, terminal_stop_weight_, vx_max_, terminal_stop_braking_, terminal_stop_lag_, model_dt_);
@@ -1069,7 +1041,7 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreGuide(const CriticData & data) c
   for (size_t i = 1; i < guide_.size(); ++i) {
     reference.append(guide_[i - 1], guide_[i]);
   }
-  return scoreReference<true>(
+  return scoreReference(
     data, reference, guide_.back(), std::clamp(reference.length, 0.5f, 1.5f),
     trajectory_point_step_, backward_penalty_, vx_max_, path_align_weight_);
 }
