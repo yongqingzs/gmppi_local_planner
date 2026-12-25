@@ -1756,6 +1756,32 @@ TEST_F(RouteProgressCriticTest, PrefersFollowingUTurnOverFacingReturnLegAcrossWa
   EXPECT_LT(costs(0), costs(1));
 }
 
+TEST_F(RouteProgressCriticTest, PenalizesProcrastinatedRouteTurn)
+{
+  param_handler.start();
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.RouteProgressCritic.route_heading_weight", 0.5)).successful);
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.RouteProgressCritic.route_heading_deadband", 0.0)).successful);
+
+  path.reset(3);
+  path.x = {0.0f, 1.0f, 1.0f};
+  path.y = {0.0f, 0.0f, 1.0f};
+  state.reset(2, 50);
+  trajectories.reset(2, 50);
+  for (size_t j = 0; j < 50; ++j) {
+    const float distance = 1.5f * static_cast<float>(j) / 49.0f;
+    trajectories.x(0, j) = trajectories.x(1, j) = std::min(distance, 1.0f);
+    trajectories.y(0, j) = trajectories.y(1, j) = std::max(distance - 1.0f, 0.0f);
+    trajectories.yaws(0, j) = std::min(M_PIF_2, M_PIF_2 * static_cast<float>(j) / 10.0f);
+    trajectories.yaws(1, j) = j < 40 ? 0.0f : M_PIF_2 * static_cast<float>(j - 40) / 9.0f;
+  }
+
+  critic.score(data);
+
+  EXPECT_LT(costs(0), costs(1));
+}
+
 TEST_F(RouteProgressCriticTest, UsesTerminalPoseBetweenSampledSteps)
 {
   state.reset(2, 50);

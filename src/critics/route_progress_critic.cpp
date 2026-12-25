@@ -995,11 +995,20 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
   const size_t step = std::max(trajectory_point_step_, 1);
   const size_t sample_count = last_step / step + 1;
   const float deadband = std::clamp(route_heading_deadband_, 0.0f, M_PIF - 0.1f);
+  const bool score_heading = route_heading_weight_ > 0.0f && !reference.segments.empty();
   xt::xtensor<float, 1> cost = xt::mean(xt::maximum(-data.state.vx, 0.0f), {1});
   cost *= backward_penalty_ / std::max(vx_max_, 0.5f);
   for (size_t i = 0; i < traj.x.shape(0); ++i) {
-    float alignment = 0.0f, sum_arc = 0.0f, base_arc = 0.0f;
+    float alignment = 0.0f, sum_arc = 0.0f, base_arc = 0.0f, heading_sum = 0.0f;
     float prev_x = traj.x(i, 0), prev_y = traj.y(i, 0);
+    size_t heading_count = 0;
+    const auto heading_error = [&](float yaw, float arc, float fallback_heading) {
+        const Point chord = reference.pointAtArc(std::min(reference.length, arc + 0.8f)) -
+          reference.pointAtArc(arc);
+        const float heading = chord.squaredNorm() > 1e-4f ?
+          std::atan2(chord.y(), chord.x()) : fallback_heading;
+        return std::abs(angles::shortest_angular_distance(yaw, heading));
+      };
     for (size_t j = 0; j <= last_step; j += step) {
       const float x = traj.x(i, j), y = traj.y(i, j);
       const float lower = j == 0 ? 0.0f : std::max(0.0f, base_arc - 0.35f);
@@ -1008,6 +1017,10 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
       alignment += std::sqrt(projection.distance_sq);
       sum_arc += projection.arc;
       base_arc = projection.arc;
+      if (score_heading) {
+        heading_sum += heading_error(traj.yaws(i, j), projection.arc, projection.heading);
+        ++heading_count;
+      }
       prev_x = x;
       prev_y = y;
     }
@@ -1016,18 +1029,21 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
     const float last_moved = std::hypot(tx - prev_x, ty - prev_y);
     const auto terminal = project_in_window(
       tx, ty, std::max(0.0f, base_arc - 0.35f), base_arc + last_moved + 0.50f);
+    if (last_step % step != 0) {
+      if (score_heading) {
+        heading_sum += heading_error(traj.yaws(i, last_step), terminal.arc, terminal.heading);
+        ++heading_count;
+      }
+    }
     const float mean_remaining = reference.length - sum_arc / sample_count;
     const float remaining = reference.length - terminal.arc +
       route_mean_progress_weight_ * mean_remaining;
     cost(i) += remaining / progress_scale + path_align_weight_ * alignment / sample_count;
 
-    if (route_heading_weight_ > 0.0f && !reference.segments.empty()) {
-      const Point chord = reference.pointAtArc(std::min(reference.length, terminal.arc + 0.8f)) -
-        reference.pointAtArc(terminal.arc);
-      const float heading = chord.squaredNorm() > 1e-4f ?
-        std::atan2(chord.y(), chord.x()) : terminal.heading;
-      const float error = std::abs(angles::shortest_angular_distance(traj.yaws(i, last_step),
-          heading));
+    if (score_heading) {
+      const float terminal_error = heading_error(
+        traj.yaws(i, last_step), terminal.arc, terminal.heading);
+      const float error = 0.5f * (heading_sum / heading_count + terminal_error);
       cost(i) += route_heading_weight_ * std::max(error - deadband, 0.0f) / (M_PIF - deadband);
     }
   }
