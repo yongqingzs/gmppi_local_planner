@@ -1116,9 +1116,10 @@ TEST_F(Terrain25DCriticTest, ScalesClearanceWeightWithPlanarSpeed)
 
 TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardCollisions)
 {
-  node->declare_parameter("mppi.OmniEnvelope.stair_mode_enabled", false);
-  auto motion_model = std::make_shared<OmniEnvelopeMotionModel>(&param_handler, "mppi");
-  data.motion_model = motion_model;
+  auto normal_profile = std::make_shared<models::MotionProfile>();
+  normal_profile->name = "normal";
+  normal_profile->clearance_scale = 1.0f;
+  data.motion_profile = normal_profile;
   for (int x = -5; x <= 5; ++x) {
     setCost(x * 0.05, -0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
     setCost(x * 0.05, 0.30, nav2_costmap_2d::LETHAL_OBSTACLE);
@@ -1130,12 +1131,30 @@ TEST_F(Terrain25DCriticTest, ReducesClearanceInStairModeWithoutRelaxingHardColli
   EXPECT_NEAR(costs(0), 0.2f * 8.0f, 1e-5f);
   EXPECT_NEAR(costs(1), 0.2f * 18.0f * std::pow(1.0f - 0.05f / 0.45f, 2), 1e-5f);
 
-  motion_model->setStairMode(true);
+  auto stair_profile = std::make_shared<models::MotionProfile>();
+  stair_profile->name = "stair";
+  stair_profile->clearance_scale = 0.25f;
+  data.motion_profile = stair_profile;
   state.speed.linear.x = 2.0;
   costs.fill(0.0f);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);
   EXPECT_FLOAT_EQ(costs(0), 0.0f);
+
+  auto cautious_profile = std::make_shared<models::MotionProfile>();
+  cautious_profile->name = "cautious";
+  cautious_profile->clearance_scale = 1.5f;
+  data.motion_profile = cautious_profile;
+  state.speed.linear.x = 0.0;
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  const float expected_cautious = 0.2f * 18.0f * std::pow(1.0f - 0.05f / (0.45f * 1.5f), 2);
+  EXPECT_NEAR(costs(1), expected_cautious, 1e-5f);
+
+  data.motion_profile = stair_profile;
+  state.speed.linear.x = 2.0;
+  costs.fill(0.0f);
   setCost(0.20, 0.10, nav2_costmap_2d::LETHAL_OBSTACLE);
   critic.score(data);
   EXPECT_FALSE(data.fail_flag);

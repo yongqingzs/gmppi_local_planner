@@ -55,6 +55,7 @@ class Adapter:
         self.guard = self.node.create_publisher(Bool, '/intent_safety_guard/stop_request', 1)
         self.cmd = self.path = self.state = self.speed = self.policy = self.goal = None
         self.block = self.replan = self.preview = self.clear_preview = None
+        self.motion_profile = None
         self.sequence = 0
         self.obstacle = False
         self.side_obstacle = False
@@ -71,6 +72,7 @@ class Adapter:
             (UInt8, '/local_planner/navigation_state', latched, 'state'),
             (String, '/navigation/speed_limit_state', latched, 'speed'),
             (String, '/navigation/obstacle_policy_state', latched, 'policy'),
+            (String, '/navigation/motion_profile_state', latched, 'motion_profile'),
             (String, '/local_planner/goal_state', latched, 'goal'),
             (DiagnosticStatus, '/local_planner/motion_block_state', 10, 'block'),
             (DiagnosticStatus, '/local_planner/replan_request', 10, 'replan'),
@@ -281,18 +283,13 @@ def check_navigation_services_and_stop(adapter):
         'effective_limit_mps': 0.25,
     })
 
-    gait_parameter = 'FollowPath.OmniEnvelope.stair_mode_enabled'
-    for gait, expected in [(6, True), (33, False)]:
+    for gait, expected_profile in [(6, 'stair'), (33, 'normal')]:
         adapter.gait.publish(Int32(data=gait))
-        result = adapter.call(
-            GetParameters, '/gmppi_local_planner_node/get_parameters',
-            GetParameters.Request(names=[gait_parameter]),
+        assert adapter.wait(
+            lambda expected=expected_profile: adapter.motion_profile is not None
+            and json.loads(adapter.motion_profile.data)['profile'] == expected
+            and json.loads(adapter.motion_profile.data)['source'] == 'gait',
         )
-        if result.values[0].bool_value != expected:
-            assert adapter.wait(lambda: adapter.call(
-                GetParameters, '/gmppi_local_planner_node/get_parameters',
-                GetParameters.Request(names=[gait_parameter]),
-            ).values[0].bool_value == expected)
 
     adapter.active_plan = adapter.make_plan()
     assert adapter.wait(adapter.has_rollout)
@@ -1562,6 +1559,78 @@ class TestMppiAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory)) as adapter:
                 check_event_paths_require_matching_lease(adapter)
+
+    def test_motion_profile_switching_in_cmd_vel_and_path_modes(self):
+        """Switch profiles via gait state and service in both output modes."""
+        overrides = {
+            'FollowPath.profile_names': '[rough]',
+            'FollowPath.profiles.rough.vx_max': 0.8,
+            'FollowPath.profiles.rough.vy_max': 0.2,
+            'FollowPath.profiles.rough.wz_max': 0.9,
+            'FollowPath.profiles.rough.lateral_zero_above_speed': 0.0,
+            'FollowPath.profiles.rough.clearance_scale': 1.25,
+            'gait_profile_map.rough': '[12]',
+        }
+        for mode in ('cmd_vel', 'path'):
+            with self.subTest(output_mode=mode):
+                with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+                    with run_adapter(Path(directory), output_mode=mode,
+                                     overrides=overrides) as adapter:
+                        self.assertTrue(adapter.wait(
+                            lambda: adapter.motion_profile is not None
+                            and json.loads(adapter.motion_profile.data)['profile'] == 'normal'
+                            and json.loads(adapter.motion_profile.data)['source'] == 'default'))
+
+                        # Legacy stair_gaits still maps gait 6 -> stair.
+                        adapter.gait.publish(Int32(data=6))
+                        self.assertTrue(adapter.wait(
+                            lambda: json.loads(adapter.motion_profile.data) == {
+                                'schema_version': 1, 'command_id': '',
+                                'profile': 'stair', 'source': 'gait',
+                            }))
+                        if mode == 'cmd_vel':
+                            self.assertTrue(adapter.wait(
+                                lambda: adapter.speed is not None
+                                and math.isclose(
+                                    json.loads(adapter.speed.data)['effective_limit_mps'],
+                                    1.0, abs_tol=1e-5)))
+
+                        # Custom gait_profile_map.rough maps gait 12 -> rough.
+                        adapter.gait.publish(Int32(data=12))
+                        self.assertTrue(adapter.wait(
+                            lambda: json.loads(adapter.motion_profile.data) == {
+                                'schema_version': 1, 'command_id': '',
+                                'profile': 'rough', 'source': 'gait',
+                            }))
+                        if mode == 'cmd_vel':
+                            self.assertTrue(adapter.wait(
+                                lambda: math.isclose(
+                                    json.loads(adapter.speed.data)['effective_limit_mps'],
+                                    math.hypot(0.8, 0.2), abs_tol=1e-5)))
+
+                        # Unknown gait falls back to default profile.
+                        adapter.gait.publish(Int32(data=33))
+                        self.assertTrue(adapter.wait(
+                            lambda: json.loads(adapter.motion_profile.data) == {
+                                'schema_version': 1, 'command_id': '',
+                                'profile': 'normal', 'source': 'gait',
+                            }))
+
+                        # Explicit service command switches profiles and rejects invalid inputs.
+                        self.assertFalse(adapter.atomic(
+                            'set_motion_profile', profile='unknown', command_id='bad-1',
+                        ).successful)
+                        self.assertFalse(adapter.atomic(
+                            'set_motion_profile', profile='rough', command_id='',
+                        ).successful)
+                        self.assertTrue(adapter.atomic(
+                            'set_motion_profile', profile='rough', command_id='mp-1',
+                        ).successful)
+                        self.assertTrue(adapter.wait(
+                            lambda: json.loads(adapter.motion_profile.data) == {
+                                'schema_version': 1, 'command_id': 'mp-1',
+                                'profile': 'rough', 'source': 'command',
+                            }))
 
 
 if __name__ == '__main__':

@@ -45,22 +45,19 @@ int64_t AdapterNode::stampNs(const builtin_interfaces::msg::Time & stamp)
 
 double AdapterNode::speedCap()
 {
-  double cap = get_parameter("FollowPath.vx_max").as_double();
-  if (stairs_) {
-    const auto forward =
-      get_parameter("FollowPath.OmniEnvelope.stair_max_forward_speed").as_double();
-    const auto lateral =
-      get_parameter("FollowPath.OmniEnvelope.stair_max_lateral_speed").as_double();
-    const auto lateral_cap = std::min(lateral, get_parameter("FollowPath.vy_max").as_double());
-    cap = std::min(cap, std::hypot(forward, lateral_cap));
-  }
+  const auto profile = controller_.getActiveMotionProfile();
+  const double cap = profile ? profile->maxPlanarSpeed() :
+    static_cast<double>(controller_.getActiveConstraints().vx_max);
   return speed_limit_ > 0.0 ? std::min(speed_limit_, cap) : cap;
 }
 
 void AdapterNode::applySpeedLimit(const std::string & id)
 {
   speed_command_id_ = id;
-  const auto base_limit = get_parameter("FollowPath.vx_max").as_double();
+  const auto profile = controller_.getActiveMotionProfile();
+  const double base_limit = profile ?
+    static_cast<double>(profile->constraints.vx_max) :
+    get_parameter("FollowPath.vx_max").as_double();
   controller_.setSpeedLimit(speed_limit_ > 0.0 ? std::min(speed_limit_, base_limit) : 0.0, false);
   if (cmd_) {
     updateExecutiveLimits();

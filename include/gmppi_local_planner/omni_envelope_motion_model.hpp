@@ -17,13 +17,16 @@
 #define GMPPI_LOCAL_PLANNER__OMNI_ENVELOPE_MOTION_MODEL_HPP_
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "gmppi_local_planner/models/motion_profile.hpp"
 #include "gmppi_local_planner/motion_models.hpp"
 
 namespace gmppi_local_planner
@@ -36,60 +39,132 @@ public:
   {
     auto getParam = param_handler->getParamGetter(name + ".OmniEnvelope");
     constexpr auto fixed = ParameterType::Static;
-    getParam(lateral_zero_above_speed_, "lateral_zero_above_speed", 1.0, fixed);
-    getParam(max_lateral_speed_, "max_lateral_speed", 0.5, fixed);
-    getParam(
-      yaw_forward_speed_samples_, "yaw_forward_speed_samples",
-      std::vector<double>{0.0, 1.0, 2.0}, fixed);
-    getParam(yaw_rate_samples_, "yaw_rate_samples", std::vector<double>{1.5, 1.0, 0.5}, fixed);
-    getParam(stair_max_forward_speed_, "stair_max_forward_speed", 1.0, fixed);
-    getParam(stair_max_lateral_speed_, "stair_max_lateral_speed", 0.5, fixed);
-    getParam(stair_max_yaw_rate_, "stair_max_yaw_rate", 1.0, fixed);
+    double lateral_zero_above_speed = 1.0;
+    double max_lateral_speed = 0.5;
+    std::vector<double> yaw_forward_speed_samples{0.0, 1.0, 2.0};
+    std::vector<double> yaw_rate_samples{1.5, 1.0, 0.5};
+    double stair_max_forward_speed = 1.0;
+    double stair_max_lateral_speed = 0.5;
+    double stair_max_yaw_rate = 1.0;
     bool stair_mode = false;
+    getParam(lateral_zero_above_speed, "lateral_zero_above_speed", 1.0, fixed);
+    getParam(max_lateral_speed, "max_lateral_speed", 0.5, fixed);
+    getParam(
+      yaw_forward_speed_samples, "yaw_forward_speed_samples",
+      std::vector<double>{0.0, 1.0, 2.0}, fixed);
+    getParam(yaw_rate_samples, "yaw_rate_samples", std::vector<double>{1.5, 1.0, 0.5}, fixed);
+    getParam(stair_max_forward_speed, "stair_max_forward_speed", 1.0, fixed);
+    getParam(stair_max_lateral_speed, "stair_max_lateral_speed", 0.5, fixed);
+    getParam(stair_max_yaw_rate, "stair_max_yaw_rate", 1.0, fixed);
     getParam(stair_mode, "stair_mode_enabled", false, fixed);
-    setStairMode(stair_mode);
 
-    if (yaw_forward_speed_samples_.empty() ||
-      yaw_forward_speed_samples_.size() != yaw_rate_samples_.size())
+    const auto valid_limit = [](double value) {
+        return models::detail::isFiniteDouble(value) && value >= 0.0;
+      };
+    if (yaw_forward_speed_samples.empty() ||
+      yaw_forward_speed_samples.size() != yaw_rate_samples.size())
     {
       throw std::invalid_argument("OmniEnvelope requires matching nonempty yaw sample arrays");
     }
-
-    const auto valid_limit = [](double value) {return std::isfinite(value) && value >= 0.0;};
-    if (!valid_limit(lateral_zero_above_speed_) || !valid_limit(max_lateral_speed_) ||
-      !valid_limit(stair_max_forward_speed_) || !valid_limit(stair_max_lateral_speed_) ||
-      !valid_limit(stair_max_yaw_rate_) ||
-      !std::all_of(yaw_forward_speed_samples_.begin(), yaw_forward_speed_samples_.end(),
-      valid_limit) ||
-      !std::all_of(yaw_rate_samples_.begin(), yaw_rate_samples_.end(), valid_limit) ||
+    if (!valid_limit(lateral_zero_above_speed) || !valid_limit(max_lateral_speed) ||
+      !valid_limit(stair_max_forward_speed) || !valid_limit(stair_max_lateral_speed) ||
+      !valid_limit(stair_max_yaw_rate) ||
+      !std::all_of(
+        yaw_forward_speed_samples.begin(), yaw_forward_speed_samples.end(), valid_limit) ||
+      !std::all_of(yaw_rate_samples.begin(), yaw_rate_samples.end(), valid_limit) ||
       std::adjacent_find(
-        yaw_forward_speed_samples_.begin(), yaw_forward_speed_samples_.end(),
+        yaw_forward_speed_samples.begin(), yaw_forward_speed_samples.end(),
         [](double first, double second) {return first >= second;}) !=
-      yaw_forward_speed_samples_.end())
+      yaw_forward_speed_samples.end())
     {
       throw std::invalid_argument(
               "OmniEnvelope limits must be finite and nonnegative, with strictly increasing "
               "yaw forward speed samples");
     }
+
+    constexpr float kUnbounded = 1e9f;
+    auto default_profile = std::make_shared<models::MotionProfile>();
+    default_profile->name = "normal";
+    default_profile->constraints = {
+      kUnbounded, -kUnbounded, static_cast<float>(max_lateral_speed), kUnbounded,
+      0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    default_profile->lateral_zero_above_speed = static_cast<float>(lateral_zero_above_speed);
+    default_profile->yaw_forward_speed_samples = std::move(yaw_forward_speed_samples);
+    default_profile->yaw_rate_samples = std::move(yaw_rate_samples);
+    default_profile->clearance_scale = 1.0f;
+    default_profile->validate();
+
+    auto stair_profile = std::make_shared<models::MotionProfile>();
+    stair_profile->name = "stair";
+    const float stair_vx = static_cast<float>(stair_max_forward_speed);
+    const float stair_vy = static_cast<float>(stair_max_lateral_speed);
+    const float stair_wz = static_cast<float>(stair_max_yaw_rate);
+    stair_profile->constraints = {
+      stair_vx, -stair_vx, stair_vy, stair_wz,
+      0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    stair_profile->lateral_zero_above_speed = 0.0f;
+    stair_profile->yaw_forward_speed_samples = {0.0};
+    stair_profile->yaw_rate_samples = {stair_max_yaw_rate};
+    stair_profile->clearance_scale = 0.25f;
+    stair_profile->validate();
+
+    initial_stair_mode_ = stair_mode;
+    default_profile_ = std::move(default_profile);
+    legacy_stair_profile_ = std::move(stair_profile);
+    active_profile_ = initial_stair_mode_ ? legacy_stair_profile_ : default_profile_;
   }
 
   bool isHolonomic() override {return true;}
 
-  void setStairMode(bool enabled) noexcept {stair_mode_.store(enabled, std::memory_order_relaxed);}
-  bool isStairMode() const noexcept {return stair_mode_.load(std::memory_order_relaxed);}
+  void setProfile(std::shared_ptr<const models::MotionProfile> profile)
+  {
+    if (!profile) {
+      throw std::invalid_argument("OmniEnvelopeMotionModel requires a non-null MotionProfile");
+    }
+    profile->validate();
+    std::lock_guard<std::mutex> lock(profile_mutex_);
+    active_profile_ = std::move(profile);
+  }
+
+  std::shared_ptr<const models::MotionProfile> getProfile() const
+  {
+    std::lock_guard<std::mutex> lock(profile_mutex_);
+    return active_profile_;
+  }
+
+  std::shared_ptr<const models::MotionProfile> getDefaultProfile() const
+  {
+    return default_profile_;
+  }
+
+  std::shared_ptr<const models::MotionProfile> getLegacyStairProfile() const
+  {
+    return legacy_stair_profile_;
+  }
+
+  bool initialStairMode() const noexcept {return initial_stair_mode_;}
+
+  // Backward-compatibility wrappers for standalone unit tests and legacy callers.
+  void setStairMode(bool enabled)
+  {
+    setProfile(enabled ? legacy_stair_profile_ : default_profile_);
+  }
+
+  bool isStairMode() const
+  {
+    const auto profile = getProfile();
+    return profile && profile->name == "stair";
+  }
 
   void applyConstraints(models::ControlSequence & control_sequence) override
   {
-    const bool stair_mode = isStairMode();
+    const auto profile = getProfile();
+    const auto & p = *profile;
     for (std::size_t i = 0; i < control_sequence.vx.size(); ++i) {
       float & vx = control_sequence.vx(i);
-      if (stair_mode) {
-        vx = clampMagnitude(vx, stair_max_forward_speed_);
-      }
-      control_sequence.vy(i) = clampMagnitude(
-        control_sequence.vy(i), lateralLimit(vx, stair_mode));
-      control_sequence.wz(i) = clampMagnitude(
-        control_sequence.wz(i), stair_mode ? stair_max_yaw_rate_ : yawLimit(vx));
+      vx = std::clamp(vx, p.constraints.vx_min, p.constraints.vx_max);
+      control_sequence.vy(i) = clampMagnitude(control_sequence.vy(i), lateralLimit(vx, p));
+      control_sequence.wz(i) = clampMagnitude(control_sequence.wz(i), yawLimit(vx, p));
     }
   }
 
@@ -98,21 +173,22 @@ public:
     models::Control target, models::Control previous, const models::ControlConstraints & limits,
     float dt) const
   {
+    const auto profile = getProfile();
     const auto forward = accelerationRange(previous.vx, dt * limits.ax_min, dt * limits.ax_max);
     const auto lateral = accelerationRange(previous.vy, dt * limits.ay_min, dt * limits.ay_max);
     const float yaw_delta = dt * limits.az_max;
-    return projectStep(target, previous.vx, forward, lateral,
-             {previous.wz - yaw_delta, previous.wz + yaw_delta}, isStairMode());
+    return projectStep(
+      target, previous.vx, forward, lateral,
+      {previous.wz - yaw_delta, previous.wz + yaw_delta}, *profile);
   }
 
   models::Control clampCommand(models::Control command) const
   {
-    const bool stairs = isStairMode();
-    if (stairs) {
-      command.vx = clampMagnitude(command.vx, stair_max_forward_speed_);
-    }
-    command.vy = clampMagnitude(command.vy, lateralLimit(command.vx, stairs));
-    command.wz = clampMagnitude(command.wz, stairs ? stair_max_yaw_rate_ : yawLimit(command.vx));
+    const auto profile = getProfile();
+    const auto & p = *profile;
+    command.vx = std::clamp(command.vx, p.constraints.vx_min, p.constraints.vx_max);
+    command.vy = clampMagnitude(command.vy, lateralLimit(command.vx, p));
+    command.wz = clampMagnitude(command.wz, yawLimit(command.vx, p));
     return command;
   }
 
@@ -123,7 +199,8 @@ public:
       return;
     }
 
-    const bool stair_mode = isStairMode();
+    const auto profile = getProfile();
+    const auto & p = *profile;
     const float max_delta_vx = model_dt_ * control_constraints_.ax_max;
     const float min_delta_vx = model_dt_ * control_constraints_.ax_min;
     const float max_delta_vy = model_dt_ * control_constraints_.ay_max;
@@ -141,7 +218,7 @@ public:
 
         const auto result = projectStep(
           {state.cvx(i, j), state.cvy(i, j), state.cwz(i, j)}, vx,
-          forward, lateral, yaw, stair_mode);
+          forward, lateral, yaw, p);
         vx = result.vx;
         vy = result.vy;
         wz = result.wz;
@@ -180,42 +257,46 @@ private:
     return std::clamp(value, -limit, limit);
   }
 
-  models::Control projectStep(
+  static models::Control projectStep(
     models::Control target, float previous_vx, VelocityRange forward, VelocityRange lateral,
-    VelocityRange yaw, bool stair_mode) const
+    VelocityRange yaw, const models::MotionProfile & p)
   {
-    float vx = forward.clamp(target.vx);
-    if (stair_mode) {
-      vx = clampMagnitude(vx, stair_max_forward_speed_);
-    }
-    const float target_lateral_limit = lateralLimit(vx, stair_mode);
-    const float target_yaw_limit = stair_mode ? stair_max_yaw_rate_ : yawLimit(vx);
+    float vx = std::clamp(forward.clamp(target.vx), p.constraints.vx_min, p.constraints.vx_max);
+    const float target_lateral_limit = lateralLimit(vx, p);
+    const float target_yaw_limit = yawLimit(vx, p);
     float lateral_limit = target_lateral_limit;
     float yaw_limit = target_yaw_limit;
 
-    if (!stair_mode &&
+    const bool speed_coupled =
+      p.lateral_zero_above_speed > 0.0f || p.yaw_rate_samples.size() > 1;
+    if (speed_coupled &&
       (std::abs(lateral.clamp(0.0f)) > lateral_limit || std::abs(yaw.clamp(0.0f)) > yaw_limit))
     {
       // Choose a reachable forward speed when the requested speed would tighten the envelope
       // faster than the lateral or yaw velocity can change.
-      auto feasible_forward = forward;
-      if (lateral.clamp(0.0f) != 0.0f &&
-        forward.min <= lateral_zero_above_speed_ && forward.max >= -lateral_zero_above_speed_)
-      {
-        feasible_forward.min = std::max(forward.min, -lateral_zero_above_speed_);
-        feasible_forward.max = std::min(forward.max, lateral_zero_above_speed_);
+      auto feasible_forward = VelocityRange{
+        std::max(forward.min, p.constraints.vx_min),
+        std::min(forward.max, p.constraints.vx_max)};
+      if (feasible_forward.min <= feasible_forward.max) {
+        if (p.lateral_zero_above_speed > 0.0f && lateral.clamp(0.0f) != 0.0f &&
+          feasible_forward.min <= p.lateral_zero_above_speed &&
+          feasible_forward.max >= -p.lateral_zero_above_speed)
+        {
+          feasible_forward.min = std::max(feasible_forward.min, -p.lateral_zero_above_speed);
+          feasible_forward.max = std::min(feasible_forward.max, p.lateral_zero_above_speed);
+        }
+        vx = feasible_forward.clamp(vx);
+        yaw_limit = yawLimit(vx, p);
+        if (std::abs(yaw.clamp(0.0f)) > yaw_limit) {
+          vx = findForwardSpeedForYaw(feasible_forward, previous_vx, std::abs(yaw.clamp(0.0f)), p);
+          yaw_limit = yawLimit(vx, p);
+        }
+        lateral_limit = lateralLimit(vx, p);
       }
-      vx = feasible_forward.clamp(vx);
-      yaw_limit = yawLimit(vx);
-      if (std::abs(yaw.clamp(0.0f)) > yaw_limit) {
-        vx = findForwardSpeedForYaw(feasible_forward, previous_vx, std::abs(yaw.clamp(0.0f)));
-        yaw_limit = yawLimit(vx);
-      }
-      lateral_limit = lateralLimit(vx, false);
     }
 
     // Move toward the requested speed's envelope while respecting the actual speed's envelope.
-    // If measured velocity or a mode change makes the bands disjoint, the hard envelope wins.
+    // If measured velocity or a profile change makes the bands disjoint, the hard envelope wins.
     const float vy = clampMagnitude(
       lateral.clamp(clampMagnitude(target.vy, target_lateral_limit)), lateral_limit);
     const float wz = clampMagnitude(
@@ -224,41 +305,46 @@ private:
     return {vx, vy, wz};
   }
 
-  float lateralLimit(float vx, bool stair_mode) const
+  static float lateralLimit(float vx, const models::MotionProfile & p)
   {
-    if (stair_mode) {
-      return stair_max_lateral_speed_;
+    if (p.lateral_zero_above_speed > 0.0f && std::abs(vx) > p.lateral_zero_above_speed) {
+      return 0.0f;
     }
-    return std::abs(vx) > lateral_zero_above_speed_ ? 0.0f : max_lateral_speed_;
+    return p.constraints.vy;
   }
 
-  float yawLimit(float vx) const
+  static float yawLimit(float vx, const models::MotionProfile & p)
   {
     const double speed = std::abs(vx);
-    const auto & speeds = yaw_forward_speed_samples_;
+    const auto & speeds = p.yaw_forward_speed_samples;
+    const auto & rates = p.yaw_rate_samples;
+    double limit = rates.back();
     if (speed <= speeds.front()) {
-      return yaw_rate_samples_.front();
-    }
-    for (std::size_t i = 1; i < speeds.size(); ++i) {
-      if (speed <= speeds[i]) {
-        const double fraction = (speed - speeds[i - 1]) / (speeds[i] - speeds[i - 1]);
-        return yaw_rate_samples_[i - 1] + fraction * (yaw_rate_samples_[i] -
-               yaw_rate_samples_[i - 1]);
+      limit = rates.front();
+    } else {
+      for (std::size_t i = 1; i < speeds.size(); ++i) {
+        if (speed <= speeds[i]) {
+          const double fraction = (speed - speeds[i - 1]) / (speeds[i] - speeds[i - 1]);
+          limit = rates[i - 1] + fraction * (rates[i] - rates[i - 1]);
+          break;
+        }
       }
     }
-    return yaw_rate_samples_.back();
+    const auto result = static_cast<float>(limit);
+    return p.constraints.wz > 0.0f ? std::min(result, p.constraints.wz) : result;
   }
 
-  float findForwardSpeedForYaw(VelocityRange forward, float previous, float required_yaw) const
+  static float findForwardSpeedForYaw(
+    VelocityRange forward, float previous, float required_yaw, const models::MotionProfile & p)
   {
     float best_speed = forward.clamp(previous);
-    float best_limit = yawLimit(best_speed);
+    float best_limit = yawLimit(best_speed, p);
     if (best_limit >= required_yaw) {
       return best_speed;
     }
 
     const auto consider = [&](float speed) {
-        const float limit = yawLimit(speed);
+        const float limit = yawLimit(speed, p);
         if (limit > best_limit) {
           best_speed = speed;
           best_limit = limit;
@@ -269,7 +355,7 @@ private:
     consider(forward.min);
     consider(forward.max);
     consider(forward.clamp(0.0f));
-    for (const double sample : yaw_forward_speed_samples_) {
+    for (const double sample : p.yaw_forward_speed_samples) {
       if (best_limit >= required_yaw) {
         break;
       }
@@ -284,14 +370,11 @@ private:
     return best_speed;
   }
 
-  float lateral_zero_above_speed_;
-  float max_lateral_speed_;
-  std::vector<double> yaw_forward_speed_samples_;
-  std::vector<double> yaw_rate_samples_;
-  std::atomic<bool> stair_mode_{false};
-  float stair_max_forward_speed_;
-  float stair_max_lateral_speed_;
-  float stair_max_yaw_rate_;
+  mutable std::mutex profile_mutex_;
+  std::shared_ptr<const models::MotionProfile> default_profile_;
+  std::shared_ptr<const models::MotionProfile> legacy_stair_profile_;
+  std::shared_ptr<const models::MotionProfile> active_profile_;
+  bool initial_stair_mode_{false};
 };
 
 }  // namespace gmppi_local_planner

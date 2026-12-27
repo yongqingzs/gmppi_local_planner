@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,43 @@ namespace gmppi_local_planner
 
 using namespace xt::placeholders;  // NOLINT
 using xt::evaluation_strategy::immediate;
+
+namespace
+{
+
+models::SamplingStd resolveSamplingStd(
+  const models::SamplingStd & raw, const models::ControlConstraints & limits, bool is_holonomic)
+{
+  models::SamplingStd resolved = raw;
+  if (resolved.vx < 0.0f) {
+    resolved.vx = 0.28f * std::max(limits.vx_max - limits.vx_min, 0.5f);
+  }
+  if (resolved.vy < 0.0f) {
+    resolved.vy = is_holonomic ? 0.5f * std::max(limits.vy, 0.0f) : 0.0f;
+  }
+  if (resolved.wz < 0.0f) {
+    resolved.wz = 0.7f * std::max(limits.wz, 0.5f);
+  }
+  return resolved;
+}
+
+template<typename T>
+bool declareOrGetProfileParam(
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+  const std::string & param_name, const T & default_value, T & out,
+  const std::map<std::string, rclcpp::ParameterValue> & overrides)
+{
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  if (node->has_parameter(param_name)) {
+    out = node->get_parameter(param_name).get_value<T>();
+  } else {
+    out = node->declare_parameter<T>(param_name, default_value, descriptor);
+  }
+  return overrides.count(param_name) > 0;
+}
+
+}  // namespace
 
 void Optimizer::initialize(
   rclcpp_lifecycle::LifecycleNode::WeakPtr parent, const std::string & name,
@@ -145,29 +183,181 @@ void Optimizer::getParams()
   s.constraints = s.base_constraints;
   setMotionModel(motion_model_name);
 
-  const auto update_sampling_std = [this]() {
-      auto & sampling_std = settings_.sampling_std;
-      const auto & limits = settings_.base_constraints;
-      sampling_std = configured_sampling_std_;
-      if (sampling_std.vx < 0.0f) {
-        sampling_std.vx = 0.28f * std::max(limits.vx_max - limits.vx_min, 0.5f);
+  buildMotionProfiles();
+
+  parameters_handler_->addPostCallback([this]() {
+      if (active_profile_name_ == default_profile_name_ && active_profile_) {
+        auto updated = std::make_shared<models::MotionProfile>(*active_profile_);
+        updated->constraints = settings_.base_constraints;
+        updated->sampling_std = resolveSamplingStd(
+          configured_sampling_std_, updated->constraints, isHolonomic());
+        settings_.sampling_std = updated->sampling_std;
+        profiles_[default_profile_name_] = updated;
+        active_profile_ = std::move(updated);
+      } else if (active_profile_) {
+        settings_.sampling_std = active_profile_->sampling_std;
       }
-      if (sampling_std.vy < 0.0f) {
-        sampling_std.vy = isHolonomic() ? 0.5f * std::max(limits.vy, 0.0f) : 0.0f;
-      }
-      if (sampling_std.wz < 0.0f) {
-        sampling_std.wz = 0.7f * std::max(limits.wz, 0.5f);
-      }
-    };
-  update_sampling_std();
-  parameters_handler_->addPostCallback([this, update_sampling_std]() {
-      update_sampling_std();
       reset();
     });
 
   double controller_frequency;
   getParentParam(controller_frequency, "controller_frequency", 0.0, ParameterType::Static);
   setOffset(controller_frequency);
+}
+
+void Optimizer::buildMotionProfiles()
+{
+  auto node = parent_.lock();
+  const auto overrides = node->get_node_parameters_interface()->get_parameter_overrides();
+  auto getParam = parameters_handler_->getParamGetter(name_);
+
+  getParam(default_profile_name_, "default_profile", std::string("normal"), ParameterType::Static);
+  if (default_profile_name_.empty()) {
+    throw std::invalid_argument("FollowPath.default_profile must be nonempty");
+  }
+
+  std::vector<std::string> profile_names;
+  getParam(
+    profile_names, "profile_names", std::vector<std::string>{}, ParameterType::Static);
+
+  const auto * envelope_model = dynamic_cast<const OmniEnvelopeMotionModel *>(motion_model_.get());
+  const bool holonomic = isHolonomic();
+
+  const auto loadProfileOverrides = [&](
+    const std::string & profile_name, models::MotionProfile & profile) {
+      const std::string prefix = name_ + ".profiles." + profile_name + ".";
+      auto getFloat = [&](const std::string & key, float & field) {
+          double value = static_cast<double>(field);
+          const bool overridden = declareOrGetProfileParam(
+            node, prefix + key, static_cast<double>(field), value, overrides);
+          if (!models::detail::isFiniteDouble(value) ||
+            std::abs(value) > std::numeric_limits<float>::max())
+          {
+            throw std::invalid_argument("invalid parameter " + prefix + key);
+          }
+          field = static_cast<float>(value);
+          return overridden;
+        };
+
+      getFloat("vx_max", profile.constraints.vx_max);
+      getFloat("vx_min", profile.constraints.vx_min);
+      getFloat("vy_max", profile.constraints.vy);
+      getFloat("wz_max", profile.constraints.wz);
+      getFloat("ax_max", profile.constraints.ax_max);
+      getFloat("ax_min", profile.constraints.ax_min);
+      getFloat("ay_max", profile.constraints.ay_max);
+      getFloat("ay_min", profile.constraints.ay_min);
+      getFloat("az_max", profile.constraints.az_max);
+      getFloat("min_effective_linear_speed", profile.effective_speed.linear);
+      getFloat("min_effective_angular_speed", profile.effective_speed.angular);
+      getFloat("lateral_zero_above_speed", profile.lateral_zero_above_speed);
+      declareOrGetProfileParam(
+        node, prefix + "yaw_forward_speed_samples",
+        profile.yaw_forward_speed_samples, profile.yaw_forward_speed_samples, overrides);
+      declareOrGetProfileParam(
+        node, prefix + "yaw_rate_samples",
+        profile.yaw_rate_samples, profile.yaw_rate_samples, overrides);
+      getFloat("clearance_scale", profile.clearance_scale);
+
+      models::SamplingStd raw_std = configured_sampling_std_;
+      const bool vx_std_set = getFloat("vx_std", raw_std.vx);
+      const bool vy_std_set = getFloat("vy_std", raw_std.vy);
+      const bool wz_std_set = getFloat("wz_std", raw_std.wz);
+      profile.sampling_std = resolveSamplingStd(raw_std, profile.constraints, holonomic);
+      if (!vy_std_set && profile.constraints.vy <= 0.0f) {
+        profile.sampling_std.vy = 0.0f;
+      }
+      (void)vx_std_set;
+      (void)wz_std_set;
+    };
+
+  models::MotionProfile default_profile;
+  default_profile.name = default_profile_name_;
+  default_profile.constraints = settings_.base_constraints;
+  default_profile.effective_speed = settings_.effective_speed;
+  default_profile.clearance_scale = 1.0f;
+  if (envelope_model) {
+    const auto & env = *envelope_model->getDefaultProfile();
+    default_profile.lateral_zero_above_speed = env.lateral_zero_above_speed;
+    default_profile.constraints.vy = std::min(default_profile.constraints.vy, env.constraints.vy);
+    default_profile.yaw_forward_speed_samples = env.yaw_forward_speed_samples;
+    default_profile.yaw_rate_samples = env.yaw_rate_samples;
+  } else {
+    default_profile.lateral_zero_above_speed = 0.0f;
+    default_profile.yaw_forward_speed_samples = {0.0};
+    default_profile.yaw_rate_samples = {static_cast<double>(default_profile.constraints.wz)};
+  }
+  default_profile.sampling_std = resolveSamplingStd(
+    configured_sampling_std_, default_profile.constraints, holonomic);
+  if (std::find(profile_names.begin(), profile_names.end(), default_profile_name_) !=
+    profile_names.end())
+  {
+    loadProfileOverrides(default_profile_name_, default_profile);
+  }
+  default_profile.validate();
+
+  profiles_.clear();
+  auto default_ptr = std::make_shared<const models::MotionProfile>(default_profile);
+  profiles_.emplace(default_profile_name_, default_ptr);
+
+  for (const auto & profile_name : profile_names) {
+    if (profile_name.empty()) {
+      throw std::invalid_argument("FollowPath.profile_names entries must be nonempty");
+    }
+    if (profile_name == default_profile_name_) {
+      continue;
+    }
+    models::MotionProfile profile = *default_ptr;
+    profile.name = profile_name;
+    loadProfileOverrides(profile_name, profile);
+    profile.validate();
+    profiles_[profile_name] = std::make_shared<const models::MotionProfile>(std::move(profile));
+  }
+
+  // Backward compatibility: synthesize legacy "stair" profile when not explicitly listed.
+  if (profiles_.count("stair") == 0) {
+    models::MotionProfile stair = *default_ptr;
+    stair.name = "stair";
+    if (envelope_model) {
+      const auto & legacy = *envelope_model->getLegacyStairProfile();
+      stair.constraints.vx_max = std::min(stair.constraints.vx_max, legacy.constraints.vx_max);
+      stair.constraints.vx_min = std::max(stair.constraints.vx_min, legacy.constraints.vx_min);
+      stair.constraints.vy = std::min(stair.constraints.vy, legacy.constraints.vy);
+      stair.constraints.wz = std::min(stair.constraints.wz, legacy.constraints.wz);
+      stair.lateral_zero_above_speed = 0.0f;
+      stair.yaw_forward_speed_samples = {0.0};
+      stair.yaw_rate_samples = {static_cast<double>(stair.constraints.wz)};
+    }
+    const std::string stair_clearance_param = name_ + ".Terrain25DCritic.stair_clearance_scale";
+    const double stair_clearance = node->has_parameter(stair_clearance_param) ?
+      node->get_parameter(stair_clearance_param).as_double() :
+      node->declare_parameter(stair_clearance_param, 0.25);
+    if (!models::detail::isFiniteDouble(stair_clearance) || stair_clearance <= 0.0 ||
+      stair_clearance > std::numeric_limits<float>::max())
+    {
+      throw std::invalid_argument("invalid parameter " + stair_clearance_param);
+    }
+    stair.clearance_scale = static_cast<float>(stair_clearance);
+    stair.sampling_std = resolveSamplingStd(
+      configured_sampling_std_, stair.constraints, holonomic);
+    if (stair.constraints.vy <= 0.0f) {
+      stair.sampling_std.vy = 0.0f;
+    }
+    stair.validate();
+    profiles_.emplace("stair", std::make_shared<const models::MotionProfile>(std::move(stair)));
+  }
+
+  speed_limit_ = nav2_costmap_2d::NO_SPEED_LIMIT;
+  speed_limit_percentage_ = false;
+  const std::string initial_profile =
+    (envelope_model && envelope_model->initialStairMode()) ? "stair" : default_profile_name_;
+  active_profile_name_ = initial_profile;
+  active_profile_ = profiles_.at(initial_profile);
+  settings_.base_constraints = active_profile_->constraints;
+  settings_.constraints = active_profile_->constraints;
+  settings_.effective_speed = active_profile_->effective_speed;
+  settings_.sampling_std = active_profile_->sampling_std;
+  syncMotionModelProfile();
 }
 
 void Optimizer::setOffset(double controller_frequency)
@@ -207,7 +397,10 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
   }
 
   if (reset_dynamic_speed_limits) {
+    speed_limit_ = nav2_costmap_2d::NO_SPEED_LIMIT;
+    speed_limit_percentage_ = false;
     settings_.constraints = settings_.base_constraints;
+    syncMotionModelProfile();
   }
 
   costs_ = xt::zeros<float>({settings_.batch_size});
@@ -222,6 +415,38 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
 std::shared_ptr<const OmniEnvelopeMotionModel> Optimizer::getOmniEnvelopeModel() const
 {
   return std::dynamic_pointer_cast<const OmniEnvelopeMotionModel>(motion_model_);
+}
+
+std::vector<std::string> Optimizer::getAvailableMotionProfiles() const
+{
+  std::vector<std::string> names;
+  names.reserve(profiles_.size());
+  for (const auto & [name, profile] : profiles_) {
+    (void)profile;
+    names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+bool Optimizer::setMotionProfile(const std::string & profile_name)
+{
+  const auto it = profiles_.find(profile_name);
+  if (it == profiles_.end()) {
+    RCLCPP_WARN(logger_, "Unknown motion profile '%s'", profile_name.c_str());
+    return false;
+  }
+  active_profile_name_ = it->first;
+  active_profile_ = it->second;
+  settings_.base_constraints = active_profile_->constraints;
+  settings_.effective_speed = active_profile_->effective_speed;
+  settings_.sampling_std = active_profile_->sampling_std;
+  applyActiveSpeedLimit(true);
+  noise_generator_.updateSamplingStd(settings_.sampling_std);
+  if (control_sequence_.vx.size() > 0) {
+    applyControlSequenceConstraints();
+  }
+  return true;
 }
 
 bool Optimizer::isHolonomic() const
@@ -320,6 +545,7 @@ void Optimizer::prepare(
   critics_data_.fail_flag = false;
   critics_data_.goal_checker = goal_checker;
   critics_data_.motion_model = motion_model_;
+  critics_data_.motion_profile = active_profile_;
   critics_data_.furthest_reached_path_point.reset();
   critics_data_.path_pts_valid.reset();
 }
@@ -954,11 +1180,8 @@ void Optimizer::setMotionModel(const std::string & model)
     auto envelope_model = std::make_shared<OmniEnvelopeMotionModel>(parameters_handler_, name_);
     parameters_handler_->addDynamicParamCallback(
       name_ + ".OmniEnvelope.stair_mode_enabled",
-      [weak_model = std::weak_ptr<OmniEnvelopeMotionModel>(envelope_model)](
-        const rclcpp::Parameter & parameter) {
-        if (auto active_model = weak_model.lock()) {
-          active_model->setStairMode(parameter.as_bool());
-        }
+      [this](const rclcpp::Parameter & parameter) {
+        setMotionProfile(parameter.as_bool() ? "stair" : default_profile_name_);
       });
     motion_model_ = std::move(envelope_model);
   } else {
@@ -970,32 +1193,56 @@ void Optimizer::setMotionModel(const std::string & model)
   motion_model_->initialize(settings_.constraints, settings_.model_dt);
 }
 
-void Optimizer::setSpeedLimit(double speed_limit, bool percentage)
+void Optimizer::syncMotionModelProfile()
+{
+  if (!active_profile_) {
+    return;
+  }
+  if (auto * envelope_model = dynamic_cast<OmniEnvelopeMotionModel *>(motion_model_.get())) {
+    if (speed_limit_ == nav2_costmap_2d::NO_SPEED_LIMIT) {
+      envelope_model->setProfile(active_profile_);
+    } else {
+      auto effective = std::make_shared<models::MotionProfile>(*active_profile_);
+      effective->constraints = settings_.constraints;
+      envelope_model->setProfile(std::move(effective));
+    }
+  }
+}
+
+void Optimizer::applyActiveSpeedLimit(bool cap_to_profile)
 {
   auto & s = settings_;
-  if (speed_limit == nav2_costmap_2d::NO_SPEED_LIMIT) {
+  if (speed_limit_ == nav2_costmap_2d::NO_SPEED_LIMIT) {
     s.constraints.vx_max = s.base_constraints.vx_max;
     s.constraints.vx_min = s.base_constraints.vx_min;
     s.constraints.vy = s.base_constraints.vy;
     s.constraints.wz = s.base_constraints.wz;
+  } else if (speed_limit_percentage_) {
+    // Speed limit is expressed in % from maximum speed of robot
+    const double ratio = speed_limit_ / 100.0;
+    s.constraints.vx_max = s.base_constraints.vx_max * ratio;
+    s.constraints.vx_min = s.base_constraints.vx_min * ratio;
+    s.constraints.vy = s.base_constraints.vy * ratio;
+    s.constraints.wz = s.base_constraints.wz * ratio;
   } else {
-    if (percentage) {
-      // Speed limit is expressed in % from maximum speed of robot
-      double ratio = speed_limit / 100.0;
-      s.constraints.vx_max = s.base_constraints.vx_max * ratio;
-      s.constraints.vx_min = s.base_constraints.vx_min * ratio;
-      s.constraints.vy = s.base_constraints.vy * ratio;
-      s.constraints.wz = s.base_constraints.wz * ratio;
-    } else {
-      // Speed limit is expressed in absolute value
-      double ratio = speed_limit / s.base_constraints.vx_max;
-      s.constraints.vx_max = s.base_constraints.vx_max * ratio;
-      s.constraints.vx_min = s.base_constraints.vx_min * ratio;
-      s.constraints.vy = s.base_constraints.vy * ratio;
-      s.constraints.wz = s.base_constraints.wz * ratio;
-    }
+    // Speed limit is expressed in absolute value
+    const double base_vx = static_cast<double>(s.base_constraints.vx_max);
+    const double effective = cap_to_profile ? std::min(speed_limit_, base_vx) : speed_limit_;
+    const double ratio = base_vx > 0.0 ? effective / base_vx : 0.0;
+    s.constraints.vx_max = s.base_constraints.vx_max * ratio;
+    s.constraints.vx_min = s.base_constraints.vx_min * ratio;
+    s.constraints.vy = s.base_constraints.vy * ratio;
+    s.constraints.wz = s.base_constraints.wz * ratio;
   }
   motion_model_->initialize(settings_.constraints, settings_.model_dt);
+  syncMotionModelProfile();
+}
+
+void Optimizer::setSpeedLimit(double speed_limit, bool percentage)
+{
+  speed_limit_ = speed_limit;
+  speed_limit_percentage_ = percentage;
+  applyActiveSpeedLimit(false);
 }
 
 models::Trajectories & Optimizer::getGeneratedTrajectories()

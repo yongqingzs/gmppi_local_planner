@@ -86,6 +86,12 @@ public:
    */
   void reset(gmppi_local_planner::models::OptimizerSettings & settings, bool is_holonomic);
 
+  /**
+   * @brief Update sampling standard deviations dynamically for motion profile switches
+   * @param sampling_std Resolved sampling standard deviations
+   */
+  void updateSamplingStd(const models::SamplingStd & sampling_std);
+
 protected:
   /**
    * @brief Thread to execute noise generation process

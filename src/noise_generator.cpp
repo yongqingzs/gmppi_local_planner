@@ -89,6 +89,30 @@ void NoiseGenerator::reset(models::OptimizerSettings & settings, bool is_holonom
   }
 }
 
+void NoiseGenerator::updateSamplingStd(const models::SamplingStd & sampling_std)
+{
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> guard(noise_lock_);
+    settings_.sampling_std = sampling_std;
+    if (is_holonomic_ && sampling_std.vy <= 0.0f &&
+      noises_vy_.shape(0) == settings_.batch_size &&
+      noises_vy_.shape(1) == settings_.time_steps)
+    {
+      xt::noalias(noises_vy_) = xt::zeros<float>({settings_.batch_size, settings_.time_steps});
+    }
+    if (!regenerate_noises_) {
+      generateNoisedControls();
+    } else if (active_) {
+      ready_ = true;
+      notify = true;
+    }
+  }
+  if (notify) {
+    noise_cond_.notify_all();
+  }
+}
+
 void NoiseGenerator::noiseThread()
 {
   std::unique_lock<std::mutex> guard(noise_lock_);

@@ -133,6 +133,7 @@ AdapterNode::AdapterNode()
   stop_abort_timeout_ = positive("obstacle_stop_abort_timeout", 10.0);
   snapshots_ = declare_parameter("obstacle_snapshot_enabled", false);
   stair_gaits_ = declare_parameter("stair_gaits", std::vector<int64_t>{6, 7, 8, 36});
+  default_profile_ = declare_parameter<std::string>("default_profile", "normal");
   final_approach_distance_ = positive("final_approach_distance", 1.2);
   declare_parameter("FollowPath.motion_model", "OmniEnvelope");
   positive("FollowPath.vx_max", 2.2);
@@ -209,6 +210,7 @@ AdapterNode::CallbackReturn AdapterNode::on_configure(const rclcpp_lifecycle::St
   }
   controller_configured_ = true;
   controller_.configure(shared_from_this(), "FollowPath", tf_, costmap_);
+  buildGaitProfileMap();
   if (!path_output_ && controller_.getEffectiveSpeedLimits().enabled()) {
     RCLCPP_INFO(
       get_logger(),
@@ -286,6 +288,8 @@ void AdapterNode::createInterfaces()
     "/local_planner/obstacle_event", 10);
   obstacle_state_ = create_publisher<std_msgs::msg::String>("/navigation/obstacle_policy_state",
       latched);
+  motion_profile_state_ = create_publisher<std_msgs::msg::String>(
+    "/navigation/motion_profile_state", latched);
   footprint_ = create_publisher<geometry_msgs::msg::PolygonStamped>("/footprint",
       rclcpp::SensorDataQoS());
 
@@ -348,6 +352,11 @@ void AdapterNode::createInterfaces()
       [this](const AtomicParameters::Request::SharedPtr request,
       AtomicParameters::Response::SharedPtr response) {
         modeCommand(*request, *response, false);
+    });
+  motion_profile_command_ = create_service<AtomicParameters>("/navigation/set_motion_profile",
+      [this](const AtomicParameters::Request::SharedPtr request,
+      AtomicParameters::Response::SharedPtr response) {
+        motionProfileCommand(*request, *response);
     });
   if (!path_output_) {
     follower_configure_ = create_service<Configure>("/path_follower/configure",

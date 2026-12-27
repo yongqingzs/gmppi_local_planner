@@ -1113,3 +1113,121 @@ TEST(OptimizerTests, Omni_openLoopMppiTest)
   EXPECT_LE(wz_delta, model_dt * optimizer_tester.getControlConstraints().az_max);
   EXPECT_LE(vy_delta, model_dt * optimizer_tester.getControlConstraints().ay_max);
 }
+
+TEST(OptimizerTests, MotionProfileSwitchingReprojectsAndPreservesSpeedLimit)
+{
+  struct ProfileTester : public Optimizer
+  {
+    const auto & samplingStd() const {return settings_.sampling_std;}
+    const auto & stateRef() const {return state_;}
+    const auto & criticProfile() const {return critics_data_.motion_profile;}
+    auto & sequenceRef() {return control_sequence_;}
+    void runGenerateNoised() {generateNoisedTrajectories();}
+    void runPrepare(
+      const geometry_msgs::msg::PoseStamped & pose,
+      const geometry_msgs::msg::Twist & speed,
+      const nav_msgs::msg::Path & plan,
+      const geometry_msgs::msg::Pose & goal)
+    {
+      prepare(pose, speed, plan, goal, nullptr);
+    }
+  };
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("profile_switch_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.critics", std::vector<std::string>{});
+  node->declare_parameter("mppic.batch_size", 64);
+  node->declare_parameter("mppic.time_steps", 10);
+  node->declare_parameter("mppic.vx_max", 2.0);
+  node->declare_parameter("mppic.vx_min", -0.5);
+  node->declare_parameter("mppic.vy_max", 0.5);
+  node->declare_parameter("mppic.wz_max", 1.5);
+  node->declare_parameter("mppic.vx_std", 0.4);
+  node->declare_parameter("mppic.vy_std", 0.2);
+  node->declare_parameter("mppic.wz_std", 0.5);
+  node->declare_parameter("mppic.profile_names", std::vector<std::string>{"rough"});
+  node->declare_parameter("mppic.profiles.rough.vx_max", 0.8);
+  node->declare_parameter("mppic.profiles.rough.vx_min", -0.2);
+  node->declare_parameter("mppic.profiles.rough.vy_max", 0.0);
+  node->declare_parameter("mppic.profiles.rough.wz_max", 0.9);
+  node->declare_parameter("mppic.profiles.rough.min_effective_linear_speed", 0.12);
+  node->declare_parameter("mppic.profiles.rough.vx_std", -1.0);
+  node->declare_parameter("mppic.profiles.rough.clearance_scale", 1.5);
+  node->declare_parameter("mppic.OmniEnvelope.stair_max_forward_speed", 1.0);
+  node->declare_parameter("mppic.OmniEnvelope.stair_max_lateral_speed", 0.0);
+  node->declare_parameter("mppic.OmniEnvelope.stair_max_yaw_rate", 1.0);
+  node->declare_parameter("mppic.Terrain25DCritic.stair_clearance_scale", 0.3);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "profile_switch_costmap", "", "profile_switch_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  ProfileTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  const auto names = optimizer.getAvailableMotionProfiles();
+  EXPECT_NE(std::find(names.begin(), names.end(), "normal"), names.end());
+  EXPECT_NE(std::find(names.begin(), names.end(), "rough"), names.end());
+  EXPECT_NE(std::find(names.begin(), names.end(), "stair"), names.end());
+  EXPECT_EQ(optimizer.getActiveMotionProfileName(), "normal");
+
+  // Unknown profile is rejected cleanly without changing state.
+  EXPECT_FALSE(optimizer.setMotionProfile("does_not_exist"));
+  EXPECT_EQ(optimizer.getActiveMotionProfileName(), "normal");
+
+  // Warm-start re-projection on profile switch.
+  optimizer.sequenceRef().vx.fill(1.8f);
+  optimizer.sequenceRef().vy.fill(0.4f);
+  optimizer.sequenceRef().wz.fill(1.2f);
+  ASSERT_TRUE(optimizer.setMotionProfile("rough"));
+  EXPECT_EQ(optimizer.getActiveMotionProfileName(), "rough");
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().vx_max, 0.8f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().vx_min, -0.2f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().vy, 0.0f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().wz, 0.9f);
+  EXPECT_FLOAT_EQ(optimizer.getEffectiveSpeedLimits().linear, 0.12f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveMotionProfile()->clearance_scale, 1.5f);
+  EXPECT_NEAR(optimizer.samplingStd().vx, 0.28f * (0.8f - (-0.2f)), 1e-5f);
+  EXPECT_FLOAT_EQ(optimizer.samplingStd().vy, 0.0f);
+  EXPECT_LE(optimizer.sequenceRef().vx(0), 0.8f);
+  EXPECT_FLOAT_EQ(optimizer.sequenceRef().vy(0), 0.0f);
+  EXPECT_LE(optimizer.sequenceRef().wz(0), 0.9f);
+
+  // Zero vy_std generates zero lateral noise immediately.
+  optimizer.runGenerateNoised();
+  EXPECT_FLOAT_EQ(xt::amax(xt::abs(optimizer.stateRef().cvy))(), 0.0f);
+
+  // Legacy synthesized stair profile uses stair_clearance_scale and caps lateral speed.
+  ASSERT_TRUE(optimizer.setMotionProfile("stair"));
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().vx_max, 1.0f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().vy, 0.0f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveConstraints().wz, 1.0f);
+  EXPECT_FLOAT_EQ(optimizer.getActiveMotionProfile()->clearance_scale, 0.3f);
+
+  // prepare() passes active motion profile to CriticData.
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  optimizer.runPrepare(pose, geometry_msgs::msg::Twist{}, nav_msgs::msg::Path{}, pose.pose);
+  ASSERT_NE(optimizer.criticProfile(), nullptr);
+  EXPECT_EQ(optimizer.criticProfile()->name, "stair");
+
+  // Active speed limit persists across profile switches and caps cleanly.
+  ASSERT_TRUE(optimizer.setMotionProfile("normal"));
+  optimizer.setSpeedLimit(0.3, false);
+  EXPECT_NEAR(optimizer.getActiveConstraints().vx_max, 0.3f, 1e-5f);
+  ASSERT_TRUE(optimizer.setMotionProfile("rough"));
+  EXPECT_NEAR(optimizer.getActiveConstraints().vx_max, 0.3f, 1e-5f);
+
+  optimizer.setSpeedLimit(50.0, true);
+  EXPECT_NEAR(optimizer.getActiveConstraints().vx_max, 0.4f, 1e-5f);
+  ASSERT_TRUE(optimizer.setMotionProfile("stair"));
+  EXPECT_NEAR(optimizer.getActiveConstraints().vx_max, 0.5f, 1e-5f);
+
+  optimizer.setSpeedLimit(0.9, false);
+  ASSERT_TRUE(optimizer.setMotionProfile("rough"));
+  EXPECT_NEAR(optimizer.getActiveConstraints().vx_max, 0.8f, 1e-5f);
+}

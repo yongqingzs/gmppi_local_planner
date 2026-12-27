@@ -30,6 +30,7 @@
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav2_core/goal_checker.hpp"
+#include "gmppi_local_planner/models/motion_profile.hpp"
 #include "gmppi_local_planner/models/state.hpp"
 #include "gmppi_local_planner/models/trajectories.hpp"
 #include "gmppi_local_planner/models/path.hpp"
@@ -63,6 +64,7 @@ struct CriticData
   // Advanced once per control request, including requests in which a critic is skipped.
   size_t solve_sequence{0};
   std::optional<double> measured_planar_speed{std::nullopt};
+  std::shared_ptr<const models::MotionProfile> motion_profile{};
 };
 
 }  // namespace gmppi_local_planner

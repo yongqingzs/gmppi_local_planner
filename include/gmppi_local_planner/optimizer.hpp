@@ -16,8 +16,10 @@
 #define GMPPI_LOCAL_PLANNER__OPTIMIZER_HPP_
 
 #include <array>
-#include <string>
 #include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 // xtensor creates warnings that needs to be ignored as we are building with -Werror
 #pragma GCC diagnostic push
@@ -40,6 +42,7 @@
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "nav_msgs/msg/path.hpp"
 
+#include "gmppi_local_planner/models/motion_profile.hpp"
 #include "gmppi_local_planner/models/optimizer_settings.hpp"
 #include "gmppi_local_planner/motion_models.hpp"
 #include "gmppi_local_planner/critic_manager.hpp"
@@ -153,6 +156,15 @@ public:
   models::ControlConstraints getActiveConstraints() const {return settings_.constraints;}
   std::shared_ptr<const OmniEnvelopeMotionModel> getOmniEnvelopeModel() const;
 
+  bool setMotionProfile(const std::string & profile_name);
+  std::string getActiveMotionProfileName() const {return active_profile_name_;}
+  std::string getDefaultMotionProfileName() const {return default_profile_name_;}
+  std::shared_ptr<const models::MotionProfile> getActiveMotionProfile() const
+  {
+    return active_profile_;
+  }
+  std::vector<std::string> getAvailableMotionProfiles() const;
+
 
   /**
    * @brief Set the maximum speed based on the speed limits callback
@@ -190,6 +202,10 @@ protected:
    * @brief Obtain the main controller's parameters
    */
   void getParams();
+
+  void buildMotionProfiles();
+  void applyActiveSpeedLimit(bool cap_to_profile);
+  void syncMotionModelProfile();
 
   /**
    * @brief Set the motion model of the vehicle platform
@@ -300,6 +316,12 @@ protected:
 
   models::OptimizerSettings settings_;
   models::SamplingStd configured_sampling_std_{};
+  std::string default_profile_name_{"normal"};
+  std::string active_profile_name_{"normal"};
+  std::unordered_map<std::string, std::shared_ptr<const models::MotionProfile>> profiles_;
+  std::shared_ptr<const models::MotionProfile> active_profile_;
+  double speed_limit_{0.0};
+  bool speed_limit_percentage_{false};
   size_t fallback_count_{0};
 
   models::State state_;

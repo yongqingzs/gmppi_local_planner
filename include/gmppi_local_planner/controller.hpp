@@ -15,8 +15,9 @@
 #ifndef GMPPI_LOCAL_PLANNER__CONTROLLER_HPP_
 #define GMPPI_LOCAL_PLANNER__CONTROLLER_HPP_
 
-#include <string>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "gmppi_local_planner/tools/path_handler.hpp"
 #include "gmppi_local_planner/optimizer.hpp"
@@ -123,6 +124,24 @@ public:
   std::shared_ptr<const OmniEnvelopeMotionModel> getOmniEnvelopeModel() const
   {
     return optimizer_.getOmniEnvelopeModel();
+  }
+
+  bool setMotionProfile(const std::string & profile_name);
+  std::string getActiveMotionProfileName() const
+  {
+    return optimizer_.getActiveMotionProfileName();
+  }
+  std::string getDefaultMotionProfileName() const
+  {
+    return optimizer_.getDefaultMotionProfileName();
+  }
+  std::shared_ptr<const models::MotionProfile> getActiveMotionProfile() const
+  {
+    return optimizer_.getActiveMotionProfile();
+  }
+  std::vector<std::string> getAvailableMotionProfiles() const
+  {
+    return optimizer_.getAvailableMotionProfiles();
   }
 
 protected:

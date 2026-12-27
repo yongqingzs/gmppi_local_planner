@@ -19,7 +19,6 @@
 #include <vector>
 
 #include "gmppi_local_planner/critics/terrain_25d_critic.hpp"
-#include "gmppi_local_planner/omni_envelope_motion_model.hpp"
 #include "gmppi_local_planner/tools/utils.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "tf2/utils.hpp"
@@ -137,7 +136,6 @@ void Terrain25DCritic::initialize()
   getParam(terrain_cost_weight_, "terrain_cost_weight", 4.0f);
   getParam(clearance_margin_, "clearance_margin", 0.45f);
   getParam(clearance_weight_, "clearance_weight", 6.0f);
-  getParam(stair_clearance_scale_, "stair_clearance_scale", 0.25f);
   getParam(consider_footprint_, "consider_footprint", true);
   getParam(trajectory_point_step_, "trajectory_point_step", 2);
   getParam(power_, "cost_power", 1);
@@ -378,14 +376,14 @@ void Terrain25DCritic::score(CriticData & data)
 
   const auto & costmap = *costmap_ros_->getCostmap();
   const auto & footprint = costmap_ros_->getRobotFootprint();
-  const auto * envelope_model =
-    dynamic_cast<const OmniEnvelopeMotionModel *>(data.motion_model.get());
+  const float profile_clearance_scale =
+    data.motion_profile ? data.motion_profile->clearance_scale : 1.0f;
   const float v = std::max(0.0f, static_cast<float>(data.state.speed.linear.x));
   const float base_margin = std::max(0.0f, clearance_margin_);
   const float max_margin = base_margin + 0.28f;
-  const float margin = envelope_model && envelope_model->isStairMode() ?
-    base_margin * stair_clearance_scale_ :
-    std::clamp(base_margin + 0.18f * v, base_margin, max_margin);
+  const float margin = profile_clearance_scale < 1.0f ?
+    base_margin * profile_clearance_scale :
+    std::clamp(base_margin + 0.18f * v, base_margin, max_margin) * profile_clearance_scale;
   const bool score_clearance = margin > 0.0f && clearance_weight_ > 0.0f &&
     !utils::withinPositionGoalTolerance(
     near_goal_distance_, data.state.pose.pose, data.goal, max_vertical_distance_);

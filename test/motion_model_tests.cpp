@@ -270,6 +270,55 @@ TEST_F(OmniEnvelopeTest, OptimizerLoadsOmniEnvelopeAndUpdatesStairMode)
   EXPECT_TRUE(node_->set_parameter(
     rclcpp::Parameter("mppic.OmniEnvelope.stair_mode_enabled", true)).successful);
   EXPECT_TRUE(model->isStairMode());
+  EXPECT_EQ(optimizer.getActiveMotionProfileName(), "stair");
+}
+
+TEST_F(OmniEnvelopeTest, SwitchesBetweenNamedMotionProfilesAndValidates)
+{
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
+  auto rough = std::make_shared<models::MotionProfile>();
+  rough->name = "rough";
+  rough->constraints = {0.8f, -0.2f, 0.3f, 0.9f, 1.0f, -1.0f, 1.0f, -1.0f, 1.5f};
+  rough->lateral_zero_above_speed = 0.0f;
+  rough->yaw_forward_speed_samples = {0.0, 0.4, 0.8};
+  rough->yaw_rate_samples = {0.9, 0.6, 0.3};
+  rough->clearance_scale = 1.5f;
+  EXPECT_NO_THROW(rough->validate());
+  EXPECT_NEAR(rough->maxPlanarSpeed(), std::hypot(0.8, 0.3), 1e-6);
+
+  model.setProfile(rough);
+  EXPECT_EQ(model.getProfile()->name, "rough");
+  EXPECT_FALSE(model.isStairMode());
+
+  models::ControlSequence controls;
+  controls.reset(3);
+  controls.vx = {1.5f, -0.5f, 0.6f};
+  controls.vy = {0.5f, -0.5f, 0.5f};
+  controls.wz = {1.5f, -1.5f, 1.5f};
+  model.applyConstraints(controls);
+
+  EXPECT_FLOAT_EQ(controls.vx(0), 0.8f);
+  EXPECT_FLOAT_EQ(controls.vx(1), -0.2f);
+  EXPECT_FLOAT_EQ(controls.vx(2), 0.6f);
+  EXPECT_FLOAT_EQ(controls.vy(0), 0.3f);
+  EXPECT_FLOAT_EQ(controls.vy(1), -0.3f);
+  EXPECT_FLOAT_EQ(controls.vy(2), 0.3f);
+  EXPECT_FLOAT_EQ(controls.wz(0), 0.3f);
+  EXPECT_FLOAT_EQ(controls.wz(1), -0.75f);
+  EXPECT_FLOAT_EQ(controls.wz(2), 0.45f);
+
+  EXPECT_THROW(model.setProfile(nullptr), std::invalid_argument);
+  auto bad = std::make_shared<models::MotionProfile>(*rough);
+  bad->clearance_scale = 0.0f;
+  EXPECT_THROW(model.setProfile(bad), std::invalid_argument);
+  bad = std::make_shared<models::MotionProfile>(*rough);
+  bad->constraints.vx_min = 1.0f;
+  bad->constraints.vx_max = 0.5f;
+  EXPECT_THROW(bad->validate(), std::invalid_argument);
+  bad = std::make_shared<models::MotionProfile>(*rough);
+  bad->yaw_forward_speed_samples = {0.5, 0.5};
+  bad->yaw_rate_samples = {1.0, 0.5};
+  EXPECT_THROW(bad->validate(), std::invalid_argument);
 }
 
 TEST(MotionModelTests, DiffDriveTest)

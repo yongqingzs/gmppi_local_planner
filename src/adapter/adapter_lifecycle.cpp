@@ -66,6 +66,7 @@ AdapterNode::CallbackReturn AdapterNode::on_activate(const rclcpp_lifecycle::Sta
   publishState();
   publishPolicy("");
   applySpeedLimit("");
+  publishMotionProfileState();
   if (gait_) {
     observeGait(*gait_);
   }
@@ -246,6 +247,28 @@ void AdapterNode::modeCommand(
   }
 }
 
+void AdapterNode::motionProfileCommand(
+  const AtomicParameters::Request & request, AtomicParameters::Response & response)
+{
+  try {
+    if (!active_) {
+      throw std::invalid_argument("adapter is inactive");
+    }
+    const auto parameters = unpack(request.parameters);
+    const auto id = parameters.at("command_id").as_string();
+    const auto profile = parameters.at("profile").as_string();
+    if (parameters.size() != 2 || id.empty() || profile.empty()) {
+      throw std::invalid_argument("require nonempty profile and command_id");
+    }
+    if (!selectMotionProfile(profile, "command", id)) {
+      throw std::invalid_argument("unknown motion profile: " + profile);
+    }
+    response.result.successful = true;
+  } catch (const std::exception & error) {
+    response.result.reason = error.what();
+  }
+}
+
 void AdapterNode::handoff(
   rclcpp::Service<Task>::SharedPtr service, std::shared_ptr<rmw_request_id_t> header,
   const Task::Request & request, bool finish)
@@ -344,6 +367,17 @@ void AdapterNode::publishPolicy(const std::string & id)
 {
   obstacle_state_->publish(std_msgs::msg::String().set__data(
     Json{{"schema_version", 1}, {"command_id", id}, {"policy", policy_}}.dump()));
+}
+
+void AdapterNode::publishMotionProfileState()
+{
+  if (!motion_profile_state_) {
+    return;
+  }
+  motion_profile_state_->publish(std_msgs::msg::String().set__data(
+    Json{{"schema_version", 1}, {"command_id", profile_command_id_},
+        {"profile", controller_.getActiveMotionProfileName()},
+        {"source", profile_source_}}.dump()));
 }
 
 }  // namespace gmppi_local_planner::adapter

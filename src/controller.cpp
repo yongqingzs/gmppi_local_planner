@@ -126,6 +126,12 @@ void MPPIController::setSpeedLimit(const double & speed_limit, const bool & perc
   optimizer_.setSpeedLimit(speed_limit, percentage);
 }
 
+bool MPPIController::setMotionProfile(const std::string & profile_name)
+{
+  std::lock_guard<std::mutex> param_lock(*parameters_handler_->getLock());
+  return optimizer_.setMotionProfile(profile_name);
+}
+
 }  // namespace gmppi_local_planner
 
 #include "pluginlib/class_list_macros.hpp"

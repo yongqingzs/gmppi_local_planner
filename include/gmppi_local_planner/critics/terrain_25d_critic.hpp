@@ -92,7 +92,6 @@ private:
   float terrain_cost_weight_;
   float clearance_margin_;
   float clearance_weight_;
-  float stair_clearance_scale_;
   float near_goal_distance_;
   float lazy_exact_fallback_ratio_;
   float soft_footprint_padding_;

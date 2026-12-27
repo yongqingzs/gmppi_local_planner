@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "adapter_state.hpp"
@@ -117,6 +118,8 @@ private:
   void configureSegment(const Configure::Request & req, Configure::Response & res, bool follower);
   void modeCommand(
     const AtomicParameters::Request & request, AtomicParameters::Response & response, bool speed);
+  void motionProfileCommand(
+    const AtomicParameters::Request & request, AtomicParameters::Response & response);
   void handoff(
     rclcpp::Service<Task>::SharedPtr service, std::shared_ptr<rmw_request_id_t> header,
     const Task::Request & request, bool finish);
@@ -125,6 +128,7 @@ private:
   void publishState();
   void publishGoal(const Pose & goal, bool final_approach);
   void publishPolicy(const std::string & id);
+  void publishMotionProfileState();
   static ParameterMap unpack(const std::vector<rcl_interfaces::msg::Parameter> & values);
 
   double speedCap();
@@ -150,6 +154,9 @@ private:
   static bool validPose(const geometry_msgs::msg::Pose & pose);
   static bool validTwist(const Twist & twist);
 
+  void buildGaitProfileMap();
+  bool selectMotionProfile(
+    const std::string & name, const std::string & source, const std::string & command_id);
   void observeGait(int gait);
 
   struct RouteObservation
@@ -210,8 +217,10 @@ private:
   PathPostProcessor path_post_processor_;
   bool force_replan_tick_{true};
   bool active_{false}, owns_motion_{true}, normal_completion_{true}, suspended_{true};
-  bool guard_stop_{false}, stairs_{false};
+  bool guard_stop_{false};
   std::vector<int64_t> stair_gaits_;
+  std::string default_profile_{"normal"}, profile_source_{"default"}, profile_command_id_;
+  std::unordered_map<int64_t, std::string> gait_to_profile_;
   std::optional<int> gait_;
   Clock::time_point guard_received_{};
 
@@ -246,7 +255,8 @@ private:
   Publisher<Header> turn_preview_;
   rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr clear_preview_;
   Publisher<std_msgs::msg::UInt8> nav_state_;
-  Publisher<std_msgs::msg::String> goal_state_, obstacle_state_, speed_state_;
+  Publisher<std_msgs::msg::String> goal_state_, obstacle_state_, speed_state_,
+    motion_profile_state_;
   Publisher<Status> motion_block_, replan_;
   Publisher<Cloud> blockage_;
   Publisher<diagnostic_msgs::msg::DiagnosticArray> obstacle_event_;
@@ -254,7 +264,8 @@ private:
   rclcpp::Service<Configure>::SharedPtr planner_configure_, follower_configure_;
   rclcpp::Service<Task>::SharedPtr quiesce_, finish_;
   rclcpp::Service<Parameters>::SharedPtr event_configure_;
-  rclcpp::Service<AtomicParameters>::SharedPtr obstacle_command_, speed_command_;
+  rclcpp::Service<AtomicParameters>::SharedPtr obstacle_command_, speed_command_,
+    motion_profile_command_;
   rclcpp::Client<Task>::SharedPtr abort_client_;
 };
 
