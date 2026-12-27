@@ -104,6 +104,9 @@ AdapterNode::AdapterNode()
   if (output_mode != "cmd_vel" && output_mode != "path") {
     throw std::invalid_argument("output_mode must be cmd_vel or path");
   }
+  rcl_interfaces::msg::ParameterDescriptor cmd_vel_topic_descriptor;
+  cmd_vel_topic_descriptor.read_only = true;
+  declare_parameter<std::string>("cmd_vel_topic", "/cmd_vel_nav", cmd_vel_topic_descriptor);
   path_output_ = output_mode == "path";
   if (!path_output_) {
     executive_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
@@ -274,7 +277,7 @@ void AdapterNode::createInterfaces()
     turn_preview_ = create_publisher<Header>("/local_planner/turn_path_preview", 5);
     clear_preview_ = create_publisher<Header>("/local_planner/clear_path_preview", 5);
   } else {
-    cmd_ = create_publisher<Twist>("/cmd_vel_nav", 1);
+    cmd_ = create_publisher<Twist>(get_parameter("cmd_vel_topic").as_string(), 1);
     speed_state_ = create_publisher<std_msgs::msg::String>(
       "/navigation/speed_limit_state", latched);
   }

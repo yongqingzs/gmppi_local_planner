@@ -19,22 +19,17 @@ def launch_nodes(context):
         config = share / 'config' / config
 
     output_mode = LaunchConfiguration('output_mode').perform(context)
-    local_planner_config = Path(get_package_share_directory('local_planner')) / 'config'
-    safety_file = local_planner_config / 'navigation_safety.yaml'
-    guard_parameters = [str(safety_file)] if safety_file.is_file() else []
     sim_time = {
         'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
     }
     follower_nodes = []
-    guard_parameters.append(str(config))
     if output_mode == 'path':
+        local_planner_config = Path(get_package_share_directory('local_planner')) / 'config'
         follower_config = local_planner_config / LaunchConfiguration(
             'follower_config').perform(context)
-        follower_parameters = [str(follower_config), sim_time]
-        guard_parameters.append(str(follower_config))
         follower_nodes.append(Node(
             package='local_planner', executable='pathFollower', name='pathFollower',
-            output='screen', parameters=follower_parameters,
+            output='screen', parameters=[str(follower_config), sim_time],
         ))
     return [
         Node(
@@ -47,10 +42,6 @@ def launch_nodes(context):
             }],
         ),
         *follower_nodes,
-        Node(
-            package='local_planner', executable='cmd_vel_guard', name='cmd_vel_guard',
-            output='screen', parameters=[*guard_parameters, sim_time],
-        ),
         Node(
             package='tf2_ros', executable='static_transform_publisher',
             name='static_transform_publisher',

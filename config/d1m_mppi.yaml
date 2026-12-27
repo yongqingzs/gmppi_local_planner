@@ -121,12 +121,3 @@ gmppi_local_planner_node:
         cost_power: 1
       TwirlingCritic:
         cost_weight: 3.0
-
-cmd_vel_guard:
-  ros__parameters:
-    frequency: 50.0
-    health_timeout: 0.2
-    data_timeout: 0.3
-    command_timeout: 0.2
-    rtk_max_speed: 0.4
-    rtk_max_yaw_rate: 0.4

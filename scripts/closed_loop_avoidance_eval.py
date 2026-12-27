@@ -1228,7 +1228,9 @@ def planner_command(planner, args):
     lib = prefix / 'lib' / 'local_planner'
     share = prefix / 'share' / 'local_planner'
     config = share / 'config' / args.local_planner_config
-    safety = share / 'config' / 'navigation_safety.yaml'
+    guard_prefix = Path(get_package_prefix('cmd_vel_guard'))
+    guard_bin = guard_prefix / 'lib' / 'cmd_vel_guard' / 'cmd_vel_guard'
+    safety = guard_prefix / 'share' / 'cmd_vel_guard' / 'config' / 'cmd_vel_guard.yaml'
     for path in (config, safety):
         if not path.is_file():
             raise FileNotFoundError(f'Parameter file missing: {path}')
@@ -1240,7 +1242,7 @@ def planner_command(planner, args):
         ])
     commands.extend([
         [str(lib / 'pathFollower'), '--ros-args', *params, *sim_time],
-        [str(lib / 'cmd_vel_guard'), '--ros-args', '--params-file', str(safety),
+        [str(guard_bin), '--ros-args', '--params-file', str(safety),
          *mppi_params, *params, *sim_time],
     ])
     return commands
