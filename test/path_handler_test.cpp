@@ -276,6 +276,58 @@ TEST(PathHandlerTests, TruncatesStackedFloorPathAsRobotClimbs)
   EXPECT_DOUBLE_EQ(upper_plan.poses.back().pose.position.z, 7.0);
 }
 
+TEST(PathHandlerTests, DisablesVerticalFilteringFor2DPlansWhenLimitNonPositive)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("planar_height_disabled_test");
+  node->declare_parameter("FollowPath.max_robot_pose_search_dist", 6.0);
+  node->declare_parameter("FollowPath.prune_distance", 6.0);
+  node->declare_parameter("FollowPath.max_vertical_distance", 0.0);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", "dummy_costmap", true);
+  ASSERT_EQ(costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  ParametersHandler param_handler(node);
+  PathHandler handler;
+  handler.initialize(node, "FollowPath", costmap_ros, costmap_ros->getTfBuffer(), &param_handler);
+
+  nav_msgs::msg::Path path;
+  path.header.frame_id = costmap_ros->getGlobalFrameID();
+  for (int i = 0; i <= 20; ++i) {
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header = path.header;
+    pose.pose = utils::createPose(0.1 * i, 0.0, 0.0);
+    path.poses.push_back(pose);
+  }
+
+  for (const double robot_z : {1.54, 3.5}) {
+    geometry_msgs::msg::PoseStamped robot_pose;
+    robot_pose.header = path.header;
+    robot_pose.pose = utils::createPose(0.0, 0.0, robot_z);
+
+    handler.setPath(path);
+    const auto transformed = handler.transformPath(robot_pose);
+    EXPECT_EQ(transformed.poses.size(), path.poses.size());
+    EXPECT_DOUBLE_EQ(transformed.poses.back().pose.position.x, 2.0);
+  }
+
+  // Negative values also disable vertical filtering.
+  param_handler.start();
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.max_vertical_distance", -1.0)).successful);
+  geometry_msgs::msg::PoseStamped robot_pose;
+  robot_pose.header = path.header;
+  robot_pose.pose = utils::createPose(0.0, 0.0, 1.54);
+  handler.setPath(path);
+  EXPECT_EQ(handler.transformPath(robot_pose).poses.size(), path.poses.size());
+
+  // Re-enabling a positive limit restores truncation to 2 poses.
+  ASSERT_TRUE(node->set_parameter(
+    rclcpp::Parameter("FollowPath.max_vertical_distance", 1.2)).successful);
+  handler.setPath(path);
+  EXPECT_EQ(handler.transformPath(robot_pose).poses.size(), 2u);
+}
+
 TEST(PathHandlerTests, TestTransforms)
 {
   PathHandlerWrapper handler;

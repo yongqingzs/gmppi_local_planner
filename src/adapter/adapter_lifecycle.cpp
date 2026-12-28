@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapter_node.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 
 namespace gmppi_local_planner::adapter
@@ -26,7 +27,8 @@ bool AdapterNode::ArrivalChecker::isGoalReached(
   const Twist &)
 {
   return distance(pose.position, goal.position) <= xy &&
-         std::abs(goal.position.z - pose.position.z) <= max_vertical_distance &&
+         !utils::exceedsVerticalGoalTolerance(
+           goal.position.z - pose.position.z, max_vertical_distance) &&
          (position_only ||
          std::abs(yawError(tf2::getYaw(goal.orientation), tf2::getYaw(pose.orientation))) <= yaw);
 }

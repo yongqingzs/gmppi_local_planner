@@ -734,10 +734,11 @@ class TestMppiAdapter(unittest.TestCase):
 
     def test_arrival_requires_matching_floor(self):
         """Keep running until vertical separation is within the FollowPath tolerance."""
+        overrides = {'FollowPath.max_vertical_distance': 1.2}
         for goal_z in (3.0, -3.0):
             with self.subTest(goal_z=goal_z), tempfile.TemporaryDirectory(
                     dir=Path.cwd()) as directory:
-                with run_adapter(Path(directory)) as adapter:
+                with run_adapter(Path(directory), overrides=overrides) as adapter:
                     plan = adapter.make_plan(0)
                     plan.poses[-1].pose.position.z = goal_z
                     adapter.configure(1, plan=plan)
@@ -754,8 +755,11 @@ class TestMppiAdapter(unittest.TestCase):
 
     def test_path_output_uses_same_floor_follower_goal(self):
         """Publish the last reachable-height waypoint when the terminal pose is overhead."""
+        overrides = {'FollowPath.max_vertical_distance': 1.2}
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            with run_adapter(Path(directory), output_mode='path', odom_frame='world') as adapter:
+            with run_adapter(
+                    Path(directory), output_mode='path', odom_frame='world',
+                    overrides=overrides) as adapter:
                 plan = adapter.make_plan(10)
                 terminal_plan = adapter.make_plan(0)
                 terminal_plan.poses[-1].pose.position.z += 3.0
@@ -769,6 +773,65 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertEqual(goal['terminal_pose']['frame_id'], 'world')
                 self.assertEqual(goal['terminal_pose']['position'],
                                  [waypoint.x, waypoint.y, waypoint.z])
+
+    def test_path_output_2d_plan_elevated_robot_vertical_filter_disabled(self):
+        """Track z=0 plans, align final yaw, and finish when max_vertical_distance <= 0."""
+        for robot_z in (1.54, 3.5):
+            with self.subTest(robot_z=robot_z), tempfile.TemporaryDirectory(
+                    dir=Path.cwd()) as directory:
+                with run_adapter(Path(directory), output_mode='path') as adapter:
+                    param = adapter.call(
+                        GetParameters, '/gmppi_local_planner_node/get_parameters',
+                        GetParameters.Request(names=['FollowPath.max_vertical_distance']),
+                    )
+                    self.assertEqual(param.values[0].double_value, 0.0)
+
+                    # Build a 2D global plan at z=0.0 while robot odometry is elevated.
+                    plan = adapter.make_plan(25)
+                    for pose in plan.poses:
+                        pose.pose.position.z = 0.0
+                    adapter.z = robot_z
+                    adapter.configure(1, plan=plan, planner_only=True)
+                    adapter.active_plan = plan
+
+                    self.assertTrue(adapter.wait(
+                        lambda: adapter.path and len(adapter.path.poses) >= 6
+                        and arc_length(adapter.path) > 0.5))
+
+                    # Near the 2D goal, verify final_approach and terminal yaw alignment.
+                    goal = PoseStamped(header=Header(frame_id='map'))
+                    goal.pose.position.x = adapter.x + 0.3 * math.cos(adapter.yaw)
+                    goal.pose.position.y = adapter.y + 0.3 * math.sin(adapter.yaw)
+                    goal.pose.position.z = 0.0
+                    goal_yaw = adapter.yaw + math.pi / 2
+                    goal.pose.orientation.z = math.sin(goal_yaw / 2)
+                    goal.pose.orientation.w = math.cos(goal_yaw / 2)
+                    near_plan = adapter.make_plan(3)
+                    for pose in near_plan.poses:
+                        pose.pose.position.z = 0.0
+                    near_plan.poses[-1] = goal
+                    adapter.active_plan = None
+                    adapter.configure(2, plan=near_plan, planner_only=True)
+                    adapter.active_plan = near_plan
+                    stamp = adapter.node.get_clock().now().to_msg()
+                    self.assertTrue(adapter.wait(
+                        lambda: adapter.goal is not None
+                        and json.loads(adapter.goal.data)['segment_id'] == 2
+                        and json.loads(adapter.goal.data)['final_approach']
+                        and adapter.path is not None
+                        and adapter.path.header.stamp == stamp
+                        and len(adapter.path.poses) >= 2,
+                        odom_stamp=stamp))
+                    for point in adapter.path.poses:
+                        orientation = point.pose.orientation
+                        body_yaw = 2 * math.atan2(orientation.z, orientation.w)
+                        self.assertAlmostEqual(body_yaw, math.pi / 2, places=3)
+
+                    # Move onto the 2D goal xy/yaw while remaining elevated at robot_z.
+                    adapter.x = goal.pose.position.x
+                    adapter.y = goal.pose.position.y
+                    adapter.yaw = goal_yaw
+                    self.assertTrue(adapter.wait(lambda: adapter.state.data == 2))
 
     def test_path_output_near_goal_yaw_with_planner_policy(self):
         """Use the configured terminal yaw or mark it optional according to arrival mode."""

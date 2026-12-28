@@ -112,8 +112,9 @@ PathHandler::getGlobalPlanConsideringBoundsInCostmapFrame(
 
     // Keep at least two poses when checking the vertical limit in the global plan frame.
     if (transformed_plan.poses.size() >= 2 &&
-      std::abs(global_plan_pose->pose.position.z - global_pose.pose.position.z) >
-      max_vertical_distance_)
+      utils::exceedsVerticalGoalTolerance(
+        global_plan_pose->pose.position.z - global_pose.pose.position.z,
+        max_vertical_distance_))
     {
       return {transformed_plan, closest_point};
     }

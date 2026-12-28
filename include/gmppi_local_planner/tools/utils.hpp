@@ -70,13 +70,25 @@ namespace gmppi_local_planner::utils
 {
 using xt::evaluation_strategy::immediate;
 
+/// Return true when a finite positive vertical limit is exceeded (<= 0 disables the check).
+inline bool exceedsVerticalGoalTolerance(double difference, double limit)
+{
+  // Fast-math assumes std::isfinite is always true. Check the IEEE 754 exponent directly.
+  static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == sizeof(std::uint64_t));
+  std::uint64_t bits;
+  std::memcpy(&bits, &limit, sizeof(bits));
+  constexpr std::uint64_t exponent_mask = 0x7ff0000000000000ULL;
+  const bool finite = (bits & exponent_mask) != exponent_mask;
+  return finite && limit > 0.0 && std::abs(difference) > limit;
+}
+
 /// Rank a path point by vertical tolerance and then planar distance to the robot.
 inline std::pair<bool, double> pathPointDistance(
   const geometry_msgs::msg::Point & point, const geometry_msgs::msg::Point & robot,
   double max_vertical_distance)
 {
   return {
-    std::abs(point.z - robot.z) > max_vertical_distance,
+    exceedsVerticalGoalTolerance(point.z - robot.z, max_vertical_distance),
     std::hypot(point.x - robot.x, point.y - robot.y)
   };
 }
@@ -219,23 +231,12 @@ inline models::Path toTensor(const nav_msgs::msg::Path & path)
   return result;
 }
 
-inline bool exceedsVerticalGoalTolerance(double difference, double limit)
-{
-  // Fast-math assumes std::isfinite is always true. Check the IEEE 754 exponent directly.
-  static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == sizeof(std::uint64_t));
-  std::uint64_t bits;
-  std::memcpy(&bits, &limit, sizeof(bits));
-  constexpr std::uint64_t exponent_mask = 0x7ff0000000000000ULL;
-  const bool finite = (bits & exponent_mask) != exponent_mask;
-  return finite && std::abs(difference) > limit;
-}
-
 /**
  * @brief Check if the robot pose is within the Goal Checker's tolerances to goal
  * @param goal_checker Pointer to the goal checker
  * @param robot Pose of robot
  * @param goal Goal pose
- * @param max_vertical_distance Maximum allowed vertical separation, if finite
+ * @param max_vertical_distance Maximum allowed vertical separation; <= 0 or non-finite disables it
  * @return bool If robot is within goal checker tolerances to the goal
  */
 inline bool withinPositionGoalTolerance(
@@ -272,7 +273,7 @@ inline bool withinPositionGoalTolerance(
  * @param pose_tolerance Pose tolerance to use
  * @param robot Pose of robot
  * @param goal Goal pose
- * @param max_vertical_distance Maximum allowed vertical separation, if finite
+ * @param max_vertical_distance Maximum allowed vertical separation; <= 0 or non-finite disables it
  * @return bool If robot is within tolerance to the goal
  */
 inline bool withinPositionGoalTolerance(

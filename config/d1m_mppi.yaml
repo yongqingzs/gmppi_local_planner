@@ -80,7 +80,9 @@ gmppi_local_planner_node:
       # Search for the nearest pose within the forward rollout distance plus 0.5 m.
       max_robot_pose_search_dist: -1.0
       prune_distance: 6.0
-      max_vertical_distance: 1.2
+      # Non-positive values disable vertical filtering for 2D global plans (z == 0);
+      # positive values enable multi-floor 3D separation.
+      max_vertical_distance: 0.0
       OmniEnvelope:
         lateral_zero_above_speed: 1.0
         max_lateral_speed: 0.5

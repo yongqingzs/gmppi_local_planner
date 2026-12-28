@@ -181,9 +181,32 @@ TEST(UtilsTests, PositionGoalToleranceChecksVerticalDistanceWhenProvided)
   EXPECT_TRUE(withinPositionGoalTolerance(0.25f, robot, goal));
   EXPECT_TRUE(withinPositionGoalTolerance(&goal_checker, robot, goal));
 
+  // Non-positive or non-finite limits disable vertical filtering.
+  for (const double disabled_limit : {
+    0.0, -0.0, -1.2,
+    std::numeric_limits<double>::infinity(),
+    -std::numeric_limits<double>::infinity(),
+    std::numeric_limits<double>::quiet_NaN()})
+  {
+    EXPECT_FALSE(exceedsVerticalGoalTolerance(3.5, disabled_limit));
+    EXPECT_FALSE(exceedsVerticalGoalTolerance(-3.5, disabled_limit));
+    EXPECT_TRUE(withinPositionGoalTolerance(0.25f, robot, goal, disabled_limit));
+    EXPECT_TRUE(withinPositionGoalTolerance(&goal_checker, robot, goal, disabled_limit));
+    const auto ranked = pathPointDistance(goal.position, robot.position, disabled_limit);
+    EXPECT_FALSE(ranked.first);
+    EXPECT_DOUBLE_EQ(ranked.second, 0.0);
+  }
+
+  // Positive limit still enforces vertical separation.
+  EXPECT_TRUE(exceedsVerticalGoalTolerance(1.54, 1.2));
+  EXPECT_TRUE(exceedsVerticalGoalTolerance(-1.54, 1.2));
+  EXPECT_FALSE(exceedsVerticalGoalTolerance(1.2, 1.2));
+  EXPECT_TRUE(pathPointDistance(goal.position, robot.position, 1.2).first);
+
   goal.position.z = 0.5;
   EXPECT_TRUE(withinPositionGoalTolerance(0.25f, robot, goal, 1.2));
   EXPECT_TRUE(withinPositionGoalTolerance(&goal_checker, robot, goal, 1.2));
+  EXPECT_FALSE(pathPointDistance(goal.position, robot.position, 1.2).first);
 }
 
 TEST(UtilsTests, AnglesTests)

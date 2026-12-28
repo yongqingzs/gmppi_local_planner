@@ -9,6 +9,7 @@
 
 #include "adapter_node.hpp"
 #include "gmppi_local_planner/terrain_local_costmap_layer.hpp"
+#include "gmppi_local_planner/tools/utils.hpp"
 #include "nav2_core/controller_exceptions.hpp"
 #include "nav2_costmap_2d/footprint_collision_checker.hpp"
 
@@ -130,17 +131,18 @@ void AdapterNode::tick(bool from_odom)
     }
   }
   const double goal_distance = distance(pose.pose.position, goal.pose.position);
-  const double vertical_distance = std::abs(goal.pose.position.z - pose.pose.position.z);
   const double max_vertical_distance =
     get_parameter("FollowPath.max_vertical_distance").as_double();
   goal_checker_.max_vertical_distance = max_vertical_distance;
-  const bool within_vertical_distance = vertical_distance <= max_vertical_distance;
+  const bool within_vertical_distance = !utils::exceedsVerticalGoalTolerance(
+    goal.pose.position.z - pose.pose.position.z, max_vertical_distance);
   Pose follower_goal = goal;
   if (path_output_) {
     if (!within_vertical_distance) {
       const auto same_level = std::find_if(
         plan.poses.rbegin(), plan.poses.rend(), [&](const Pose & point) {
-          return std::abs(point.pose.position.z - pose.pose.position.z) <= max_vertical_distance;
+          return !utils::exceedsVerticalGoalTolerance(
+            point.pose.position.z - pose.pose.position.z, max_vertical_distance);
         });
       follower_goal = same_level != plan.poses.rend() ? *same_level : plan.poses.back();
     }
@@ -497,7 +499,8 @@ void AdapterNode::transformRolloutToBody(
   const double cos_yaw = std::cos(yaw);
   const double sin_yaw = std::sin(yaw);
   const bool align_to_goal = !turn_guide && !goal_checker_.position_only &&
-    std::abs(robot.pose.position.z - goal.pose.position.z) <= goal_checker_.max_vertical_distance &&
+    !utils::exceedsVerticalGoalTolerance(
+      robot.pose.position.z - goal.pose.position.z, goal_checker_.max_vertical_distance) &&
     distance(robot.pose.position, goal.pose.position) <= 0.5;
   const double goal_yaw = tf2::getYaw(goal.pose.orientation);
   path.header.frame_id = body_frame;
