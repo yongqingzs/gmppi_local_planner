@@ -305,6 +305,7 @@ void AdapterNode::runControl(
       world_path = optimal;
       transformRolloutToBody(optimal, pose, goal, turn_guide);
     } else {
+      transformRolloutToBody(optimal, pose, goal, false);
       if (!aligning) {
         updateExecutiveLimits();
         executive_.accept(
@@ -498,7 +499,7 @@ void AdapterNode::transformRolloutToBody(
   const double yaw = tf2::getYaw(robot.pose.orientation);
   const double cos_yaw = std::cos(yaw);
   const double sin_yaw = std::sin(yaw);
-  const bool align_to_goal = !turn_guide && !goal_checker_.position_only &&
+  const bool align_to_goal = path_output_ && !turn_guide && !goal_checker_.position_only &&
     !utils::exceedsVerticalGoalTolerance(
       robot.pose.position.z - goal.pose.position.z, goal_checker_.max_vertical_distance) &&
     distance(robot.pose.position, goal.pose.position) <= 0.5;
@@ -519,7 +520,7 @@ void AdapterNode::transformRolloutToBody(
       throw std::runtime_error("nonfinite body-frame MPPI trajectory");
     }
   }
-  if (!turn_guide && goal_checker_.position_only) {
+  if (path_output_ && !turn_guide && goal_checker_.position_only) {
     path.poses.front().pose.orientation.w = no_final_yaw_path_marker;
   }
 }
@@ -544,7 +545,7 @@ void AdapterNode::stop()
     executive_.stop([this](const Twist & twist) {cmd_->publish(twist);});
   }
   Path path;
-  path.header.frame_id = path_output_ ? body_frame : frame_;
+  path.header.frame_id = body_frame;
   path.header.stamp = now();
   local_path_->publish(path);
 }

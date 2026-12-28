@@ -293,13 +293,15 @@ def check_navigation_services_and_stop(adapter):
 
     adapter.active_plan = adapter.make_plan()
     assert adapter.wait(adapter.has_rollout)
-    assert adapter.path.header.frame_id == 'map'
+    assert adapter.path.header.frame_id == 'horizon'
+    assert all(point.header.frame_id == 'horizon' for point in adapter.path.poses)
     assert adapter.path.poses[-1].pose.position.x > adapter.path.poses[0].pose.position.x
     assert math.hypot(adapter.cmd.linear.x, adapter.cmd.linear.y) <= 0.250001
     assert adapter.wait(lambda: adapter.goal and json.loads(adapter.goal.data)['segment_id'] == 1)
 
     adapter.guard.publish(Bool(data=True))
     assert adapter.wait(adapter.stopped)
+    assert adapter.path.header.frame_id == 'horizon'
     assert not adapter.wait(adapter.moving, duration=0.65)
     adapter.guard.publish(Bool(data=False))
     assert adapter.wait(adapter.has_rollout)
@@ -307,6 +309,7 @@ def check_navigation_services_and_stop(adapter):
     task = NavigationTask.Request(task_id=1)
     assert adapter.call(NavigationTask, '/local_planner/quiesce', task).success
     assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+    assert adapter.path.header.frame_id == 'horizon'
     assert not adapter.wait(adapter.moving, duration=0.25)
     assert not adapter.call(NavigationTask, '/local_planner/finish', task).success
 
@@ -324,6 +327,7 @@ def check_navigation_services_and_stop(adapter):
     assert adapter.wait(adapter.has_rollout)
     assert adapter.call(NavigationTask, '/local_planner/finish', task).success
     assert adapter.wait(lambda: adapter.state.data == 2 and adapter.stopped())
+    assert adapter.path.header.frame_id == 'horizon'
 
 
 def check_event_paths_require_matching_lease(adapter):
@@ -503,6 +507,15 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertEqual(adapter.cmd.linear.y, 0.0)
                 self.assertEqual(adapter.path.poses[0].pose.position,
                                  adapter.path.poses[-1].pose.position)
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                self.assertTrue(
+                    all(point.header.frame_id == 'horizon' for point in adapter.path.poses))
+                start_q = adapter.path.poses[0].pose.orientation
+                end_q = adapter.path.poses[-1].pose.orientation
+                self.assertAlmostEqual(
+                    2 * math.atan2(start_q.z, start_q.w), 0.0, places=5)
+                self.assertLess(2 * math.atan2(end_q.z, end_q.w), 0.0)
+                self.assertGreater(2 * math.atan2(end_q.z, end_q.w), -math.pi / 2)
                 adapter.yaw = -math.pi / 2
                 self.assertTrue(adapter.wait(
                     lambda: adapter.state.data == 2 and adapter.stopped()))
@@ -1759,6 +1772,73 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(
                     lambda: has_preview()
                     and adapter.clear_preview == adapter.path.poses[0].header))
+
+    def test_cmd_vel_local_path_uses_body_frame_contract(self):
+        """Publish body-frame /local_path without follower-only markers in cmd_vel mode."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory), output_mode='cmd_vel') as adapter:
+                adapter.x, adapter.y, adapter.yaw = 1.5, -2.0, math.pi / 2
+                plan = adapter.make_plan(20)
+                adapter.configure(1, plan=plan)
+                adapter.active_plan = plan
+                self.assertTrue(adapter.wait(adapter.has_rollout))
+                path = adapter.path
+                self.assertEqual(path.header.frame_id, 'horizon')
+                self.assertTrue(all(point.header.frame_id == 'horizon' for point in path.poses))
+                start = path.poses[0].pose
+                self.assertAlmostEqual(start.position.x, 0.0)
+                self.assertAlmostEqual(start.position.y, 0.0)
+                self.assertAlmostEqual(start.position.z, 0.0)
+                self.assertAlmostEqual(2 * math.atan2(start.orientation.z, start.orientation.w),
+                                       0.0, places=5)
+                self.assertGreater(path.poses[-1].pose.position.x, 0.1)
+                self.assertLess(abs(path.poses[-1].pose.position.y), 0.15)
+
+                # Verify alignHeading previews are also transformed into the body frame.
+                adapter.active_plan = None
+                turn_plan = adapter.make_plan(20, heading_offset=math.pi * 0.75)
+                adapter.configure(2, plan=turn_plan)
+                adapter.active_plan = turn_plan
+                self.assertTrue(adapter.wait(
+                    lambda: adapter.path and len(adapter.path.poses) == 2
+                    and adapter.cmd and adapter.cmd.angular.z > 0.1))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                self.assertTrue(
+                    all(point.header.frame_id == 'horizon' for point in adapter.path.poses))
+                start, end = adapter.path.poses[0].pose, adapter.path.poses[1].pose
+                self.assertAlmostEqual(start.position.x, 0.0)
+                self.assertAlmostEqual(start.position.y, 0.0)
+                self.assertAlmostEqual(end.position.x, 0.0)
+                self.assertAlmostEqual(end.position.y, 0.0)
+                self.assertAlmostEqual(2 * math.atan2(start.orientation.z, start.orientation.w),
+                                       0.0, places=5)
+                self.assertGreater(2 * math.atan2(end.orientation.z, end.orientation.w), 0.0)
+
+                # Verify follower-private position_only marker is never written in cmd_vel mode.
+                adapter.active_plan = None
+                near_plan = adapter.make_plan(3)
+                goal = near_plan.poses[-1]
+                goal_yaw = adapter.yaw + math.pi / 2
+                goal.pose.orientation.z = math.sin(goal_yaw / 2)
+                goal.pose.orientation.w = math.cos(goal_yaw / 2)
+                request = LocalPlannerConfigure.Request(
+                    task_id=1, segment_id=3, arrival_mode='position_only',
+                    reset_task_state=False, terminal_xy_tolerance=0.2,
+                    terminal_yaw_tolerance=0.3, speed_limit_mps=0.35, terminal_pose=goal)
+                for srv in ('/path_follower/configure', '/local_planner/configure'):
+                    response = adapter.call(LocalPlannerConfigure, srv, request)
+                    self.assertTrue(response.success, response.message)
+                adapter.active_plan = near_plan
+                self.assertTrue(adapter.wait(adapter.has_rollout))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
+                self.assertTrue(
+                    all(point.header.frame_id == 'horizon' for point in adapter.path.poses))
+                self.assertNotEqual(adapter.path.poses[0].pose.orientation.w, 98.0)
+                self.assertAlmostEqual(adapter.path.poses[0].pose.orientation.w, 1.0, places=5)
+
+                adapter.guard.publish(Bool(data=True))
+                self.assertTrue(adapter.wait(adapter.stopped))
+                self.assertEqual(adapter.path.header.frame_id, 'horizon')
 
     def test_event_paths_require_matching_lease(self):
         """Verify event path ownership and lease expiry."""
