@@ -507,6 +507,149 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(
                     lambda: adapter.state.data == 2 and adapter.stopped()))
 
+    def test_cmd_obstructed_terminal_yaw_recovers_via_mppi(self):
+        """Fall back to MPPI and align cleanly when a corner blocks in-place terminal rotation."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                goal_x, goal_y, goal_yaw = 5.59, -7.70, -math.pi / 2
+                xy_tol, yaw_tol = 0.10, 0.08726646
+                adapter.x, adapter.y, adapter.yaw = 5.58, -7.65, math.radians(-132.7)
+                # Place the real bag corner (+0.186, +0.551) plus adjacent wall cells.
+                wall_body = [(0.186, 0.551), (0.186, 0.601), (0.136, 0.551), (0.086, 0.551)]
+                adapter.terrain_obstacles = [adapter.body_point(bx, by) for bx, by in wall_body]
+                plan = NavPath(header=Header(frame_id='map'))
+                for i in range(4):
+                    pose = PoseStamped(header=plan.header)
+                    pose.pose.position.x = goal_x - (3 - i) * 0.1 * math.cos(goal_yaw)
+                    pose.pose.position.y = goal_y - (3 - i) * 0.1 * math.sin(goal_yaw)
+                    pose.pose.orientation.z = math.sin(goal_yaw / 2)
+                    pose.pose.orientation.w = math.cos(goal_yaw / 2)
+                    plan.poses.append(pose)
+                request = LocalPlannerConfigure.Request(
+                    task_id=1, segment_id=1, arrival_mode='coarse', reset_task_state=True,
+                    terminal_xy_tolerance=xy_tol, terminal_yaw_tolerance=yaw_tol,
+                    speed_limit_mps=0.35, terminal_pose=plan.poses[-1])
+                for srv in ('/path_follower/configure', '/local_planner/configure'):
+                    response = adapter.call(LocalPlannerConfigure, srv, request)
+                    self.assertTrue(response.success, response.message)
+                adapter.active_plan = plan
+
+                # Close the loop using published /cmd_vel_nav commands.
+                deadline = time.monotonic() + 8.0
+                last_t = time.monotonic()
+                collided = False
+                saw_mppi_rollout = False
+                while time.monotonic() < deadline:
+                    adapter.pulse()
+                    rclpy.spin_once(adapter.node, timeout_sec=0.01)
+                    now_t = time.monotonic()
+                    dt = min(now_t - last_t, 0.05)
+                    last_t = now_t
+                    if adapter.path and len(adapter.path.poses) == adapter.time_steps + 1:
+                        saw_mppi_rollout = True
+                    if adapter.cmd is not None:
+                        vx = adapter.cmd.linear.x
+                        vy = adapter.cmd.linear.y
+                        wz = adapter.cmd.angular.z
+                        adapter.vx, adapter.wz = vx, wz
+                        c, s = math.cos(adapter.yaw), math.sin(adapter.yaw)
+                        adapter.x += (vx * c - vy * s) * dt
+                        adapter.y += (vx * s + vy * c) * dt
+                        adapter.yaw = math.atan2(
+                            math.sin(adapter.yaw + wz * dt), math.cos(adapter.yaw + wz * dt))
+                    c, s = math.cos(adapter.yaw), math.sin(adapter.yaw)
+                    for ox, oy in adapter.terrain_obstacles:
+                        rx = c * (ox - adapter.x) + s * (oy - adapter.y)
+                        ry = -s * (ox - adapter.x) + c * (oy - adapter.y)
+                        if abs(rx) <= 0.50 and abs(ry) <= 0.235:
+                            collided = True
+                    if adapter.state and adapter.state.data == 2:
+                        drain = time.monotonic() + 0.1
+                        while time.monotonic() < drain:
+                            rclpy.spin_once(adapter.node, timeout_sec=0.01)
+                        break
+                    time.sleep(0.01)
+
+                dist = math.hypot(goal_x - adapter.x, goal_y - adapter.y)
+                yerr = abs(math.atan2(
+                    math.sin(goal_yaw - adapter.yaw), math.cos(goal_yaw - adapter.yaw)))
+                self.assertTrue(saw_mppi_rollout)
+                self.assertFalse(collided)
+                self.assertEqual(adapter.state.data, 2)
+                self.assertLessEqual(dist, xy_tol)
+                self.assertLessEqual(yerr, yaw_tol)
+                self.assertIsNone(adapter.block)
+                log_text = (Path(directory) / 'adapter.log').read_text()
+                self.assertIn('falling back to MPPI adjustment', log_text)
+                self.assertNotIn('terminal heading alignment obstructed\n', log_text)
+
+    def test_cmd_obstructed_terminal_yaw_dead_end_reports_blocked(self):
+        """Avoid colliding and report blockage when boxed in at the terminal pose."""
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            with run_adapter(Path(directory)) as adapter:
+                goal_x, goal_y, goal_yaw = 5.59, -7.70, -math.pi / 2
+                adapter.x, adapter.y, adapter.yaw = 5.58, -7.65, math.radians(-132.7)
+                box_body = (
+                    [(i * 0.05, 0.31) for i in range(-12, 13)] +
+                    [(i * 0.05, -0.31) for i in range(-12, 13)] +
+                    [(0.61, j * 0.05) for j in range(-6, 7)] +
+                    [(-0.61, j * 0.05) for j in range(-6, 7)]
+                )
+                adapter.terrain_obstacles = [adapter.body_point(bx, by) for bx, by in box_body]
+                plan = NavPath(header=Header(frame_id='map'))
+                for i in range(4):
+                    pose = PoseStamped(header=plan.header)
+                    pose.pose.position.x = goal_x - (3 - i) * 0.1 * math.cos(goal_yaw)
+                    pose.pose.position.y = goal_y - (3 - i) * 0.1 * math.sin(goal_yaw)
+                    pose.pose.orientation.z = math.sin(goal_yaw / 2)
+                    pose.pose.orientation.w = math.cos(goal_yaw / 2)
+                    plan.poses.append(pose)
+                request = LocalPlannerConfigure.Request(
+                    task_id=1, segment_id=1, arrival_mode='coarse', reset_task_state=True,
+                    terminal_xy_tolerance=0.10, terminal_yaw_tolerance=0.08726646,
+                    speed_limit_mps=0.35, terminal_pose=plan.poses[-1])
+                for srv in ('/path_follower/configure', '/local_planner/configure'):
+                    response = adapter.call(LocalPlannerConfigure, srv, request)
+                    self.assertTrue(response.success, response.message)
+                adapter.active_plan = plan
+
+                deadline = time.monotonic() + 8.0
+                last_t = time.monotonic()
+                collided = False
+                while time.monotonic() < deadline:
+                    adapter.pulse()
+                    rclpy.spin_once(adapter.node, timeout_sec=0.01)
+                    now_t = time.monotonic()
+                    dt = min(now_t - last_t, 0.05)
+                    last_t = now_t
+                    if adapter.cmd is not None:
+                        vx = adapter.cmd.linear.x
+                        vy = adapter.cmd.linear.y
+                        wz = adapter.cmd.angular.z
+                        adapter.vx, adapter.wz = vx, wz
+                        c, s = math.cos(adapter.yaw), math.sin(adapter.yaw)
+                        adapter.x += (vx * c - vy * s) * dt
+                        adapter.y += (vx * s + vy * c) * dt
+                        adapter.yaw = math.atan2(
+                            math.sin(adapter.yaw + wz * dt), math.cos(adapter.yaw + wz * dt))
+                    c, s = math.cos(adapter.yaw), math.sin(adapter.yaw)
+                    for ox, oy in adapter.terrain_obstacles:
+                        rx = c * (ox - adapter.x) + s * (oy - adapter.y)
+                        ry = -s * (ox - adapter.x) + c * (oy - adapter.y)
+                        if abs(rx) <= 0.50 and abs(ry) <= 0.235:
+                            collided = True
+                    if (adapter.state and adapter.state.data == 2
+                            and adapter.block and adapter.replan):
+                        break
+                    time.sleep(0.01)
+
+                self.assertFalse(collided)
+                self.assertIsNotNone(adapter.block)
+                self.assertEqual(adapter.block.message, 'low_motion')
+                self.assertIsNotNone(adapter.replan)
+                self.assertEqual(adapter.replan.message, 'blocked')
+                self.assertEqual(adapter.state.data, 2)
+
     def test_passive_gait_and_motion_handoff(self):
         """Check the ROS graph, immediate handoff and stationary-robot diagnosis."""
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:

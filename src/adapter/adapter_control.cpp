@@ -393,7 +393,9 @@ bool AdapterNode::alignHeading(
   }
   if (alignment != HeadingAlignment::None && !rotationClear(pose, yaw, error)) {
     if (alignment == HeadingAlignment::Goal) {
-      throw std::runtime_error("terminal heading alignment obstructed");
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "terminal heading alignment obstructed; falling back to MPPI adjustment");
     }
     alignment = HeadingAlignment::None;
   }

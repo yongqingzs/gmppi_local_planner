@@ -112,7 +112,7 @@ gmppi_local_planner_node:
         route_heading_weight: 0.50
         route_heading_deadband: 0.1745
         goal_approach_distance: 1.4
-        goal_angle_weight: 0.25
+        goal_angle_weight: 1.5
         backward_penalty: 1.5
         terminal_stop_weight: 8.0
         terminal_stop_braking: 0.9

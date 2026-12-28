@@ -2113,8 +2113,63 @@ TEST_F(RouteProgressCriticTest, PrefersConvergingToGoalPositionAndYaw)
   critic.score(data);
 
   EXPECT_LT(costs(0), costs(1));
-  EXPECT_NEAR(costs(0), 10.0f * 0.06f / 1.4f, 1e-5f);
-  EXPECT_NEAR(costs(1), 10.0f * (0.2f / 1.4f + 0.25f / 2.0f), 1e-5f);
+  // Trajectory 0 reaches M_PI_2 on the final step (mean error 0.8 * pi/2, terminal 0),
+  // trajectory 1 holds 0 throughout (mean error pi/2, terminal pi/2).
+  EXPECT_NEAR(costs(0), 10.0f * (0.06f / 1.4f + 0.25f * 0.2f), 1e-5f);
+  EXPECT_NEAR(costs(1), 10.0f * (0.2f / 1.4f + 0.25f * 0.5f), 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, PrefersTurningPromptlyNearGoal)
+{
+  state.pose.pose.position.x = 8.95;
+  tf2::Quaternion orientation;
+  orientation.setRPY(0.0, 0.0, M_PI_2);
+  goal.orientation = tf2::toMsg(orientation);
+  trajectories.x.fill(9.0f);
+  trajectories.yaws = {
+    {M_PIF_2, M_PIF_2, M_PIF_2, M_PIF_2, M_PIF_2},
+    {0.0f, 0.0f, 0.0f, 0.0f, M_PIF_2}
+  };
+
+  critic.score(data);
+
+  EXPECT_LT(costs(0), costs(1));
+  EXPECT_NEAR(costs(0), 0.0f, 1e-5f);
+  EXPECT_NEAR(costs(1), 10.0f * 0.25f * 0.2f, 1e-5f);
+}
+
+TEST_F(RouteProgressCriticTest, ScoresSinglePointPathNearGoal)
+{
+  path.reset(1);
+  path.x = {9.0f};
+  path.y = {0.0f};
+  goal.position.x = 9.0;
+  goal.position.y = 0.0;
+  tf2::Quaternion orientation;
+  orientation.setRPY(0.0, 0.0, M_PI_2);
+  goal.orientation = tf2::toMsg(orientation);
+  trajectories.x.fill(9.0f);
+  xt::view(trajectories.yaws, 0, xt::all()) = M_PIF_2;
+  xt::view(trajectories.yaws, 1, xt::all()) = 0.0f;
+
+  // Outside goal_approach_distance: single-point path is skipped.
+  state.pose.pose.position.x = 0.0;
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 0.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
+
+  // Within goal_approach_distance: scoreGoal runs safely with zero terminalStopCost.
+  state.pose.pose.position.x = 8.95;
+  critic.score(data);
+  EXPECT_NEAR(costs(0), 0.0f, 1e-5f);
+  EXPECT_NEAR(costs(1), 10.0f * 0.25f * 0.5f, 1e-5f);
+
+  // Empty path is always skipped.
+  path.reset(0);
+  costs.fill(0.0f);
+  critic.score(data);
+  EXPECT_FLOAT_EQ(costs(0), 0.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 
 TEST_F(RouteProgressCriticTest, ScoresRouteForGoalOnAnotherFloor)

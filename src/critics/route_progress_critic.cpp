@@ -856,14 +856,19 @@ xt::xtensor<float, 1> terminalStopCost(
 
 void RouteProgressCritic::score(CriticData & data)
 {
-  if (!enabled_ || data.path.x.shape(0) < 2 || data.fail_flag) {
+  if (!enabled_ || data.fail_flag) {
     return;
   }
 
+  const auto path_size = data.path.x.shape(0);
   const auto & pose = data.state.pose.pose;
   const bool near_goal = utils::withinPositionGoalTolerance(
     goal_approach_distance_, pose, data.goal, max_vertical_distance_);
-  auto cost = updateGuide(data) ? scoreGuide(data) :
+  if (path_size == 0 || (path_size < 2 && !near_goal)) {
+    return;
+  }
+
+  auto cost = (path_size >= 2 && updateGuide(data)) ? scoreGuide(data) :
     (near_goal ? scoreGoal(data) : scoreRoute(data));
   cost *= weight_;
   if (power_ > 1u) {
@@ -1083,8 +1088,11 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreGoal(const CriticData & data) co
   }
 
   const float goal_yaw = tf2::getYaw(data.goal.orientation);
-  const auto terminal_yaw = xt::view(traj.yaws, xt::all(), -1);
-  cost += xt::abs(utils::shortest_angular_distance(terminal_yaw, goal_yaw)) *
+  const xt::xtensor<float, 2> yaw_error =
+    xt::abs(utils::shortest_angular_distance(traj.yaws, goal_yaw));
+  const auto mean_yaw_error = xt::mean(yaw_error, {1});
+  const auto terminal_yaw_error = xt::view(yaw_error, xt::all(), -1);
+  cost += 0.5f * (mean_yaw_error + terminal_yaw_error) *
     (goal_angle_weight_ / static_cast<float>(M_PI));
   return cost + stop_cost;
 }
