@@ -39,16 +39,22 @@ public:
   {
     auto getParam = param_handler->getParamGetter(name + ".OmniEnvelope");
     constexpr auto fixed = ParameterType::Static;
-    double lateral_zero_above_speed = 1.0;
     double max_lateral_speed = 0.5;
+    std::vector<double> lateral_forward_speed_samples{0.0, 0.8, 1.0};
+    std::vector<double> lateral_speed_samples{0.5, 0.5, 0.0};
     std::vector<double> yaw_forward_speed_samples{0.0, 1.0, 2.0};
     std::vector<double> yaw_rate_samples{1.5, 1.0, 0.5};
     double stair_max_forward_speed = 1.0;
     double stair_max_lateral_speed = 0.5;
     double stair_max_yaw_rate = 1.0;
     bool stair_mode = false;
-    getParam(lateral_zero_above_speed, "lateral_zero_above_speed", 1.0, fixed);
     getParam(max_lateral_speed, "max_lateral_speed", 0.5, fixed);
+    getParam(
+      lateral_forward_speed_samples, "lateral_forward_speed_samples",
+      std::vector<double>{0.0, 0.8, 1.0}, fixed);
+    getParam(
+      lateral_speed_samples, "lateral_speed_samples",
+      std::vector<double>{0.5, 0.5, 0.0}, fixed);
     getParam(
       yaw_forward_speed_samples, "yaw_forward_speed_samples",
       std::vector<double>{0.0, 1.0, 2.0}, fixed);
@@ -61,25 +67,46 @@ public:
     const auto valid_limit = [](double value) {
         return models::detail::isFiniteDouble(value) && value >= 0.0;
       };
+    if (lateral_forward_speed_samples.empty() ||
+      lateral_forward_speed_samples.size() != lateral_speed_samples.size())
+    {
+      throw std::invalid_argument("OmniEnvelope requires matching nonempty lateral sample arrays");
+    }
     if (yaw_forward_speed_samples.empty() ||
       yaw_forward_speed_samples.size() != yaw_rate_samples.size())
     {
       throw std::invalid_argument("OmniEnvelope requires matching nonempty yaw sample arrays");
     }
-    if (!valid_limit(lateral_zero_above_speed) || !valid_limit(max_lateral_speed) ||
+    if (!valid_limit(max_lateral_speed) ||
       !valid_limit(stair_max_forward_speed) || !valid_limit(stair_max_lateral_speed) ||
       !valid_limit(stair_max_yaw_rate) ||
+      !std::all_of(
+        lateral_forward_speed_samples.begin(), lateral_forward_speed_samples.end(), valid_limit) ||
+      !std::all_of(
+        lateral_speed_samples.begin(), lateral_speed_samples.end(), valid_limit) ||
+      std::adjacent_find(
+        lateral_forward_speed_samples.begin(), lateral_forward_speed_samples.end(),
+        [](double first, double second) {return first >= second;}) !=
+      lateral_forward_speed_samples.end() ||
+      std::adjacent_find(
+        lateral_speed_samples.begin(), lateral_speed_samples.end(),
+        [](double first, double second) {return first < second;}) !=
+      lateral_speed_samples.end() ||
       !std::all_of(
         yaw_forward_speed_samples.begin(), yaw_forward_speed_samples.end(), valid_limit) ||
       !std::all_of(yaw_rate_samples.begin(), yaw_rate_samples.end(), valid_limit) ||
       std::adjacent_find(
         yaw_forward_speed_samples.begin(), yaw_forward_speed_samples.end(),
         [](double first, double second) {return first >= second;}) !=
-      yaw_forward_speed_samples.end())
+      yaw_forward_speed_samples.end() ||
+      std::adjacent_find(
+        yaw_rate_samples.begin(), yaw_rate_samples.end(),
+        [](double first, double second) {return first < second;}) !=
+      yaw_rate_samples.end())
     {
       throw std::invalid_argument(
               "OmniEnvelope limits must be finite and nonnegative, with strictly increasing "
-              "yaw forward speed samples");
+              "forward speed samples and nonincreasing envelope limits");
     }
 
     constexpr float kUnbounded = 1e9f;
@@ -88,7 +115,8 @@ public:
     default_profile->constraints = {
       kUnbounded, -kUnbounded, static_cast<float>(max_lateral_speed), kUnbounded,
       0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    default_profile->lateral_zero_above_speed = static_cast<float>(lateral_zero_above_speed);
+    default_profile->lateral_forward_speed_samples = std::move(lateral_forward_speed_samples);
+    default_profile->lateral_speed_samples = std::move(lateral_speed_samples);
     default_profile->yaw_forward_speed_samples = std::move(yaw_forward_speed_samples);
     default_profile->yaw_rate_samples = std::move(yaw_rate_samples);
     default_profile->clearance_scale = 1.0f;
@@ -102,7 +130,8 @@ public:
     stair_profile->constraints = {
       stair_vx, -stair_vx, stair_vy, stair_wz,
       0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    stair_profile->lateral_zero_above_speed = 0.0f;
+    stair_profile->lateral_forward_speed_samples = {0.0};
+    stair_profile->lateral_speed_samples = {stair_max_lateral_speed};
     stair_profile->yaw_forward_speed_samples = {0.0};
     stair_profile->yaw_rate_samples = {stair_max_yaw_rate};
     stair_profile->clearance_scale = 0.25f;
@@ -268,7 +297,7 @@ private:
     float yaw_limit = target_yaw_limit;
 
     const bool speed_coupled =
-      p.lateral_zero_above_speed > 0.0f || p.yaw_rate_samples.size() > 1;
+      p.lateral_speed_samples.size() > 1 || p.yaw_rate_samples.size() > 1;
     if (speed_coupled &&
       (std::abs(lateral.clamp(0.0f)) > lateral_limit || std::abs(yaw.clamp(0.0f)) > yaw_limit))
     {
@@ -278,17 +307,17 @@ private:
         std::max(forward.min, p.constraints.vx_min),
         std::min(forward.max, p.constraints.vx_max)};
       if (feasible_forward.min <= feasible_forward.max) {
-        if (p.lateral_zero_above_speed > 0.0f && lateral.clamp(0.0f) != 0.0f &&
-          feasible_forward.min <= p.lateral_zero_above_speed &&
-          feasible_forward.max >= -p.lateral_zero_above_speed)
-        {
-          feasible_forward.min = std::max(feasible_forward.min, -p.lateral_zero_above_speed);
-          feasible_forward.max = std::min(feasible_forward.max, p.lateral_zero_above_speed);
+        if (std::abs(lateral.clamp(0.0f)) > lateral_limit) {
+          vx = findForwardSpeedForEnvelope(
+            feasible_forward, previous_vx, std::abs(lateral.clamp(0.0f)),
+            p.lateral_forward_speed_samples, [&](float speed) {return lateralLimit(speed, p);});
         }
         vx = feasible_forward.clamp(vx);
         yaw_limit = yawLimit(vx, p);
         if (std::abs(yaw.clamp(0.0f)) > yaw_limit) {
-          vx = findForwardSpeedForYaw(feasible_forward, previous_vx, std::abs(yaw.clamp(0.0f)), p);
+          vx = findForwardSpeedForEnvelope(
+            feasible_forward, previous_vx, std::abs(yaw.clamp(0.0f)),
+            p.yaw_forward_speed_samples, [&](float speed) {return yawLimit(speed, p);});
           yaw_limit = yawLimit(vx, p);
         }
         lateral_limit = lateralLimit(vx, p);
@@ -307,44 +336,31 @@ private:
 
   static float lateralLimit(float vx, const models::MotionProfile & p)
   {
-    if (p.lateral_zero_above_speed > 0.0f && std::abs(vx) > p.lateral_zero_above_speed) {
-      return 0.0f;
-    }
-    return p.constraints.vy;
+    const auto result = static_cast<float>(models::detail::interpolateEnvelope(
+        std::abs(vx), p.lateral_forward_speed_samples, p.lateral_speed_samples));
+    return p.constraints.vy >= 0.0f ? std::min(result, p.constraints.vy) : result;
   }
 
   static float yawLimit(float vx, const models::MotionProfile & p)
   {
-    const double speed = std::abs(vx);
-    const auto & speeds = p.yaw_forward_speed_samples;
-    const auto & rates = p.yaw_rate_samples;
-    double limit = rates.back();
-    if (speed <= speeds.front()) {
-      limit = rates.front();
-    } else {
-      for (std::size_t i = 1; i < speeds.size(); ++i) {
-        if (speed <= speeds[i]) {
-          const double fraction = (speed - speeds[i - 1]) / (speeds[i] - speeds[i - 1]);
-          limit = rates[i - 1] + fraction * (rates[i] - rates[i - 1]);
-          break;
-        }
-      }
-    }
-    const auto result = static_cast<float>(limit);
+    const auto result = static_cast<float>(models::detail::interpolateEnvelope(
+        std::abs(vx), p.yaw_forward_speed_samples, p.yaw_rate_samples));
     return p.constraints.wz > 0.0f ? std::min(result, p.constraints.wz) : result;
   }
 
-  static float findForwardSpeedForYaw(
-    VelocityRange forward, float previous, float required_yaw, const models::MotionProfile & p)
+  template<typename LimitFn>
+  static float findForwardSpeedForEnvelope(
+    VelocityRange forward, float previous, float required_limit,
+    const std::vector<double> & speed_samples, LimitFn limit_fn)
   {
     float best_speed = forward.clamp(previous);
-    float best_limit = yawLimit(best_speed, p);
-    if (best_limit >= required_yaw) {
+    float best_limit = limit_fn(best_speed);
+    if (best_limit >= required_limit) {
       return best_speed;
     }
 
     const auto consider = [&](float speed) {
-        const float limit = yawLimit(speed, p);
+        const float limit = limit_fn(speed);
         if (limit > best_limit) {
           best_speed = speed;
           best_limit = limit;
@@ -355,8 +371,8 @@ private:
     consider(forward.min);
     consider(forward.max);
     consider(forward.clamp(0.0f));
-    for (const double sample : p.yaw_forward_speed_samples) {
-      if (best_limit >= required_yaw) {
+    for (const double sample : speed_samples) {
+      if (best_limit >= required_limit) {
         break;
       }
       const auto speed = static_cast<float>(sample);

@@ -205,6 +205,7 @@ private:
     guard_timeout_;
   double deadzone_x_, deadzone_y_;
   double cmd_min_effective_speed_;
+  double cmd_jx_max_, cmd_jy_max_, cmd_jz_max_;
   std::optional<int64_t> last_cmd_attempt_odom_stamp_ns_;
   double stop_range_, stop_clearance_, stop_clear_time_, stop_abort_timeout_;
   double final_approach_distance_;

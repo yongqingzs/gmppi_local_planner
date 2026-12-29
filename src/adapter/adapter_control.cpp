@@ -404,7 +404,6 @@ bool AdapterNode::alignHeading(
   }
   if (alignment != heading_alignment_) {
     controller_.reset();
-    executive_.reset();
     heading_alignment_ = alignment;
   }
   if (alignment == HeadingAlignment::None) {
@@ -529,7 +528,9 @@ void AdapterNode::updateExecutiveLimits()
 {
   executive_.updateLimits({controller_.getActiveConstraints(), controller_.getOmniEnvelopeModel(),
       speedCap(), deadzone_x_, deadzone_y_, cmd_min_effective_speed_,
-      controller_.getEffectiveSpeedLimits()});
+      controller_.getEffectiveSpeedLimits(),
+      {static_cast<float>(cmd_jx_max_), static_cast<float>(cmd_jy_max_),
+        static_cast<float>(cmd_jz_max_)}});
 }
 
 void AdapterNode::stop()

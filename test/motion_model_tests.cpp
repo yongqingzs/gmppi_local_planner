@@ -52,8 +52,9 @@ TEST_F(OmniEnvelopeTest, NormalEnvelopeIsSymmetricAndInterpolatesYaw)
   EXPECT_TRUE(model.isHolonomic());
   EXPECT_FALSE(model.isStairMode());
 
-  const std::vector<float> speeds{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f};
-  const std::vector<float> yaw_limits{1.5f, 1.25f, 1.0f, 0.75f, 0.5f, 0.5f};
+  const std::vector<float> speeds{0.0f, 0.5f, 0.8f, 0.9f, 1.0f, 1.5f, 2.0f, 2.5f};
+  const std::vector<float> lateral_limits{0.5f, 0.5f, 0.5f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f};
+  const std::vector<float> yaw_limits{1.5f, 1.25f, 1.1f, 1.05f, 1.0f, 0.75f, 0.5f, 0.5f};
   models::ControlSequence controls;
   controls.reset(2 * speeds.size() + 1);
   for (std::size_t i = 0; i < speeds.size(); ++i) {
@@ -72,13 +73,12 @@ TEST_F(OmniEnvelopeTest, NormalEnvelopeIsSymmetricAndInterpolatesYaw)
 
   for (std::size_t i = 0; i < speeds.size(); ++i) {
     SCOPED_TRACE(speeds[i]);
-    const float lateral_limit = speeds[i] <= 1.0f ? 0.5f : 0.0f;
     EXPECT_FLOAT_EQ(controls.vx(2 * i), speeds[i]);
     EXPECT_FLOAT_EQ(controls.vx(2 * i + 1), -speeds[i]);
-    EXPECT_FLOAT_EQ(controls.vy(2 * i), lateral_limit);
-    EXPECT_FLOAT_EQ(controls.vy(2 * i + 1), -lateral_limit);
-    EXPECT_FLOAT_EQ(controls.wz(2 * i), yaw_limits[i]);
-    EXPECT_FLOAT_EQ(controls.wz(2 * i + 1), -yaw_limits[i]);
+    EXPECT_NEAR(controls.vy(2 * i), lateral_limits[i], 1e-5f);
+    EXPECT_NEAR(controls.vy(2 * i + 1), -lateral_limits[i], 1e-5f);
+    EXPECT_NEAR(controls.wz(2 * i), yaw_limits[i], 1e-5f);
+    EXPECT_NEAR(controls.wz(2 * i + 1), -yaw_limits[i], 1e-5f);
   }
   EXPECT_FLOAT_EQ(controls.vy.back(), -0.25f);
   EXPECT_FLOAT_EQ(controls.wz.back(), 0.75f);
@@ -101,6 +101,89 @@ TEST_F(OmniEnvelopeTest, ConfiguredYawTableClampsAtBothEndpoints)
   EXPECT_FLOAT_EQ(controls.wz(0), 2.0f);
   EXPECT_FLOAT_EQ(controls.wz(1), 1.375f);
   EXPECT_FLOAT_EQ(controls.wz(2), 0.75f);
+}
+
+TEST_F(OmniEnvelopeTest, ConfiguredLateralTableInterpolatesClampsAndCouplesForwardSpeed)
+{
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.lateral_forward_speed_samples", std::vector<double>{0.0, 0.25, 0.55});
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.lateral_speed_samples", std::vector<double>{0.40, 0.25, 0.0});
+  node_->declare_parameter("mppic.OmniEnvelope.max_lateral_speed", 0.5);
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
+
+  const std::vector<float> speeds{0.0f, 0.125f, 0.25f, 0.40f, 0.55f, 0.80f};
+  const std::vector<float> expected_vy{0.40f, 0.325f, 0.25f, 0.125f, 0.0f, 0.0f};
+  models::ControlSequence controls;
+  controls.reset(2 * speeds.size());
+  for (std::size_t i = 0; i < speeds.size(); ++i) {
+    controls.vx(2 * i) = speeds[i];
+    controls.vx(2 * i + 1) = -speeds[i];
+    controls.vy(2 * i) = 1.0f;
+    controls.vy(2 * i + 1) = -1.0f;
+    controls.wz(2 * i) = 0.0f;
+    controls.wz(2 * i + 1) = 0.0f;
+  }
+
+  model.applyConstraints(controls);
+  for (std::size_t i = 0; i < speeds.size(); ++i) {
+    SCOPED_TRACE(speeds[i]);
+    EXPECT_NEAR(controls.vy(2 * i), expected_vy[i], 1e-5f);
+    EXPECT_NEAR(controls.vy(2 * i + 1), -expected_vy[i], 1e-5f);
+  }
+
+  // Profile constraints.vy caps the interpolated table value and updates maxPlanarSpeed().
+  auto capped = std::make_shared<models::MotionProfile>(*model.getDefaultProfile());
+  capped->constraints.vx_max = 0.25f;
+  capped->constraints.vx_min = -0.25f;
+  capped->constraints.vy = 0.20f;
+  capped->validate();
+  EXPECT_NEAR(capped->maxPlanarSpeed(), std::hypot(0.25, 0.20), 1e-6);
+
+  capped->constraints.vx_max = 0.80f;
+  capped->constraints.vy = 0.50f;
+  EXPECT_NEAR(capped->maxPlanarSpeed(), 0.80, 1e-6);
+
+  // Validation rejects mismatched, non-increasing, or negative lateral sample arrays.
+  auto bad = std::make_shared<models::MotionProfile>(*model.getDefaultProfile());
+  bad->lateral_speed_samples.pop_back();
+  EXPECT_THROW(bad->validate(), std::invalid_argument);
+  bad = std::make_shared<models::MotionProfile>(*model.getDefaultProfile());
+  bad->lateral_forward_speed_samples = {0.25, 0.25, 0.55};
+  EXPECT_THROW(bad->validate(), std::invalid_argument);
+  bad = std::make_shared<models::MotionProfile>(*model.getDefaultProfile());
+  bad->lateral_speed_samples = {0.40, -0.10, 0.0};
+  EXPECT_THROW(bad->validate(), std::invalid_argument);
+
+  // predict() holds back forward acceleration until lateral speed can decelerate along the taper.
+  const models::ControlConstraints limits{
+    1.5f, -1.5f, 0.5f, 1.5f, 1.0f, -1.0f, 1.0f, -0.5f, 1.0f};
+  model.initialize(limits, 0.2f);
+  models::State state;
+  state.reset(1, 2);
+  state.vx(0, 0) = 0.25f;
+  state.vy(0, 0) = 0.25f;
+  state.wz(0, 0) = 0.0f;
+  state.cvx.fill(0.55f);
+  state.cvy.fill(0.0f);
+  state.cwz.fill(0.0f);
+
+  model.predict(state);
+
+  // At step 0, vy can only drop from 0.25 to 0.15, where lateralLimit(0.25) = 0.25 >= 0.15
+  // while lateralLimit(0.45) = 0.0833 < 0.15. Forward speed must be held at 0.25 (not 0.45).
+  EXPECT_NEAR(state.cvx(0, 0), 0.25f, 1e-5f);
+  EXPECT_NEAR(state.cvy(0, 0), 0.15f, 1e-5f);
+  // At step 1, vy drops further to 0.05, allowing forward speed to advance within the envelope.
+  EXPECT_GT(state.cvx(0, 1), 0.25f);
+  const float step1_limit = std::clamp(
+    0.25f * (0.55f - state.cvx(0, 1)) / (0.55f - 0.25f), 0.0f, 0.25f);
+  EXPECT_LE(std::abs(state.cvy(0, 1)), step1_limit + 1e-5f);
+  // projectCommand() mirrors the same coupling.
+  const auto projected = model.projectCommand(
+    {0.55f, 0.0f, 0.0f}, {0.25f, 0.25f, 0.0f}, limits, 0.2f);
+  EXPECT_NEAR(projected.vx, state.cvx(0, 0), 1e-5f);
+  EXPECT_NEAR(projected.vy, state.cvy(0, 0), 1e-5f);
 }
 
 TEST_F(OmniEnvelopeTest, StairModeOverridesNormalEnvelopeAndCanBeToggled)
@@ -154,19 +237,19 @@ TEST_F(OmniEnvelopeTest, PredictRespectsAsymmetricAccelerationAndSpeedCoupledLim
   model.predict(state);
 
   const std::vector<models::Control> slowing{
-    {1.25f, 0.0f, 0.875f}, {1.0f, 0.25f, 1.0f},
-    {0.75f, 0.5f, 1.125f}, {0.5f, 0.5f, 1.25f}};
+    {1.25f, 0.0f, 0.875f}, {1.0f, 0.0f, 1.0f},
+    {0.75f, 0.25f, 1.125f}, {0.5f, 0.5f, 1.25f}};
   const std::vector<models::Control> speeding_up{
-    {1.0f, 0.25f, 0.8125f}, {1.0f, 0.125f, 0.75f},
-    {1.5f, 0.0f, 0.75f}, {2.0f, 0.0f, 0.5f}};
+    {0.875f, 0.25f, 0.8125f}, {0.875f, 0.125f, 0.8125f},
+    {1.375f, 0.0f, 0.8125f}, {1.875f, 0.0f, 0.5625f}};
   for (std::size_t i = 0; i < 4; ++i) {
     const float sign = i % 2 == 0 ? 1.0f : -1.0f;
     const auto & expected = i < 2 ? slowing : speeding_up;
     for (std::size_t j = 0; j < expected.size(); ++j) {
       SCOPED_TRACE(::testing::Message() << "batch " << i << ", control " << j);
-      EXPECT_FLOAT_EQ(state.cvx(i, j), sign * expected[j].vx);
-      EXPECT_FLOAT_EQ(state.cvy(i, j), sign * expected[j].vy);
-      EXPECT_FLOAT_EQ(state.cwz(i, j), sign * expected[j].wz);
+      EXPECT_NEAR(state.cvx(i, j), sign * expected[j].vx, 1e-5f);
+      EXPECT_NEAR(state.cvy(i, j), sign * expected[j].vy, 1e-5f);
+      EXPECT_NEAR(state.cwz(i, j), sign * expected[j].wz, 1e-5f);
       if (j + 1 < expected.size()) {
         EXPECT_FLOAT_EQ(state.vx(i, j + 1), state.cvx(i, j));
         EXPECT_FLOAT_EQ(state.vy(i, j + 1), state.cvy(i, j));
@@ -279,7 +362,8 @@ TEST_F(OmniEnvelopeTest, SwitchesBetweenNamedMotionProfilesAndValidates)
   auto rough = std::make_shared<models::MotionProfile>();
   rough->name = "rough";
   rough->constraints = {0.8f, -0.2f, 0.3f, 0.9f, 1.0f, -1.0f, 1.0f, -1.0f, 1.5f};
-  rough->lateral_zero_above_speed = 0.0f;
+  rough->lateral_forward_speed_samples = {0.0};
+  rough->lateral_speed_samples = {0.3};
   rough->yaw_forward_speed_samples = {0.0, 0.4, 0.8};
   rough->yaw_rate_samples = {0.9, 0.6, 0.3};
   rough->clearance_scale = 1.5f;
@@ -542,4 +626,37 @@ TEST(MotionModelTests, AckermannReversingTest)
 
   // Check it cleanly destructs
   model.reset();
+}
+
+TEST_F(OmniEnvelopeTest, RejectsNonMonotonicEnvelopeSamples)
+{
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.lateral_forward_speed_samples", std::vector<double>{0.0, 0.5, 1.0});
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.lateral_speed_samples", std::vector<double>{0.2, 0.5, 0.0});
+  EXPECT_THROW(OmniEnvelopeMotionModel(&parameters_, "mppic"), std::invalid_argument);
+
+  models::MotionProfile profile;
+  profile.constraints = {2.0f, -0.25f, 0.5f, 1.5f, 1.2f, -1.6f, 1.2f, -1.2f, 2.5f};
+  profile.lateral_forward_speed_samples = {0.0, 0.5, 1.0};
+  profile.lateral_speed_samples = {0.2, 0.5, 0.0};
+  EXPECT_THROW(profile.validate(), std::invalid_argument);
+
+  profile.lateral_speed_samples = {0.5, 0.5, 0.0};
+  profile.yaw_forward_speed_samples = {0.0, 1.0, 2.0};
+  profile.yaw_rate_samples = {1.0, 1.5, 0.5};
+  EXPECT_THROW(profile.validate(), std::invalid_argument);
+}
+
+TEST_F(OmniEnvelopeTest, MaxPlanarSpeedEvaluatesInteriorEnvelopeKnots)
+{
+  models::MotionProfile profile;
+  profile.constraints = {0.9f, -0.25f, 0.5f, 1.5f, 1.2f, -1.6f, 1.2f, -1.2f, 2.5f};
+  profile.lateral_forward_speed_samples = {0.0, 0.8, 1.0};
+  profile.lateral_speed_samples = {0.5, 0.5, 0.0};
+  profile.yaw_forward_speed_samples = {0.0, 1.0, 2.0};
+  profile.yaw_rate_samples = {1.5, 1.0, 0.5};
+  EXPECT_NO_THROW(profile.validate());
+  // At vx = 0.8, vy = 0.5 -> hypot(0.8, 0.5) = 0.9434 > hypot(0.9, 0.25) = 0.9341.
+  EXPECT_NEAR(profile.maxPlanarSpeed(), std::hypot(0.8, 0.5), 1e-6);
 }

@@ -17,18 +17,21 @@ struct EffectiveSpeedLimits
   bool enabled() const noexcept {return linear > 0.0f || angular > 0.0f;}
 };
 
-// Apply only to kinematic output. Keep the underlying control continuous.
+// Apply startup deadzone only to kinematic output; keep the underlying control continuous.
+// Once planar linear speed is active, small angular corrections pass through unclipped.
 inline void applyEffectiveSpeedDeadzone(
   float & vx, float & vy, float & wz, const EffectiveSpeedLimits & limits) noexcept
 {
-  if (limits.linear > 0.0f && std::abs(vx) < limits.linear &&
-    std::abs(vy) < limits.linear && std::hypot(vx, vy) < limits.linear)
-  {
+  const bool linear_in_deadzone = limits.linear > 0.0f ?
+    (std::abs(vx) < limits.linear && std::abs(vy) < limits.linear &&
+    std::hypot(vx, vy) < limits.linear) :
+    (vx == 0.0f && vy == 0.0f);
+  if (linear_in_deadzone) {
     vx = 0.0f;
     vy = 0.0f;
-  }
-  if (limits.angular > 0.0f && std::abs(wz) < limits.angular) {
-    wz = 0.0f;
+    if (limits.angular > 0.0f && std::abs(wz) < limits.angular) {
+      wz = 0.0f;
+    }
   }
 }
 

@@ -28,6 +28,13 @@ public:
   using Clock = std::chrono::steady_clock;
   static constexpr auto period = std::chrono::milliseconds(20);
 
+  struct JerkLimits
+  {
+    float vx{0.0f};  // m/s^3 (<= 0 disables jerk limiting)
+    float vy{0.0f};  // m/s^3
+    float wz{0.0f};  // rad/s^3
+  };
+
   struct Limits
   {
     models::ControlConstraints constraints;
@@ -37,6 +44,7 @@ public:
     double deadzone_y;
     double min_effective_speed;
     models::EffectiveSpeedLimits effective_speed;
+    JerkLimits jerk_limits{};
   };
 
   void updateLimits(Limits limits)
@@ -80,6 +88,7 @@ public:
     failed_ = !limits_.effective_speed.enabled();
     if (!failed_) {
       last_ = {};
+      last_accel_ = {};
     }
   }
 
@@ -139,7 +148,15 @@ public:
     if (!enabled_) {
       return;
     }
-    last_ = next(now);
+    const float step_dt = (last_tick_at_ != Clock::time_point{} && now > last_tick_at_) ?
+      std::clamp(std::chrono::duration<float>(now - last_tick_at_).count(), 0.005f, 0.05f) : dt;
+    const auto next_cmd = next(now, step_dt);
+    last_tick_at_ = now;
+    last_accel_ = {
+      (next_cmd.vx - last_.vx) / step_dt,
+      (next_cmd.vy - last_.vy) / step_dt,
+      (next_cmd.wz - last_.wz) / step_dt};
+    last_ = next_cmd;
     auto output = last_;
     if (limits_.effective_speed.enabled()) {
       models::applyEffectiveSpeedDeadzone(output.vx, output.vy, output.wz, limits_.effective_speed);
@@ -174,8 +191,10 @@ private:
   void clearPlan()
   {
     planned_at_ = {};
+    last_tick_at_ = {};
     sequence_.reset(0);
     last_ = {};
+    last_accel_ = {};
     failed_ = false;
   }
 
@@ -186,10 +205,37 @@ private:
     }
   }
 
-  static float slew(float target, float previous, float braking, float accelerating)
+  static float slew(
+    float target, float previous, float braking, float accelerating, float step_dt)
   {
-    return std::clamp(target, previous + dt * (previous > 0.0f ? braking : -accelerating),
-      previous + dt * (previous < 0.0f ? -braking : accelerating));
+    return std::clamp(target, previous + step_dt * (previous > 0.0f ? braking : -accelerating),
+      previous + step_dt * (previous < 0.0f ? -braking : accelerating));
+  }
+
+  static float limitJerk(
+    float target, float previous, float prev_accel, float max_jerk, float step_dt)
+  {
+    if (max_jerk <= 0.0f) {
+      return target;
+    }
+    const double dt_d = static_cast<double>(step_dt);
+    const double da_max = static_cast<double>(max_jerk) * dt_d;
+    const double error = static_cast<double>(target) - static_cast<double>(previous);
+    const double abs_error = std::abs(error);
+    const double step_v = da_max * dt_d;
+    // Exact discrete braking bound: for a = (n + f) * da_max with integer n >= 0 and f in [0, 1),
+    // the minimum velocity change to decelerate to a = 0 at max_jerk is
+    // S(a) = (n + 1) * (a - 0.5 * n * da_max) * step_dt, which is continuous and piecewise linear.
+    // Solving S(a_brake) = |error| yields zero overshoot and exact convergence.
+    const double n = std::floor(0.5 * (-1.0 + std::sqrt(1.0 + 8.0 * abs_error / step_v)));
+    const double a_brake = abs_error / ((n + 1.0) * dt_d) + 0.5 * n * da_max;
+    const double a_mag = std::min(abs_error / dt_d, a_brake);
+    const double desired_accel = std::copysign(a_mag, error);
+    const double limited_accel = std::clamp(
+      desired_accel,
+      static_cast<double>(prev_accel) - da_max,
+      static_cast<double>(prev_accel) + da_max);
+    return previous + static_cast<float>(limited_accel * dt_d);
   }
 
   models::Control bound(models::Control command) const
@@ -206,13 +252,13 @@ private:
     return limits_.model ? limits_.model->clampCommand(command) : command;
   }
 
-  models::Control next(Clock::time_point now)
+  models::Control next(Clock::time_point now, float step_dt)
   {
     const auto & c = limits_.constraints;
     if (failed_) {
-      return bound({slew(0.0f, last_.vx, c.ax_min, c.ax_max),
-                 slew(0.0f, last_.vy, c.ay_min, c.ay_max),
-                 slew(0.0f, last_.wz, -c.az_max, c.az_max)});
+      return bound({slew(0.0f, last_.vx, c.ax_min, c.ax_max, step_dt),
+                 slew(0.0f, last_.vy, c.ay_min, c.ay_max, step_dt),
+                 slew(0.0f, last_.wz, -c.az_max, c.az_max, step_dt)});
     }
     expirePlan(now);
     if (planned_at_ == Clock::time_point{}) {
@@ -223,7 +269,7 @@ private:
     const double position = std::min(age / model_dt_, static_cast<double>(sequence_.vx.size() - 1));
     const auto first = static_cast<std::size_t>(position);
     const auto second = std::min(first + 1, sequence_.vx.size() - 1);
-    const float fraction = position - first;
+    const float fraction = static_cast<float>(position - static_cast<double>(first));
     const auto sample = [&](const auto & axis) {
         return axis(first) + fraction * (axis(second) - axis(first));
       };
@@ -239,7 +285,7 @@ private:
     }
 
     if (age >= 0.15) {
-      const auto remaining_speed = std::max(0.0f, std::abs(last_.vx) + dt * c.ax_min);
+      const auto remaining_speed = std::max(0.0f, std::abs(last_.vx) + step_dt * c.ax_min);
       target.vx = last_.vx >= 0.0f ? std::clamp(target.vx, 0.0f, remaining_speed) :
         std::clamp(target.vx, -remaining_speed, 0.0f);
       const auto fade = static_cast<float>(std::clamp((0.30 - age) / 0.20, 0.0, 1.0));
@@ -259,20 +305,27 @@ private:
       }
     }
 
+    const auto & j = limits_.jerk_limits;
+    target.vx = limitJerk(target.vx, last_.vx, last_accel_.vx, j.vx, step_dt);
+    target.vy = limitJerk(target.vy, last_.vy, last_accel_.vy, j.vy, step_dt);
+    target.wz = limitJerk(target.wz, last_.wz, last_accel_.wz, j.wz, step_dt);
+
     // Slew through the deadzone on ramps. Enforce the hard limits again if they changed.
     if (limits_.model) {
-      return bound(limits_.model->projectCommand(target, last_, c, dt));
+      return bound(limits_.model->projectCommand(target, last_, c, step_dt));
     }
-    return bound({slew(target.vx, last_.vx, c.ax_min, c.ax_max),
-               slew(target.vy, last_.vy, c.ay_min, c.ay_max),
-               slew(target.wz, last_.wz, -c.az_max, c.az_max)});
+    return bound({slew(target.vx, last_.vx, c.ax_min, c.ax_max, step_dt),
+               slew(target.vy, last_.vy, c.ay_min, c.ay_max, step_dt),
+               slew(target.wz, last_.wz, -c.az_max, c.az_max, step_dt)});
   }
 
   std::mutex mutex_;
   Limits limits_{};
   models::ControlSequence sequence_;
   models::Control last_{};
+  models::Control last_accel_{};
   Clock::time_point planned_at_{};
+  Clock::time_point last_tick_at_{};
   double model_dt_{};
   bool outside_goal_{false};
   bool enabled_{false};

@@ -128,6 +128,10 @@ AdapterNode::AdapterNode()
     throw std::invalid_argument("invalid parameter cmd_smoothing_alpha");
   }
   cmd_min_effective_speed_ = positive("cmd_min_effective_speed", 0.0, true, true);
+  constexpr CmdVelExecutive::JerkLimits default_jerk{};
+  cmd_jx_max_ = positive("cmd_jx_max", static_cast<double>(default_jerk.vx), true, true);
+  cmd_jy_max_ = positive("cmd_jy_max", static_cast<double>(default_jerk.vy), true, true);
+  cmd_jz_max_ = positive("cmd_jz_max", static_cast<double>(default_jerk.wz), true, true);
   goal_checker_.xy = positive("terminal_xy_tolerance", 0.1);
   goal_checker_.yaw = positive("terminal_yaw_tolerance", 0.08726646);
   stop_range_ = positive("obstacle_stop_detection_range", 2.5);

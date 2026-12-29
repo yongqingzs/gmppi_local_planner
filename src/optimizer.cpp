@@ -250,7 +250,12 @@ void Optimizer::buildMotionProfiles()
       getFloat("az_max", profile.constraints.az_max);
       getFloat("min_effective_linear_speed", profile.effective_speed.linear);
       getFloat("min_effective_angular_speed", profile.effective_speed.angular);
-      getFloat("lateral_zero_above_speed", profile.lateral_zero_above_speed);
+      declareOrGetProfileParam(
+        node, prefix + "lateral_forward_speed_samples",
+        profile.lateral_forward_speed_samples, profile.lateral_forward_speed_samples, overrides);
+      declareOrGetProfileParam(
+        node, prefix + "lateral_speed_samples",
+        profile.lateral_speed_samples, profile.lateral_speed_samples, overrides);
       declareOrGetProfileParam(
         node, prefix + "yaw_forward_speed_samples",
         profile.yaw_forward_speed_samples, profile.yaw_forward_speed_samples, overrides);
@@ -278,12 +283,14 @@ void Optimizer::buildMotionProfiles()
   default_profile.clearance_scale = 1.0f;
   if (envelope_model) {
     const auto & env = *envelope_model->getDefaultProfile();
-    default_profile.lateral_zero_above_speed = env.lateral_zero_above_speed;
+    default_profile.lateral_forward_speed_samples = env.lateral_forward_speed_samples;
+    default_profile.lateral_speed_samples = env.lateral_speed_samples;
     default_profile.constraints.vy = std::min(default_profile.constraints.vy, env.constraints.vy);
     default_profile.yaw_forward_speed_samples = env.yaw_forward_speed_samples;
     default_profile.yaw_rate_samples = env.yaw_rate_samples;
   } else {
-    default_profile.lateral_zero_above_speed = 0.0f;
+    default_profile.lateral_forward_speed_samples = {0.0};
+    default_profile.lateral_speed_samples = {static_cast<double>(default_profile.constraints.vy)};
     default_profile.yaw_forward_speed_samples = {0.0};
     default_profile.yaw_rate_samples = {static_cast<double>(default_profile.constraints.wz)};
   }
@@ -324,7 +331,8 @@ void Optimizer::buildMotionProfiles()
       stair.constraints.vx_min = std::max(stair.constraints.vx_min, legacy.constraints.vx_min);
       stair.constraints.vy = std::min(stair.constraints.vy, legacy.constraints.vy);
       stair.constraints.wz = std::min(stair.constraints.wz, legacy.constraints.wz);
-      stair.lateral_zero_above_speed = 0.0f;
+      stair.lateral_forward_speed_samples = {0.0};
+      stair.lateral_speed_samples = {static_cast<double>(stair.constraints.vy)};
       stair.yaw_forward_speed_samples = {0.0};
       stair.yaw_rate_samples = {static_cast<double>(stair.constraints.wz)};
     }

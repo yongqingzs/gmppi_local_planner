@@ -15,6 +15,7 @@
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
 #include "gmppi_local_planner/models/control_sequence.hpp"
+#include "gmppi_local_planner/models/effective_speed.hpp"
 #include "gmppi_local_planner/models/path.hpp"
 #include "gmppi_local_planner/models/state.hpp"
 #include "gmppi_local_planner/models/trajectories.hpp"
@@ -146,4 +147,80 @@ TEST(ModelsTest, TrajectoriesTest)
   EXPECT_EQ(trajectories.x.shape(1), 40u);
   EXPECT_EQ(trajectories.y.shape(1), 40u);
   EXPECT_EQ(trajectories.yaws.shape(1), 40u);
+}
+
+TEST(ModelsTest, EffectiveSpeedDeadzoneAppliesOnlyAtStartup)
+{
+  const EffectiveSpeedLimits limits{0.15f, 0.15f};
+
+  // Moving: small angular corrections pass through unclipped.
+  float vx = 0.30f, vy = 0.0f, wz = 0.05f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, limits);
+  EXPECT_FLOAT_EQ(vx, 0.30f);
+  EXPECT_FLOAT_EQ(vy, 0.0f);
+  EXPECT_FLOAT_EQ(wz, 0.05f);
+
+  vx = 0.11f;
+  vy = 0.11f;
+  wz = -0.14f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, limits);
+  EXPECT_FLOAT_EQ(vx, 0.11f);
+  EXPECT_FLOAT_EQ(vy, 0.11f);
+  EXPECT_FLOAT_EQ(wz, -0.14f);
+
+  // Stationary or linear speed inside deadzone: zero linear and small angular.
+  vx = 0.10f;
+  vy = 0.10f;
+  wz = 0.14f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, limits);
+  EXPECT_FLOAT_EQ(vx, 0.0f);
+  EXPECT_FLOAT_EQ(vy, 0.0f);
+  EXPECT_FLOAT_EQ(wz, 0.0f);
+
+  // Stationary with angular at/above threshold: keep angular.
+  vx = 0.0f;
+  vy = 0.0f;
+  wz = 0.15f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, limits);
+  EXPECT_FLOAT_EQ(vx, 0.0f);
+  EXPECT_FLOAT_EQ(vy, 0.0f);
+  EXPECT_FLOAT_EQ(wz, 0.15f);
+
+  vx = 0.05f;
+  vy = 0.0f;
+  wz = -0.15f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, limits);
+  EXPECT_FLOAT_EQ(vx, 0.0f);
+  EXPECT_FLOAT_EQ(vy, 0.0f);
+  EXPECT_FLOAT_EQ(wz, -0.15f);
+
+  // Angular-only deadzone: clips when stationary, passes through when moving.
+  const EffectiveSpeedLimits angular_only{0.0f, 0.15f};
+  vx = 0.0f;
+  vy = 0.0f;
+  wz = 0.10f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, angular_only);
+  EXPECT_FLOAT_EQ(wz, 0.0f);
+
+  vx = 0.0f;
+  vy = 0.0f;
+  wz = -0.15f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, angular_only);
+  EXPECT_FLOAT_EQ(wz, -0.15f);
+
+  vx = 0.01f;
+  vy = 0.0f;
+  wz = 0.05f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, angular_only);
+  EXPECT_FLOAT_EQ(vx, 0.01f);
+  EXPECT_FLOAT_EQ(wz, 0.05f);
+
+  // Disabled limits leave all components unchanged.
+  vx = 0.02f;
+  vy = -0.01f;
+  wz = 0.03f;
+  applyEffectiveSpeedDeadzone(vx, vy, wz, {});
+  EXPECT_FLOAT_EQ(vx, 0.02f);
+  EXPECT_FLOAT_EQ(vy, -0.01f);
+  EXPECT_FLOAT_EQ(wz, 0.03f);
 }

@@ -9,6 +9,10 @@ gmppi_local_planner_node:
     cmd_smoothing_alpha: 0.5
     # The D1M-B gait needs an effective speed above 0.15 m/s.
     cmd_min_effective_speed: 0.17
+    # Maximum cmd_vel jerk (m/s^3, rad/s^3); 0.0 disables jerk limiting.
+    cmd_jx_max: 0.0
+    cmd_jy_max: 0.0
+    cmd_jz_max: 0.0
     odom_timeout: 0.5
     terrain_timeout: 0.4
     localization_health_required: true
@@ -84,7 +88,8 @@ gmppi_local_planner_node:
       # positive values enable multi-floor 3D separation.
       max_vertical_distance: 0.0
       OmniEnvelope:
-        lateral_zero_above_speed: 1.0
+        lateral_forward_speed_samples: [0.0, 0.8, 1.0]
+        lateral_speed_samples: [0.5, 0.5, 0.0]
         max_lateral_speed: 0.5
         yaw_forward_speed_samples: [0.0, 1.0, 2.0]
         yaw_rate_samples: [1.5, 1.0, 0.5]

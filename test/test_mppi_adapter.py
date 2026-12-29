@@ -430,8 +430,6 @@ class TestMppiAdapter(unittest.TestCase):
                 self.assertTrue(adapter.wait(adapter.moving))
                 cmd = adapter.cmd
                 self.assertGreaterEqual(math.hypot(cmd.linear.x, cmd.linear.y), 0.15)
-                if cmd.angular.z:
-                    self.assertGreaterEqual(abs(cmd.angular.z), 0.15)
 
     def test_cmd_odom_jitter_keeps_every_plan(self):
         """Accept each 97–103 ms odometry interval and publish one plan per frame."""
@@ -1853,7 +1851,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.profiles.rough.vx_max': 0.8,
             'FollowPath.profiles.rough.vy_max': 0.2,
             'FollowPath.profiles.rough.wz_max': 0.9,
-            'FollowPath.profiles.rough.lateral_zero_above_speed': 0.0,
+            'FollowPath.profiles.rough.lateral_forward_speed_samples': '[0.0]',
+            'FollowPath.profiles.rough.lateral_speed_samples': '[0.2]',
             'FollowPath.profiles.rough.clearance_scale': 1.25,
             'gait_profile_map.rough': '[12]',
         }
