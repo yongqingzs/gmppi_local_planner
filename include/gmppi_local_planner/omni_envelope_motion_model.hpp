@@ -203,28 +203,46 @@ public:
     float dt) const
   {
     const auto profile = getProfile();
+    return projectCommand(target, previous, limits, dt, *profile);
+  }
+
+  models::Control projectCommand(
+    models::Control target, models::Control previous, const models::ControlConstraints & limits,
+    float dt, const models::MotionProfile & profile) const
+  {
     const auto forward = accelerationRange(previous.vx, dt * limits.ax_min, dt * limits.ax_max);
     const auto lateral = accelerationRange(previous.vy, dt * limits.ay_min, dt * limits.ay_max);
     const float yaw_delta = dt * limits.az_max;
     return projectStep(
       target, previous.vx, forward, lateral,
-      {previous.wz - yaw_delta, previous.wz + yaw_delta}, *profile);
+      {previous.wz - yaw_delta, previous.wz + yaw_delta}, profile);
   }
 
   models::Control clampCommand(models::Control command) const
   {
     const auto profile = getProfile();
-    const auto & p = *profile;
-    command.vx = std::clamp(command.vx, p.constraints.vx_min, p.constraints.vx_max);
-    command.vy = clampMagnitude(command.vy, lateralLimit(command.vx, p));
-    command.wz = clampMagnitude(command.wz, yawLimit(command.vx, p));
+    return clampCommand(command, *profile);
+  }
+
+  models::Control clampCommand(
+    models::Control command, const models::MotionProfile & profile) const
+  {
+    command.vx = std::clamp(command.vx, profile.constraints.vx_min, profile.constraints.vx_max);
+    command.vy = clampMagnitude(command.vy, lateralLimit(command.vx, profile));
+    command.wz = clampMagnitude(command.wz, yawLimit(command.vx, profile));
     return command;
   }
 
   void predict(models::State & state) override
   {
+    predictRows(state, state.vx.shape(0));
+  }
+
+  void predictRows(models::State & state, std::size_t row_count)
+  {
     const auto steps = state.vx.shape(1);
-    if (steps == 0) {
+    const auto rows = std::min(row_count, state.vx.shape(0));
+    if (steps == 0 || rows == 0) {
       return;
     }
 
@@ -236,7 +254,7 @@ public:
     const float min_delta_vy = model_dt_ * control_constraints_.ay_min;
     const float max_delta_wz = model_dt_ * control_constraints_.az_max;
 
-    for (std::size_t i = 0; i < state.vx.shape(0); ++i) {
+    for (std::size_t i = 0; i < rows; ++i) {
       float vx = state.vx(i, 0);
       float vy = state.vy(i, 0);
       float wz = state.wz(i, 0);

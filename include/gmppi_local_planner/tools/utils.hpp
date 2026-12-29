@@ -490,8 +490,11 @@ inline void savitskyGolayFilter(
   const models::OptimizerSettings & settings)
 {
   // Savitzky-Golay Quadratic, 9-point Coefficients
-  xt::xtensor<float, 1> filter = {-21.0, 14.0, 39.0, 54.0, 59.0, 54.0, 39.0, 14.0, -21.0};
-  filter /= 231.0;
+  constexpr float c0 = -21.0f / 231.0f;
+  constexpr float c1 = 14.0f / 231.0f;
+  constexpr float c2 = 39.0f / 231.0f;
+  constexpr float c3 = 54.0f / 231.0f;
+  constexpr float c4 = 59.0f / 231.0f;
 
   // Too short to smooth meaningfully
   const unsigned int num_sequences = control_sequence.vx.shape(0) - 1;
@@ -499,26 +502,32 @@ inline void savitskyGolayFilter(
     return;
   }
 
-  auto applyFilter = [&](const xt::xtensor<float, 1> & data) -> float {
-      return xt::sum(data * filter, {0}, immediate)();
+  auto applyFilter = [](
+    const float pt_m4, const float pt_m3, const float pt_m2, const float pt_m1,
+    const float pt, const float pt_p1, const float pt_p2, const float pt_p3,
+    const float pt_p4) -> float
+    {
+      return c0 * pt_m4 + c1 * pt_m3 + c2 * pt_m2 + c3 * pt_m1 +
+             c4 * pt +
+             c3 * pt_p1 + c2 * pt_p2 + c1 * pt_p3 + c0 * pt_p4;
     };
 
   auto applyFilterOverAxis =
-    [&](xt::xtensor<float, 1> & sequence, const xt::xtensor<float, 1> & initial_sequence,
+    [&](xt::xtensor<float, 1> & sequence,
     const float hist_0, const float hist_1, const float hist_2, const float hist_3) -> void
     {
       float pt_m4 = hist_0;
       float pt_m3 = hist_1;
       float pt_m2 = hist_2;
       float pt_m1 = hist_3;
-      float pt = initial_sequence(0);
-      float pt_p1 = initial_sequence(1);
-      float pt_p2 = initial_sequence(2);
-      float pt_p3 = initial_sequence(3);
-      float pt_p4 = initial_sequence(4);
+      float pt = sequence(0);
+      float pt_p1 = sequence(1);
+      float pt_p2 = sequence(2);
+      float pt_p3 = sequence(3);
+      float pt_p4 = sequence(4);
 
       for (unsigned int idx = 0; idx != num_sequences; idx++) {
-        sequence(idx) = applyFilter({pt_m4, pt_m3, pt_m2, pt_m1, pt, pt_p1, pt_p2, pt_p3, pt_p4});
+        sequence(idx) = applyFilter(pt_m4, pt_m3, pt_m2, pt_m1, pt, pt_p1, pt_p2, pt_p3, pt_p4);
         pt_m4 = pt_m3;
         pt_m3 = pt_m2;
         pt_m2 = pt_m1;
@@ -529,24 +538,23 @@ inline void savitskyGolayFilter(
         pt_p3 = pt_p4;
 
         if (idx + 5 < num_sequences) {
-          pt_p4 = initial_sequence(idx + 5);
+          pt_p4 = sequence(idx + 5);
         } else {
           // Return the last point
-          pt_p4 = initial_sequence(num_sequences);
+          pt_p4 = sequence(num_sequences);
         }
       }
     };
 
-  // Filter trajectories
-  const models::ControlSequence initial_control_sequence = control_sequence;
+  // Filter trajectories in place (reads are always strictly ahead of writes)
   applyFilterOverAxis(
-    control_sequence.vx, initial_control_sequence.vx, control_history[0].vx,
+    control_sequence.vx, control_history[0].vx,
     control_history[1].vx, control_history[2].vx, control_history[3].vx);
   applyFilterOverAxis(
-    control_sequence.vy, initial_control_sequence.vy, control_history[0].vy,
+    control_sequence.vy, control_history[0].vy,
     control_history[1].vy, control_history[2].vy, control_history[3].vy);
   applyFilterOverAxis(
-    control_sequence.wz, initial_control_sequence.wz, control_history[0].wz,
+    control_sequence.wz, control_history[0].wz,
     control_history[1].wz, control_history[2].wz, control_history[3].wz);
 
   // Update control history

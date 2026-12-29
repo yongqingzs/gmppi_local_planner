@@ -14,6 +14,7 @@
 
 #include "gmppi_local_planner/tools/noise_generator.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <xtensor/xmath.hpp>
@@ -68,11 +69,40 @@ void NoiseGenerator::setNoisedControls(
   models::State & state,
   const models::ControlSequence & control_sequence)
 {
+  setNoisedControls(state, control_sequence, state.cvx.shape(0));
+}
+
+void NoiseGenerator::setNoisedControls(
+  models::State & state,
+  const models::ControlSequence & control_sequence,
+  std::size_t row_count)
+{
   std::unique_lock<std::mutex> guard(noise_lock_);
 
-  xt::noalias(state.cvx) = control_sequence.vx + noises_vx_;
-  xt::noalias(state.cvy) = control_sequence.vy + noises_vy_;
-  xt::noalias(state.cwz) = control_sequence.wz + noises_wz_;
+  const std::size_t rows = std::min(row_count, state.cvx.shape(0));
+  const std::size_t cols = state.cvx.shape(1);
+  if (rows == 0 || cols == 0) {
+    return;
+  }
+
+  const float * __restrict__ seq_vx = control_sequence.vx.data();
+  const float * __restrict__ seq_vy = control_sequence.vy.data();
+  const float * __restrict__ seq_wz = control_sequence.wz.data();
+  const float * __restrict__ noise_vx = noises_vx_.data();
+  const float * __restrict__ noise_vy = noises_vy_.data();
+  const float * __restrict__ noise_wz = noises_wz_.data();
+  float * __restrict__ dst_vx = state.cvx.data();
+  float * __restrict__ dst_vy = state.cvy.data();
+  float * __restrict__ dst_wz = state.cwz.data();
+
+  for (std::size_t r = 0; r < rows; ++r) {
+    const std::size_t offset = r * cols;
+    for (std::size_t t = 0; t < cols; ++t) {
+      dst_vx[offset + t] = seq_vx[t] + noise_vx[offset + t];
+      dst_vy[offset + t] = seq_vy[t] + noise_vy[offset + t];
+      dst_wz[offset + t] = seq_wz[t] + noise_wz[offset + t];
+    }
+  }
 }
 
 void NoiseGenerator::reset(models::OptimizerSettings & settings, bool is_holonomic)

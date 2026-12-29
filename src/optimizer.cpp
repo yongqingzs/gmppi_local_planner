@@ -30,6 +30,8 @@
 #include <xtensor/xrandom.hpp>
 #include <xtensor/xnoalias.hpp>
 
+#include "xsimd/xsimd.hpp"
+
 #include "nav2_core/controller_exceptions.hpp"
 #include "nav2_costmap_2d/costmap_filters/filter_values.hpp"
 
@@ -412,6 +414,7 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
   }
 
   costs_ = xt::zeros<float>({settings_.batch_size});
+  softmax_weights_.assign(settings_.batch_size, 0.0f);
   generated_trajectories_.reset(settings_.batch_size, settings_.time_steps);
 
   noise_generator_.reset(settings_, isHolonomic());
@@ -495,11 +498,11 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
 void Optimizer::optimize()
 {
   for (size_t i = 0; i < settings_.iteration_count; ++i) {
+    critics_data_.iteration = i;
     generateNoisedTrajectories();
     // Each batch needs fresh costs and collision status for its own trajectories.
     costs_.fill(0.0f);
     critics_data_.fail_flag = false;
-    critics_data_.iteration = i;
     critic_manager_.evalTrajectoriesScores(critics_data_);
     if (critics_data_.fail_flag) {
       continue;
@@ -560,22 +563,21 @@ void Optimizer::prepare(
 
 void Optimizer::shiftControlSequence()
 {
-  using namespace xt::placeholders;  // NOLINT
-  control_sequence_.vx = xt::roll(control_sequence_.vx, -1);
-  control_sequence_.wz = xt::roll(control_sequence_.wz, -1);
+  const std::size_t size = control_sequence_.vx.size();
+  if (size < 2) {
+    return;
+  }
 
+  auto shift = [size](xt::xtensor<float, 1> & seq) {
+      float * data = seq.data();
+      std::memmove(data, data + 1, (size - 1) * sizeof(float));
+      data[size - 1] = data[size - 2];
+    };
 
-  xt::view(control_sequence_.vx, -1) =
-    xt::view(control_sequence_.vx, -2);
-
-  xt::view(control_sequence_.wz, -1) =
-    xt::view(control_sequence_.wz, -2);
-
-
+  shift(control_sequence_.vx);
+  shift(control_sequence_.wz);
   if (isHolonomic()) {
-    control_sequence_.vy = xt::roll(control_sequence_.vy, -1);
-    xt::view(control_sequence_.vy, -1) =
-      xt::view(control_sequence_.vy, -2);
+    shift(control_sequence_.vy);
   }
 }
 
@@ -631,6 +633,7 @@ void Optimizer::prepareFrenetReference()
 
   const auto & limits = settings_.constraints;
   const auto * envelope = dynamic_cast<const OmniEnvelopeMotionModel *>(motion_model_.get());
+  const auto profile = envelope != nullptr ? envelope->getProfile() : nullptr;
   const float lateral_accel = std::max(0.1f, settings_.frenet_lateral_acceleration);
   for (int i = last; i >= 0; --i) {
     constexpr int radius = 2;
@@ -641,11 +644,13 @@ void Optimizer::prepareFrenetReference()
     ref[i].curvature = curvature;
     const float k = std::abs(curvature) + 1e-4f;
     float speed = std::min({limits.vx_max, limits.wz / k, std::sqrt(lateral_accel / k)});
-    if (envelope != nullptr && envelope->clampCommand({speed, 0.0f, speed * k}).wz < speed * k) {
+    if (envelope != nullptr &&
+      envelope->clampCommand({speed, 0.0f, speed * k}, *profile).wz < speed * k)
+    {
       float low = 0.0f;
       for (int step = 0; step < 7; ++step) {
         const float mid = (low + speed) * 0.5f;
-        const auto projected = envelope->clampCommand({mid, 0.0f, mid * k});
+        const auto projected = envelope->clampCommand({mid, 0.0f, mid * k}, *profile);
         if (projected.wz < mid * k || projected.vx < mid) {
           speed = mid;
         } else {
@@ -669,6 +674,7 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
   const auto & limits = settings.constraints;
   const auto & ref = frenet_reference_;
   const auto * envelope = dynamic_cast<const OmniEnvelopeMotionModel *>(motion_model_.get());
+  const auto envelope_profile = envelope != nullptr ? envelope->getProfile() : nullptr;
   const bool holonomic = isHolonomic();
   const float dt = settings.model_dt;
   const float ax_min = dt * limits.ax_min;
@@ -729,6 +735,8 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
     float x = pose.position.x;
     float y = pose.position.y;
     float yaw = initial_yaw;
+    float cosine = std::cos(initial_yaw);
+    float sine = std::sin(initial_yaw);
     auto velocity = initial;
     const auto row = first_row + sample;
     float * cvx = &state_.cvx(row, 0);
@@ -738,11 +746,11 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
       auto effective = velocity;
       models::applyEffectiveSpeedDeadzone(
         effective.vx, effective.vy, effective.wz, settings.effective_speed);
-      const float cosine = std::cos(yaw);
-      const float sine = std::sin(yaw);
       x += dt * (effective.vx * cosine - effective.vy * sine);
       y += dt * (effective.vx * sine + effective.vy * cosine);
       yaw += dt * effective.wz;
+      cosine = std::cos(yaw);
+      sine = std::sin(yaw);
       while (index < last && distance_squared(index + 1, x, y) < distance_squared(index, x, y)) {
         ++index;
       }
@@ -758,9 +766,7 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
       const float extension = (index + advance - aim_index) * frenet_spacing_;
       const float tx = aim.x - d * ref_sines[aim_index] + extension * ref_cosines[aim_index] - x;
       const float ty = aim.y + d * ref_cosines[aim_index] + extension * ref_sines[aim_index] - y;
-      const float heading_cos = std::cos(yaw);
-      const float heading_sin = std::sin(yaw);
-      const float lateral = ty * heading_cos - tx * heading_sin;
+      const float lateral = ty * cosine - tx * sine;
       const float steering_curvature = 2.0f * lateral / std::max(0.04f, tx * tx + ty * ty);
       const float path_curvature = point.curvature /
         std::max(0.35f, 1.0f - d * point.curvature);
@@ -778,7 +784,7 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
         std::clamp(vx * steering_curvature + heading_gains[profile] * error, -limits.wz,
             limits.wz)};
       if (envelope != nullptr) {
-        velocity = envelope->projectCommand(target, velocity, limits, dt);
+        velocity = envelope->projectCommand(target, velocity, limits, dt, *envelope_profile);
       } else {
         const auto clamp_axis = [](float value, float prev, float lower, float upper) {
             return std::clamp(value, prev + (prev > 0.0f ? lower : -upper),
@@ -904,9 +910,6 @@ unsigned int Optimizer::sampleEscapePrimitives(unsigned int first_row, unsigned 
 
 void Optimizer::generateNoisedTrajectories()
 {
-  noise_generator_.setNoisedControls(state_, control_sequence_);
-  noise_generator_.generateNextNoises();
-
   const auto & s = settings_;
   // Leave at least one noisy row and give the tail deterministic candidates priority.
   const auto available_rows = s.batch_size > 0 ? s.batch_size - 1 : 0;
@@ -918,7 +921,6 @@ void Optimizer::generateNoisedTrajectories()
     straight_count = std::min(
       static_cast<unsigned int>(std::max(0, s.deterministic_straight_samples)), available_rows);
     tail_count = straight_count;
-    first_tail = s.batch_size - tail_count;
   } else {
     const auto desired_frenet = frenet_size_ > 1 ?
       static_cast<unsigned int>(std::max(0, s.frenet_samples)) : 0u;
@@ -932,74 +934,94 @@ void Optimizer::generateNoisedTrajectories()
       if (s.constraints.vx_min < -1e-3f) {
         expected_escape += 5u;
       }
-      const auto max_escape = std::min(escape_budget, expected_escape);
-      tail_count = sampleEscapePrimitives(s.batch_size - max_escape, max_escape);
-      first_tail = s.batch_size - tail_count;
+      tail_count = std::min(escape_budget, expected_escape);
     }
   }
+  first_tail = s.batch_size - tail_count;
 
   const auto turn_pairs = std::min(
     static_cast<unsigned int>(std::max(0, s.deterministic_turn_samples)),
     available_rows - tail_count) / 2;
-
-  if (turn_pairs > 0) {
-    const auto first_turn = first_tail - 2 * turn_pairs;
-    const auto in_place_pairs = (turn_pairs + 1) / 2;
-    const auto & limits = s.constraints;
-    const float in_place_vx = std::clamp(0.0f, limits.vx_min, limits.vx_max);
-    const float arc_vx = std::clamp(
-      std::clamp(0.25f * limits.vx_max, 0.0f, 0.45f), limits.vx_min, limits.vx_max);
-    for (unsigned int pair = 0; pair < turn_pairs; ++pair) {
-      const bool in_place = pair < in_place_pairs;
-      const float vx = in_place ? in_place_vx : arc_vx;
-      float wz = limits.wz;
-      if (in_place && in_place_pairs > 1) {
-        const float fraction = static_cast<float>(pair) / (in_place_pairs - 1);
-        wz = std::clamp((0.4f + 0.6f * fraction) * limits.wz, -limits.wz, limits.wz);
-      }
-      const auto left_row = first_turn + 2 * pair;
-      const auto right_row = left_row + 1;
-      xt::view(state_.cvx, left_row, xt::all()) = vx;
-      xt::view(state_.cvx, right_row, xt::all()) = vx;
-      xt::view(state_.cvy, left_row, xt::all()) = 0.0f;
-      xt::view(state_.cvy, right_row, xt::all()) = 0.0f;
-      xt::view(state_.cwz, left_row, xt::all()) = wz;
-      xt::view(state_.cwz, right_row, xt::all()) = -wz;
-    }
-  }
-
-  // Give straight-line progress a range of speeds to compete with noisy turns on normal cycles.
-  if (straight_count > 0) {
-    const float high_speed = s.constraints.vx_max;
-    const float low_speed = std::clamp(0.4f * high_speed, s.constraints.vx_min, high_speed);
-    for (unsigned int i = 0; i < straight_count; ++i) {
-      const float fraction = straight_count == 1 ? 1.0f :
-        static_cast<float>(i) / (straight_count - 1);
-      const float speed = high_speed - (1.0f - fraction) * (high_speed - low_speed);
-      const auto row = first_tail + i;
-      xt::view(state_.cvx, row, xt::all()) = speed;
-      xt::view(state_.cvy, row, xt::all()) = 0.0f;
-      xt::view(state_.cwz, row, xt::all()) = 0.0f;
-    }
-  }
-
   frenet_row_count_ = frenet_size_ > 1 ? std::min(
     static_cast<unsigned int>(std::max(0, s.frenet_samples)),
     available_rows - tail_count - 2 * turn_pairs) : 0;
   frenet_first_row_ = first_tail - 2 * turn_pairs - frenet_row_count_;
-  if (frenet_row_count_ > 0) {
-    if (collect_frenet_diagnostics_) {
-      const auto start = std::chrono::steady_clock::now();
-      sampleFrenet(frenet_first_row_, frenet_row_count_);
-      frenet_diagnostics_.sampling_us += std::chrono::duration<float, std::micro>(
-        std::chrono::steady_clock::now() - start).count();
-    } else {
-      sampleFrenet(frenet_first_row_, frenet_row_count_);
-    }
-  }
+  const std::size_t noisy_row_count =
+    s.batch_size - tail_count - 2 * turn_pairs - frenet_row_count_;
+  const bool reuse_deterministic =
+    (critics_data_.iteration > 0) && (noisy_row_count < s.batch_size);
 
-  updateStateVelocities(state_);
-  integrateStateVelocities(generated_trajectories_, state_);
+  noise_generator_.setNoisedControls(
+    state_, control_sequence_, reuse_deterministic ? noisy_row_count : s.batch_size);
+  noise_generator_.generateNextNoises();
+
+  if (!reuse_deterministic) {
+    if (turn_pairs > 0) {
+      const auto first_turn = first_tail - 2 * turn_pairs;
+      const auto in_place_pairs = (turn_pairs + 1) / 2;
+      const auto & limits = s.constraints;
+      const float in_place_vx = std::clamp(0.0f, limits.vx_min, limits.vx_max);
+      const float arc_vx = std::clamp(
+        std::clamp(0.25f * limits.vx_max, 0.0f, 0.45f), limits.vx_min, limits.vx_max);
+      for (unsigned int pair = 0; pair < turn_pairs; ++pair) {
+        const bool in_place = pair < in_place_pairs;
+        const float vx = in_place ? in_place_vx : arc_vx;
+        float wz = limits.wz;
+        if (in_place && in_place_pairs > 1) {
+          const float fraction = static_cast<float>(pair) / (in_place_pairs - 1);
+          wz = std::clamp((0.4f + 0.6f * fraction) * limits.wz, -limits.wz, limits.wz);
+        }
+        const auto left_row = first_turn + 2 * pair;
+        const auto right_row = left_row + 1;
+        xt::view(state_.cvx, left_row, xt::all()) = vx;
+        xt::view(state_.cvx, right_row, xt::all()) = vx;
+        xt::view(state_.cvy, left_row, xt::all()) = 0.0f;
+        xt::view(state_.cvy, right_row, xt::all()) = 0.0f;
+        xt::view(state_.cwz, left_row, xt::all()) = wz;
+        xt::view(state_.cwz, right_row, xt::all()) = -wz;
+      }
+    }
+
+    // Give straight-line progress a range of speeds to compete with noisy turns on normal cycles,
+    // or inject structured braking/escape primitives on fallback cycles.
+    if (fallback_count_ == 0 && straight_count > 0) {
+      const float high_speed = s.constraints.vx_max;
+      const float low_speed = std::clamp(0.4f * high_speed, s.constraints.vx_min, high_speed);
+      for (unsigned int i = 0; i < straight_count; ++i) {
+        const float fraction = straight_count == 1 ? 1.0f :
+          static_cast<float>(i) / (straight_count - 1);
+        const float speed = high_speed - (1.0f - fraction) * (high_speed - low_speed);
+        const auto row = first_tail + i;
+        xt::view(state_.cvx, row, xt::all()) = speed;
+        xt::view(state_.cvy, row, xt::all()) = 0.0f;
+        xt::view(state_.cwz, row, xt::all()) = 0.0f;
+      }
+    } else if (fallback_count_ > 0 && tail_count > 0) {
+      sampleEscapePrimitives(first_tail, tail_count);
+    }
+
+    if (frenet_row_count_ > 0) {
+      if (collect_frenet_diagnostics_) {
+        const auto start = std::chrono::steady_clock::now();
+        sampleFrenet(frenet_first_row_, frenet_row_count_);
+        frenet_diagnostics_.sampling_us += std::chrono::duration<float, std::micro>(
+          std::chrono::steady_clock::now() - start).count();
+      } else {
+        sampleFrenet(frenet_first_row_, frenet_row_count_);
+      }
+    }
+
+    updateStateVelocities(state_);
+    integrateStateVelocities(generated_trajectories_, state_);
+  } else {
+    updateInitialStateVelocities(state_);
+    if (auto * envelope = dynamic_cast<OmniEnvelopeMotionModel *>(motion_model_.get())) {
+      envelope->predictRows(state_, noisy_row_count);
+    } else {
+      motion_model_->predict(state_);
+    }
+    integrateStateVelocities(generated_trajectories_, state_, noisy_row_count);
+  }
 }
 
 void Optimizer::applyControlSequenceConstraints()
@@ -1127,22 +1149,120 @@ void Optimizer::integrateStateVelocities(
   models::Trajectories & trajectories,
   const models::State & state) const
 {
+  integrateStateVelocities(trajectories, state, state.vx.shape(0));
+}
+
+void Optimizer::integrateStateVelocities(
+  models::Trajectories & trajectories,
+  const models::State & state,
+  std::size_t row_count) const
+{
   const float initial_yaw = static_cast<float>(tf2::getYaw(state.pose.pose.orientation));
   const double initial_x = state.pose.pose.position.x;
   const double initial_y = state.pose.pose.position.y;
   const float model_dt = settings_.model_dt;
   const bool holonomic = isHolonomic();
   const auto & shape = state.vx.shape();
-  const auto count = shape[0];
+  const auto count = std::min(row_count, shape[0]);
   const auto steps = shape[1];
-  trajectories.x.resize(shape);
-  trajectories.y.resize(shape);
-  trajectories.yaws.resize(shape);
+  if (trajectories.x.shape() != shape ||
+    trajectories.y.shape() != shape ||
+    trajectories.yaws.shape() != shape)
+  {
+    trajectories.x.resize(shape);
+    trajectories.y.resize(shape);
+    trajectories.yaws.resize(shape);
+  }
   const float initial_cosine = std::cos(initial_yaw);
   const float initial_sine = std::sin(initial_yaw);
+  const float * __restrict__ src_vx = state.vx.data();
+  const float * __restrict__ src_vy = holonomic ? state.vy.data() : nullptr;
+  const float * __restrict__ src_wz = state.wz.data();
+  float * __restrict__ dst_x = trajectories.x.data();
+  float * __restrict__ dst_y = trajectories.y.data();
+  float * __restrict__ dst_yaw = trajectories.yaws.data();
 
   const auto integrate = [&](auto apply_deadzone) {
-      for (size_t i = 0; i < count; ++i) {
+      using Batch = xsimd::batch<float>;
+      constexpr std::size_t W = Batch::size;
+      const Batch init_x_b(static_cast<float>(initial_x));
+      const Batch init_y_b(static_cast<float>(initial_y));
+      const Batch init_yaw_b(initial_yaw);
+      const Batch dt_b(model_dt);
+      const Batch init_cos_b(initial_cosine);
+      const Batch init_sin_b(initial_sine);
+      const Batch zero_b(0.0f);
+      const auto & limits = settings_.effective_speed;
+      const Batch linear_sq_b(limits.linear * limits.linear);
+      const Batch angular_b(limits.angular);
+
+      alignas(64) float vx_buf[W];
+      alignas(64) float vy_buf[W];
+      alignas(64) float wz_buf[W];
+      alignas(64) float x_buf[W];
+      alignas(64) float y_buf[W];
+      alignas(64) float yaw_buf[W];
+
+      size_t i = 0;
+      for (; i + W <= count; i += W) {
+        Batch x(0.0f);
+        Batch y(0.0f);
+        Batch yaw_delta(0.0f);
+        Batch yaw(initial_yaw);
+        for (size_t j = 0; j < steps; ++j) {
+          for (size_t lane = 0; lane < W; ++lane) {
+            const size_t idx = (i + lane) * steps + j;
+            vx_buf[lane] = src_vx[idx];
+            vy_buf[lane] = holonomic ? src_vy[idx] : 0.0f;
+            wz_buf[lane] = src_wz[idx];
+          }
+          Batch vx = Batch::load_aligned(vx_buf);
+          Batch vy = Batch::load_aligned(vy_buf);
+          Batch wz = Batch::load_aligned(wz_buf);
+
+          Batch sine = init_sin_b;
+          Batch cosine = init_cos_b;
+          if (j != 0) {
+            const auto sc = xsimd::sincos(yaw);
+            sine = sc.first;
+            cosine = sc.second;
+          }
+
+          if constexpr (decltype(apply_deadzone)::value) {
+            const auto lin_dead = limits.linear > 0.0f ?
+              ((vx * vx + vy * vy) < linear_sq_b) :
+              ((vx == zero_b) & (vy == zero_b));
+            vx = xsimd::select(lin_dead, zero_b, vx);
+            vy = xsimd::select(lin_dead, zero_b, vy);
+            if (limits.angular > 0.0f) {
+              wz = xsimd::select(lin_dead & (xsimd::abs(wz) < angular_b), zero_b, wz);
+            }
+          }
+
+          Batch dx = vx * cosine;
+          Batch dy = vx * sine;
+          if (holonomic) {
+            dx -= vy * sine;
+            dy += vy * cosine;
+          }
+          x += dx * dt_b;
+          y += dy * dt_b;
+          yaw_delta += wz * dt_b;
+          yaw = yaw_delta + init_yaw_b;
+
+          (init_x_b + x).store_aligned(x_buf);
+          (init_y_b + y).store_aligned(y_buf);
+          yaw.store_aligned(yaw_buf);
+          for (size_t lane = 0; lane < W; ++lane) {
+            const size_t idx = (i + lane) * steps + j;
+            dst_x[idx] = x_buf[lane];
+            dst_y[idx] = y_buf[lane];
+            dst_yaw[idx] = yaw_buf[lane];
+          }
+        }
+      }
+
+      for (; i < count; ++i) {
         // Keep the cumulative sums separate from the initial pose, as in cumsum.
         float x = 0.0f;
         float y = 0.0f;
@@ -1225,13 +1345,27 @@ void Optimizer::updateControlSequence()
     add_control_cost(state_.cvy, control_sequence_.vy, s.sampling_std.vy);
   }
 
-  auto && costs_normalized = xt::eval(costs_ - xt::amin(costs_, immediate));
+  const std::size_t batch = costs_.size();
+  const std::size_t steps = control_sequence_.vx.size();
+  const float * costs_data = costs_.data();
+  float min_cost = batch > 0 ? costs_data[0] : 0.0f;
+  for (std::size_t row = 1; row < batch; ++row) {
+    if (costs_data[row] < min_cost) {
+      min_cost = costs_data[row];
+    }
+  }
+
   float temperature = settings_.temperature;
-  if (settings_.ess_target > 0.0f && settings_.batch_size > 1) {
-    const auto ess = [&costs_normalized](float lambda) {
-        const auto weights = xt::eval(xt::exp(-costs_normalized / lambda));
-        const float sum = xt::sum(weights, immediate)();
-        const float sum_sq = xt::sum(xt::square(weights), immediate)();
+  if (settings_.ess_target > 0.0f && batch > 1) {
+    const auto ess = [costs_data, batch, min_cost](float lambda) {
+        const float inv_lambda = 1.0f / lambda;
+        float sum = 0.0f;
+        float sum_sq = 0.0f;
+        for (std::size_t row = 0; row < batch; ++row) {
+          const float w = std::exp((min_cost - costs_data[row]) * inv_lambda);
+          sum += w;
+          sum_sq += w * w;
+        }
         return sum * sum / std::max(sum_sq, 1e-12f);
       };
     float lo = std::max(settings_.ess_temp_min, 1e-4f);
@@ -1252,12 +1386,29 @@ void Optimizer::updateControlSequence()
       temperature = 0.5f * (lo + hi);
     }
   }
-  auto && exponents = xt::eval(xt::exp((-1.0f / temperature) * costs_normalized));
-  auto && softmaxes = xt::eval(exponents / xt::sum(exponents, immediate));
+
+  if (softmax_weights_.size() != batch) {
+    softmax_weights_.resize(batch);
+  }
+  const float inv_temp = 1.0f / temperature;
+  float weight_sum = 0.0f;
+  for (std::size_t row = 0; row < batch; ++row) {
+    const float w = std::exp((min_cost - costs_data[row]) * inv_temp);
+    softmax_weights_[row] = w;
+    weight_sum += w;
+  }
+  const float inv_weight_sum = weight_sum > 0.0f ? 1.0f / weight_sum : 0.0f;
+  float weight_sq_sum = 0.0f;
+  for (std::size_t row = 0; row < batch; ++row) {
+    const float w = softmax_weights_[row] * inv_weight_sum;
+    softmax_weights_[row] = w;
+    weight_sq_sum += w * w;
+  }
+
   if (collect_frenet_diagnostics_) {
     auto & diag = frenet_diagnostics_;
     diag.scored = true;
-    diag.ess = 1.0f / xt::sum(xt::square(softmaxes), immediate)();
+    diag.ess = 1.0f / std::max(weight_sq_sum, 1e-12f);
     const auto empty_group = FrenetDiagnostics::Group{
       std::numeric_limits<float>::max(), 0.0f, std::numeric_limits<float>::max(),
       0.0f, 0.0f, 0.0f, 0.0f};
@@ -1278,15 +1429,34 @@ void Optimizer::updateControlSequence()
         group.best_vx = state_.cvx(row, command_index);
         group.best_wz = state_.cwz(row, command_index);
       }
-      group.softmax_mass += softmaxes(row);
+      group.softmax_mass += softmax_weights_[row];
     }
   }
-  auto && softmaxes_extened = xt::eval(xt::view(softmaxes, xt::all(), xt::newaxis()));
 
-  xt::noalias(control_sequence_.vx) = xt::sum(state_.cvx * softmaxes_extened, 0, immediate);
-  xt::noalias(control_sequence_.wz) = xt::sum(state_.cwz * softmaxes_extened, 0, immediate);
+  float * __restrict__ dst_vx = control_sequence_.vx.data();
+  float * __restrict__ dst_wz = control_sequence_.wz.data();
+  float * __restrict__ dst_vy = is_holo ? control_sequence_.vy.data() : nullptr;
+  std::fill_n(dst_vx, steps, 0.0f);
+  std::fill_n(dst_wz, steps, 0.0f);
   if (is_holo) {
-    xt::noalias(control_sequence_.vy) = xt::sum(state_.cvy * softmaxes_extened, 0, immediate);
+    std::fill_n(dst_vy, steps, 0.0f);
+  }
+
+  const float * __restrict__ cvx = state_.cvx.data();
+  const float * __restrict__ cwz = state_.cwz.data();
+  const float * __restrict__ cvy = is_holo ? state_.cvy.data() : nullptr;
+  for (std::size_t row = 0; row < batch; ++row) {
+    const float w = softmax_weights_[row];
+    const std::size_t offset = row * steps;
+    for (std::size_t t = 0; t < steps; ++t) {
+      dst_vx[t] += w * cvx[offset + t];
+      dst_wz[t] += w * cwz[offset + t];
+    }
+    if (is_holo) {
+      for (std::size_t t = 0; t < steps; ++t) {
+        dst_vy[t] += w * cvy[offset + t];
+      }
+    }
   }
 
   applyControlSequenceConstraints();

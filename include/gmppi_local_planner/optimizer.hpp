@@ -263,6 +263,17 @@ protected:
     const models::State & state) const;
 
   /**
+   * @brief Rollout the first row_count rows of velocities in state to poses
+   * @param trajectories to rollout
+   * @param state fill state
+   * @param row_count number of batch rows to integrate
+   */
+  void integrateStateVelocities(
+    models::Trajectories & trajectories,
+    const models::State & state,
+    std::size_t row_count) const;
+
+  /**
    * @brief Rollout velocities in state to poses
    * @param trajectories to rollout
    * @param state fill state
@@ -346,6 +357,7 @@ protected:
   xt::xtensor<float, 1> critic_costs_;
   geometry_msgs::msg::Pose goal_;
   xt::xtensor<float, 1> costs_;
+  std::vector<float> softmax_weights_;
 
   CriticData critics_data_ = {
     state_, generated_trajectories_, path_, goal_,

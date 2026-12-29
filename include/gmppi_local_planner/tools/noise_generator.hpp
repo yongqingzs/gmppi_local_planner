@@ -15,6 +15,7 @@
 #ifndef GMPPI_LOCAL_PLANNER__TOOLS__NOISE_GENERATOR_HPP_
 #define GMPPI_LOCAL_PLANNER__TOOLS__NOISE_GENERATOR_HPP_
 
+#include <cstddef>
 #include <string>
 #include <memory>
 #include <thread>
@@ -78,6 +79,9 @@ public:
    * @return noises vx, vy, wz
    */
   void setNoisedControls(models::State & state, const models::ControlSequence & control_sequence);
+  void setNoisedControls(
+    models::State & state, const models::ControlSequence & control_sequence,
+    std::size_t row_count);
 
   /**
    * @brief Reset noise generator with settings and model types
