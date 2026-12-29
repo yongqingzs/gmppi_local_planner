@@ -84,9 +84,7 @@ void NoiseGenerator::reset(models::OptimizerSettings & settings, bool is_holonom
   xt::noalias(noises_vy_) = xt::zeros<float>({settings_.batch_size, settings_.time_steps});
   xt::noalias(noises_wz_) = xt::zeros<float>({settings_.batch_size, settings_.time_steps});
   ready_ = false;
-  if (!regenerate_noises_) {
-    generateNoisedControls();
-  }
+  generateNoisedControls();
 }
 
 void NoiseGenerator::updateSamplingStd(const models::SamplingStd & sampling_std)

@@ -795,23 +795,155 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
   }
 }
 
+unsigned int Optimizer::sampleEscapePrimitives(unsigned int first_row, unsigned int max_count)
+{
+  if (max_count == 0) {
+    return 0;
+  }
+
+  const auto & s = settings_;
+  const auto & limits = s.constraints;
+  const bool holonomic = isHolonomic();
+  std::array<models::Control, 24> targets{};
+  unsigned int target_count = 0;
+
+  const auto push = [&](float vx, float vy, float wz) {
+      if (target_count < targets.size()) {
+        targets[target_count++] = {
+          std::clamp(vx, limits.vx_min, limits.vx_max),
+          holonomic ? std::clamp(vy, -limits.vy, limits.vy) : 0.0f,
+          std::clamp(wz, -limits.wz, limits.wz)};
+      }
+    };
+
+  const float brake_vx = std::clamp(0.0f, limits.vx_min, limits.vx_max);
+  // 1. Pure full braking.
+  push(brake_vx, 0.0f, 0.0f);
+
+  // 2. Full braking + multi-level left/right turns.
+  for (const float frac : {0.35f, 0.70f, 1.0f}) {
+    push(brake_vx, 0.0f, frac * limits.wz);
+    push(brake_vx, 0.0f, -frac * limits.wz);
+  }
+
+  // 3. Low-speed arc avoidance.
+  const float arc_vx = std::clamp(std::min(0.35f, limits.vx_max), limits.vx_min, limits.vx_max);
+  for (const float frac : {0.5f, 1.0f}) {
+    push(arc_vx, 0.0f, frac * limits.wz);
+    push(arc_vx, 0.0f, -frac * limits.wz);
+  }
+
+  // 4. Holonomic braking + lateral strafing and strafe+turn combinations.
+  if (holonomic && limits.vy > 0.0f) {
+    for (const float frac : {0.5f, 1.0f}) {
+      push(brake_vx, frac * limits.vy, 0.0f);
+      push(brake_vx, -frac * limits.vy, 0.0f);
+    }
+    for (const float vy_sign : {1.0f, -1.0f}) {
+      for (const float wz_sign : {1.0f, -1.0f}) {
+        push(brake_vx, vy_sign * 0.8f * limits.vy, wz_sign * 0.6f * limits.wz);
+      }
+    }
+  }
+
+  // 5. Slow reverse and reverse+turn combinations when reversing is allowed.
+  if (limits.vx_min < -1e-3f) {
+    push(limits.vx_min, 0.0f, 0.0f);
+    push(limits.vx_min, 0.0f, 0.6f * limits.wz);
+    push(limits.vx_min, 0.0f, -0.6f * limits.wz);
+    push(0.5f * limits.vx_min, 0.0f, limits.wz);
+    push(0.5f * limits.vx_min, 0.0f, -limits.wz);
+  }
+
+  const unsigned int count = std::min(target_count, max_count);
+  const auto * envelope = dynamic_cast<const OmniEnvelopeMotionModel *>(motion_model_.get());
+  const float dt = s.model_dt;
+  const float ax_min = dt * limits.ax_min;
+  const float ax_max = dt * limits.ax_max;
+  const float ay_min = dt * limits.ay_min;
+  const float ay_max = dt * limits.ay_max;
+  const float az = dt * limits.az_max;
+  const models::Control initial{
+    std::clamp(static_cast<float>(state_.speed.linear.x), limits.vx_min, limits.vx_max),
+    holonomic ? std::clamp(static_cast<float>(state_.speed.linear.y), -limits.vy, limits.vy) : 0.0f,
+    std::clamp(static_cast<float>(state_.speed.angular.z), -limits.wz, limits.wz)};
+
+  const auto clamp_axis = [](float value, float prev, float lower, float upper) {
+      return std::clamp(
+        value,
+        prev + (prev > 0.0f ? lower : -upper),
+        prev + (prev < 0.0f ? -lower : upper));
+    };
+
+  for (unsigned int i = 0; i < count; ++i) {
+    const auto & target = targets[i];
+    auto velocity = initial;
+    const auto row = first_row + i;
+    float * cvx = &state_.cvx(row, 0);
+    float * cvy = &state_.cvy(row, 0);
+    float * cwz = &state_.cwz(row, 0);
+    for (unsigned int step = 0; step < s.time_steps; ++step) {
+      if (envelope != nullptr) {
+        velocity = envelope->projectCommand(target, velocity, limits, dt);
+      } else {
+        velocity = {
+          std::clamp(clamp_axis(target.vx, velocity.vx, ax_min, ax_max),
+            limits.vx_min, limits.vx_max),
+          holonomic ? std::clamp(clamp_axis(target.vy, velocity.vy, ay_min, ay_max),
+            -limits.vy, limits.vy) : 0.0f,
+          std::clamp(std::clamp(target.wz, velocity.wz - az, velocity.wz + az),
+            -limits.wz, limits.wz)};
+      }
+      cvx[step] = velocity.vx;
+      cvy[step] = velocity.vy;
+      cwz[step] = velocity.wz;
+    }
+  }
+  return count;
+}
+
 void Optimizer::generateNoisedTrajectories()
 {
   noise_generator_.setNoisedControls(state_, control_sequence_);
   noise_generator_.generateNextNoises();
 
   const auto & s = settings_;
-  // Leave at least one noisy row and give the straight candidates priority at the tail.
+  // Leave at least one noisy row and give the tail deterministic candidates priority.
   const auto available_rows = s.batch_size > 0 ? s.batch_size - 1 : 0;
-  const auto straight_count = std::min(
-    static_cast<unsigned int>(std::max(0, s.deterministic_straight_samples)), available_rows);
-  const auto first_straight = s.batch_size - straight_count;
+  unsigned int straight_count = 0;
+  unsigned int tail_count = 0;
+  unsigned int first_tail = s.batch_size;
+
+  if (fallback_count_ == 0) {
+    straight_count = std::min(
+      static_cast<unsigned int>(std::max(0, s.deterministic_straight_samples)), available_rows);
+    tail_count = straight_count;
+    first_tail = s.batch_size - tail_count;
+  } else {
+    const auto desired_frenet = frenet_size_ > 1 ?
+      static_cast<unsigned int>(std::max(0, s.frenet_samples)) : 0u;
+    const auto reserved_frenet = std::min(available_rows / 2, desired_frenet);
+    const auto escape_budget = std::min(24u, available_rows - reserved_frenet);
+    if (escape_budget > 0) {
+      unsigned int expected_escape = 11u;
+      if (isHolonomic() && s.constraints.vy > 0.0f) {
+        expected_escape += 8u;
+      }
+      if (s.constraints.vx_min < -1e-3f) {
+        expected_escape += 5u;
+      }
+      const auto max_escape = std::min(escape_budget, expected_escape);
+      tail_count = sampleEscapePrimitives(s.batch_size - max_escape, max_escape);
+      first_tail = s.batch_size - tail_count;
+    }
+  }
+
   const auto turn_pairs = std::min(
     static_cast<unsigned int>(std::max(0, s.deterministic_turn_samples)),
-    available_rows - straight_count) / 2;
+    available_rows - tail_count) / 2;
 
   if (turn_pairs > 0) {
-    const auto first_turn = first_straight - 2 * turn_pairs;
+    const auto first_turn = first_tail - 2 * turn_pairs;
     const auto in_place_pairs = (turn_pairs + 1) / 2;
     const auto & limits = s.constraints;
     const float in_place_vx = std::clamp(0.0f, limits.vx_min, limits.vx_max);
@@ -836,7 +968,7 @@ void Optimizer::generateNoisedTrajectories()
     }
   }
 
-  // Give straight-line progress a range of speeds to compete with noisy turns.
+  // Give straight-line progress a range of speeds to compete with noisy turns on normal cycles.
   if (straight_count > 0) {
     const float high_speed = s.constraints.vx_max;
     const float low_speed = std::clamp(0.4f * high_speed, s.constraints.vx_min, high_speed);
@@ -844,7 +976,7 @@ void Optimizer::generateNoisedTrajectories()
       const float fraction = straight_count == 1 ? 1.0f :
         static_cast<float>(i) / (straight_count - 1);
       const float speed = high_speed - (1.0f - fraction) * (high_speed - low_speed);
-      const auto row = first_straight + i;
+      const auto row = first_tail + i;
       xt::view(state_.cvx, row, xt::all()) = speed;
       xt::view(state_.cvy, row, xt::all()) = 0.0f;
       xt::view(state_.cwz, row, xt::all()) = 0.0f;
@@ -853,8 +985,8 @@ void Optimizer::generateNoisedTrajectories()
 
   frenet_row_count_ = frenet_size_ > 1 ? std::min(
     static_cast<unsigned int>(std::max(0, s.frenet_samples)),
-    available_rows - straight_count - 2 * turn_pairs) : 0;
-  frenet_first_row_ = first_straight - 2 * turn_pairs - frenet_row_count_;
+    available_rows - tail_count - 2 * turn_pairs) : 0;
+  frenet_first_row_ = first_tail - 2 * turn_pairs - frenet_row_count_;
   if (frenet_row_count_ > 0) {
     if (collect_frenet_diagnostics_) {
       const auto start = std::chrono::steady_clock::now();

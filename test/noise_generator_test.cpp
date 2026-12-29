@@ -79,16 +79,13 @@ TEST(NoiseGeneratorTest, NoiseGeneratorMain)
   gmppi_local_planner::models::State state;
   state.reset(settings.batch_size, settings.time_steps);
 
-  // Request an update with no noise yet generated, should result in identical outputs
+  // Reset must immediately populate valid noises even when regenerate_noises is true.
   generator.initialize(settings, false, "test_name", &handler);
-  generator.reset(settings, false);  // sets initial sizing and zeros out noises
+  generator.reset(settings, false);
   generator.setNoisedControls(state, control_sequence);
-  EXPECT_EQ(state.cvx(0), 0);
-  EXPECT_EQ(state.cvy(0), 0);
-  EXPECT_EQ(state.cwz(0), 0);
-  EXPECT_EQ(state.cvx(9), 9);
-  EXPECT_EQ(state.cvy(9), 9);
-  EXPECT_EQ(state.cwz(9), 9);
+  EXPECT_GT(xt::sum(xt::abs(state.cvx - control_sequence.vx))(), 0.0f);
+  EXPECT_EQ(xt::sum(xt::abs(state.cvy - control_sequence.vy))(), 0.0f);
+  EXPECT_GT(xt::sum(xt::abs(state.cwz - control_sequence.wz))(), 0.0f);
 
   // Request an update with noise requested
   generator.generateNextNoises();
@@ -110,6 +107,10 @@ TEST(NoiseGeneratorTest, NoiseGeneratorMain)
 
   // Test holonomic setting
   generator.reset(settings, true);  // Now holonomically
+  generator.setNoisedControls(state, control_sequence);
+  EXPECT_GT(xt::sum(xt::abs(state.cvx - control_sequence.vx))(), 0.0f);
+  EXPECT_GT(xt::sum(xt::abs(state.cvy - control_sequence.vy))(), 0.0f);
+  EXPECT_GT(xt::sum(xt::abs(state.cwz - control_sequence.wz))(), 0.0f);
   generator.generateNextNoises();
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   generator.setNoisedControls(state, control_sequence);

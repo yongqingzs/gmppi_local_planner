@@ -227,6 +227,7 @@ protected:
 
   void prepareFrenetReference();
   void sampleFrenet(unsigned int first_row, unsigned int count);
+  unsigned int sampleEscapePrimitives(unsigned int first_row, unsigned int max_count);
 
   /**
    * @brief Apply hard vehicle constraints on control sequence

@@ -1231,3 +1231,323 @@ TEST(OptimizerTests, MotionProfileSwitchingReprojectsAndPreservesSpeedLimit)
   ASSERT_TRUE(optimizer.setMotionProfile("rough"));
   EXPECT_NEAR(optimizer.getActiveConstraints().vx_max, 0.8f, 1e-5f);
 }
+
+TEST(OptimizerTests, EscapePrimitivesOnlyInjectedOnFallbackAndRespectLimits)
+{
+  struct EscapeTester : public Optimizer
+  {
+    void runGenerateNoised() {generateNoisedTrajectories();}
+    bool runFallback(bool fail) {return fallback(fail);}
+    void setSpeed(double vx, double vy, double wz)
+    {
+      state_.speed.linear.x = vx;
+      state_.speed.linear.y = vy;
+      state_.speed.angular.z = wz;
+    }
+    const auto & stateRef() const {return state_;}
+    const auto & settingsRef() const {return settings_;}
+  };
+
+  constexpr int batch_size = 64;
+  constexpr int time_steps = 40;
+  constexpr int straight_samples = 24;
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("escape_primitives_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.critics", std::vector<std::string>{});
+  node->declare_parameter("mppic.batch_size", batch_size);
+  node->declare_parameter("mppic.time_steps", time_steps);
+  node->declare_parameter("mppic.deterministic_straight_samples", straight_samples);
+  node->declare_parameter("mppic.deterministic_turn_samples", 0);
+  node->declare_parameter("mppic.frenet_samples", 0);
+  node->declare_parameter("mppic.vx_max", 2.2);
+  node->declare_parameter("mppic.vx_min", -0.25);
+  node->declare_parameter("mppic.vy_max", 0.5);
+  node->declare_parameter("mppic.wz_max", 1.5);
+  node->declare_parameter("mppic.ax_max", 1.2);
+  node->declare_parameter("mppic.ax_min", -1.6);
+  node->declare_parameter("mppic.ay_max", 1.2);
+  node->declare_parameter("mppic.ay_min", -1.2);
+  node->declare_parameter("mppic.az_max", 2.5);
+  node->declare_parameter("mppic.retry_attempt_limit", 1);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "escape_costmap", "", "escape_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  EscapeTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  // Normal round (fallback_count_ == 0): tail keeps high-speed straight samples, no escape.
+  optimizer.setSpeed(1.6, 0.0, 0.0);
+  optimizer.runGenerateNoised();
+  const auto & normal_state = optimizer.stateRef();
+  for (int row = batch_size - straight_samples; row < batch_size; ++row) {
+    EXPECT_FLOAT_EQ(normal_state.cvy(row, time_steps - 1), 0.0f);
+    EXPECT_FLOAT_EQ(normal_state.cwz(row, time_steps - 1), 0.0f);
+    EXPECT_GE(normal_state.cvx(row, time_steps - 1), 0.87f);
+  }
+
+  // Fallback round (fallback_count_ == 1): tail has 24 dynamically feasible escape primitives.
+  ASSERT_TRUE(optimizer.runFallback(true));
+  optimizer.setSpeed(1.6, 0.0, 0.0);
+  optimizer.runGenerateNoised();
+  const auto & retry_state = optimizer.stateRef();
+  const auto & limits = optimizer.settingsRef().constraints;
+  const float dt = optimizer.settingsRef().model_dt;
+  const int first_escape = batch_size - 24;
+
+  // First escape primitive is pure braking (0, 0, 0).
+  EXPECT_NEAR(retry_state.cvx(first_escape, time_steps - 1), 0.0f, 1e-3f);
+  EXPECT_NEAR(retry_state.cvy(first_escape, time_steps - 1), 0.0f, 1e-3f);
+  EXPECT_NEAR(retry_state.cwz(first_escape, time_steps - 1), 0.0f, 1e-3f);
+
+  bool has_brake_turn = false;
+  bool has_strafe = false;
+  bool has_reverse = false;
+  for (int row = first_escape; row < batch_size; ++row) {
+    float prev_vx = 1.6f;
+    float prev_vy = 0.0f;
+    float prev_wz = 0.0f;
+    for (int t = 0; t < time_steps; ++t) {
+      const float vx = retry_state.cvx(row, t);
+      const float vy = retry_state.cvy(row, t);
+      const float wz = retry_state.cwz(row, t);
+      EXPECT_GE(vx, limits.vx_min - 1e-4f);
+      EXPECT_LE(vx, limits.vx_max + 1e-4f);
+      EXPECT_LE(std::abs(vy), limits.vy + 1e-4f);
+      EXPECT_LE(std::abs(wz), limits.wz + 1e-4f);
+      const float dvx_min = prev_vx > 0.0f ? dt * limits.ax_min : -dt * limits.ax_max;
+      const float dvx_max = prev_vx < 0.0f ? -dt * limits.ax_min : dt * limits.ax_max;
+      EXPECT_GE(vx - prev_vx, dvx_min - 1e-3f);
+      EXPECT_LE(vx - prev_vx, dvx_max + 1e-3f);
+      EXPECT_LE(std::abs(wz - prev_wz), dt * limits.az_max + 1e-3f);
+      prev_vx = vx;
+      prev_vy = vy;
+      prev_wz = wz;
+    }
+    const float end_vx = retry_state.cvx(row, time_steps - 1);
+    const float end_vy = retry_state.cvy(row, time_steps - 1);
+    const float end_wz = retry_state.cwz(row, time_steps - 1);
+    has_brake_turn = has_brake_turn || (std::abs(end_vx) < 0.05f && std::abs(end_wz) > 0.5f);
+    has_strafe = has_strafe || (std::abs(end_vy) > 0.2f);
+    has_reverse = has_reverse || (end_vx < -0.2f);
+    (void)prev_vy;
+  }
+  EXPECT_TRUE(has_brake_turn);
+  EXPECT_TRUE(has_strafe);
+  EXPECT_TRUE(has_reverse);
+
+  // Non-holonomic without reverse only injects 11 escape primitives at the tail.
+  auto diff_node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("escape_diff_test");
+  diff_node->declare_parameter("controller_frequency", 20.0);
+  diff_node->declare_parameter("mppic.motion_model", std::string("DiffDrive"));
+  diff_node->declare_parameter("mppic.critics", std::vector<std::string>{});
+  diff_node->declare_parameter("mppic.batch_size", 40);
+  diff_node->declare_parameter("mppic.time_steps", 20);
+  diff_node->declare_parameter("mppic.vx_max", 1.2);
+  diff_node->declare_parameter("mppic.vx_min", 0.0);
+  diff_node->declare_parameter("mppic.wz_max", 1.5);
+  diff_node->declare_parameter("mppic.retry_attempt_limit", 1);
+  auto diff_costmap = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "escape_diff_costmap", "", "escape_diff_costmap", true);
+  ParametersHandler diff_handler(diff_node);
+  ASSERT_EQ(
+    diff_costmap->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+  EscapeTester diff_opt;
+  diff_opt.initialize(diff_node, "mppic", diff_costmap, &diff_handler);
+  ASSERT_TRUE(diff_opt.runFallback(true));
+  diff_opt.setSpeed(0.8, 0.0, 0.0);
+  diff_opt.runGenerateNoised();
+  const auto & diff_state = diff_opt.stateRef();
+  for (int row = 40 - 11; row < 40; ++row) {
+    for (int t = 0; t < 20; ++t) {
+      EXPECT_GE(diff_state.cvx(row, t), -1e-5f);
+      EXPECT_FLOAT_EQ(diff_state.cvy(row, t), 0.0f);
+    }
+  }
+  optimizer.shutdown();
+  diff_opt.shutdown();
+}
+
+TEST(OptimizerTests, FallbackRecoversHighSpeedApproachWithBrakeAndTurn)
+{
+  struct WarmStartTester : public Optimizer
+  {
+    void setWarmStart(float vx)
+    {
+      control_sequence_.vx.fill(vx);
+      control_sequence_.vy.fill(0.0f);
+      control_sequence_.wz.fill(0.0f);
+    }
+    const auto & lastTraj() const {return last_trajectory_;}
+  };
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("high_speed_escape_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.batch_size", 64);
+  node->declare_parameter("mppic.time_steps", 40);
+  node->declare_parameter("mppic.model_dt", 0.05);
+  node->declare_parameter("mppic.iteration_count", 1);
+  node->declare_parameter("mppic.deterministic_straight_samples", 24);
+  node->declare_parameter("mppic.deterministic_turn_samples", 0);
+  node->declare_parameter("mppic.frenet_samples", 0);
+  node->declare_parameter("mppic.vx_max", 2.2);
+  node->declare_parameter("mppic.vx_min", -0.25);
+  node->declare_parameter("mppic.vy_max", 0.5);
+  node->declare_parameter("mppic.wz_max", 1.5);
+  node->declare_parameter("mppic.ax_max", 1.2);
+  node->declare_parameter("mppic.ax_min", -1.6);
+  node->declare_parameter("mppic.ay_max", 1.2);
+  node->declare_parameter("mppic.ay_min", -1.2);
+  node->declare_parameter("mppic.az_max", 2.5);
+  node->declare_parameter("mppic.vx_std", 0.001);
+  node->declare_parameter("mppic.vy_std", 0.001);
+  node->declare_parameter("mppic.wz_std", 0.001);
+  node->declare_parameter("mppic.retry_attempt_limit", 1);
+  node->declare_parameter("mppic.temperature", 0.15);
+  node->declare_parameter("mppic.critics", std::vector<std::string>{"CostCritic"});
+  node->declare_parameter("mppic.CostCritic.consider_footprint", false);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "high_speed_escape_costmap", "", "high_speed_escape_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(160, 160, 0.02, -1.0, -1.6);
+  // Block straight ahead from x = 0.85 m across |y| <= 0.18 m.
+  // High-speed warm start and deterministic straight samples collide; brake+turn escapes.
+  for (unsigned int x = 0; x < costmap->getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < costmap->getSizeInCellsY(); ++y) {
+      double wx = 0.0;
+      double wy = 0.0;
+      costmap->mapToWorld(x, y, wx, wy);
+      if (wx >= 0.85 && wx <= 2.2 && std::abs(wy) <= 0.18) {
+        costmap->setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+      }
+    }
+  }
+
+  WarmStartTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+  optimizer.setWarmStart(1.6f);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  speed.linear.x = 1.6;
+  nav_msgs::msg::Path path;
+  for (int i = 0; i <= 20; ++i) {
+    auto p = pose;
+    p.pose.position.x = i * 0.1;
+    path.poses.push_back(p);
+  }
+
+  geometry_msgs::msg::Twist cmd;
+  EXPECT_NO_THROW(
+    cmd = optimizer.evalControl(pose, speed, path, path.poses.back().pose, nullptr).twist);
+  EXPECT_LT(cmd.linear.x, 1.6);
+  const auto & traj = optimizer.lastTraj();
+  ASSERT_EQ(traj.shape(0), 40u);
+  for (size_t step = 0; step < traj.shape(0); ++step) {
+    unsigned int mx = 0;
+    unsigned int my = 0;
+    ASSERT_TRUE(costmap->worldToMap(traj(step, 0), traj(step, 1), mx, my));
+    EXPECT_EQ(costmap->getCost(mx, my), nav2_costmap_2d::FREE_SPACE);
+  }
+  optimizer.shutdown();
+}
+
+TEST(OptimizerTests, FallbackRecoversNarrowBlockedCorridorWithReverse)
+{
+  struct WarmStartTester : public Optimizer
+  {
+    void setWarmStart(float vx)
+    {
+      control_sequence_.vx.fill(vx);
+      control_sequence_.vy.fill(0.0f);
+      control_sequence_.wz.fill(0.0f);
+    }
+  };
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("narrow_corridor_escape_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.batch_size", 64);
+  node->declare_parameter("mppic.time_steps", 30);
+  node->declare_parameter("mppic.model_dt", 0.05);
+  node->declare_parameter("mppic.iteration_count", 1);
+  node->declare_parameter("mppic.deterministic_straight_samples", 24);
+  node->declare_parameter("mppic.deterministic_turn_samples", 0);
+  node->declare_parameter("mppic.frenet_samples", 0);
+  node->declare_parameter("mppic.vx_max", 1.5);
+  node->declare_parameter("mppic.vx_min", -0.3);
+  node->declare_parameter("mppic.vy_max", 0.5);
+  node->declare_parameter("mppic.wz_max", 1.5);
+  node->declare_parameter("mppic.vx_std", 0.001);
+  node->declare_parameter("mppic.vy_std", 0.001);
+  node->declare_parameter("mppic.wz_std", 0.001);
+  node->declare_parameter("mppic.retry_attempt_limit", 1);
+  node->declare_parameter("mppic.temperature", 0.15);
+  node->declare_parameter("mppic.critics", std::vector<std::string>{"CostCritic"});
+  node->declare_parameter("mppic.CostCritic.consider_footprint", false);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "narrow_corridor_costmap", "", "narrow_corridor_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(100, 100, 0.02, -1.0, -1.0);
+  // Dead-end box: forward blocked at x >= 0.08, high cost right behind the wall,
+  // sides blocked at |y| >= 0.12, rear open (free space for x < -0.02).
+  for (unsigned int x = 0; x < costmap->getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < costmap->getSizeInCellsY(); ++y) {
+      double wx = 0.0;
+      double wy = 0.0;
+      costmap->mapToWorld(x, y, wx, wy);
+      if (wx >= 0.08 || std::abs(wy) >= 0.12) {
+        costmap->setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+      } else if (wx >= -0.02) {
+        costmap->setCost(x, y, 200);
+      }
+    }
+  }
+
+  WarmStartTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+  // Forward warm start guarantees round 0 hits the wall and triggers fallback.
+  optimizer.setWarmStart(0.5f);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  speed.linear.x = 0.0;
+  nav_msgs::msg::Path path;
+  path.poses = {pose};
+  auto goal = pose;
+  goal.pose.position.x = 1.0;
+  path.poses.push_back(goal);
+
+  geometry_msgs::msg::Twist cmd;
+  EXPECT_NO_THROW(cmd = optimizer.evalControl(pose, speed, path, goal.pose, nullptr).twist);
+  EXPECT_LT(cmd.linear.x, -0.05);
+  const auto & traj = optimizer.getLastOptimalTrajectory();
+  ASSERT_EQ(traj.shape(0), 30u);
+  EXPECT_LT(traj(29, 0), -0.1f);
+  for (size_t step = 0; step < traj.shape(0); ++step) {
+    unsigned int mx = 0;
+    unsigned int my = 0;
+    ASSERT_TRUE(costmap->worldToMap(traj(step, 0), traj(step, 1), mx, my));
+    EXPECT_NE(costmap->getCost(mx, my), nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  optimizer.shutdown();
+}
