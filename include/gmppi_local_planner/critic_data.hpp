@@ -65,6 +65,9 @@ struct CriticData
   size_t solve_sequence{0};
   std::optional<double> measured_planar_speed{std::nullopt};
   std::shared_ptr<const models::MotionProfile> motion_profile{};
+  size_t active_batch_size{0};
+  size_t deterministic_start_row{0};
+  size_t deterministic_feasible_count{0};
 };
 
 }  // namespace gmppi_local_planner

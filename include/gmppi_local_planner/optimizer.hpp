@@ -352,6 +352,9 @@ protected:
   unsigned int frenet_size_{0};
   unsigned int frenet_first_row_{0};
   unsigned int frenet_row_count_{0};
+  std::size_t noisy_row_count_{0};
+  std::vector<float> cached_deterministic_costs_;
+  bool has_cached_deterministic_{false};
   bool collect_frenet_diagnostics_{false};
   FrenetDiagnostics frenet_diagnostics_;
   xt::xtensor<float, 1> critic_costs_;

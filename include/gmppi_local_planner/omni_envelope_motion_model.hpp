@@ -17,6 +17,7 @@
 #define GMPPI_LOCAL_PLANNER__OMNI_ENVELOPE_MOTION_MODEL_HPP_
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <memory>
@@ -253,30 +254,88 @@ public:
     const float max_delta_vy = model_dt_ * control_constraints_.ay_max;
     const float min_delta_vy = model_dt_ * control_constraints_.ay_min;
     const float max_delta_wz = model_dt_ * control_constraints_.az_max;
+    const float vx_min = p.constraints.vx_min;
+    const float vx_max = p.constraints.vx_max;
+
+    FloatEnvelope lat_env;
+    lat_env.init(
+      p.lateral_forward_speed_samples, p.lateral_speed_samples,
+      p.constraints.vy, p.constraints.vy >= 0.0f);
+    FloatEnvelope yaw_env;
+    yaw_env.init(
+      p.yaw_forward_speed_samples, p.yaw_rate_samples,
+      p.constraints.wz, p.constraints.wz > 0.0f);
+    const bool speed_coupled = lat_env.size > 1 || yaw_env.size > 1;
+
+    float * __restrict__ cvx_ptr = state.cvx.data();
+    float * __restrict__ cvy_ptr = state.cvy.data();
+    float * __restrict__ cwz_ptr = state.cwz.data();
+    float * __restrict__ vx_ptr = state.vx.data();
+    float * __restrict__ vy_ptr = state.vy.data();
+    float * __restrict__ wz_ptr = state.wz.data();
 
     for (std::size_t i = 0; i < rows; ++i) {
-      float vx = state.vx(i, 0);
-      float vy = state.vy(i, 0);
-      float wz = state.wz(i, 0);
+      const std::size_t offset = i * steps;
+      float * __restrict__ cvx_row = cvx_ptr + offset;
+      float * __restrict__ cvy_row = cvy_ptr + offset;
+      float * __restrict__ cwz_row = cwz_ptr + offset;
+      float * __restrict__ vx_row = vx_ptr + offset;
+      float * __restrict__ vy_row = vy_ptr + offset;
+      float * __restrict__ wz_row = wz_ptr + offset;
+
+      float vx = vx_row[0];
+      float vy = vy_row[0];
+      float wz = wz_row[0];
       for (std::size_t j = 0; j < steps; ++j) {
         const auto forward = accelerationRange(vx, min_delta_vx, max_delta_vx);
         const auto lateral = accelerationRange(vy, min_delta_vy, max_delta_vy);
         const VelocityRange yaw{wz - max_delta_wz, wz + max_delta_wz};
 
-        const auto result = projectStep(
-          {state.cvx(i, j), state.cvy(i, j), state.cwz(i, j)}, vx,
-          forward, lateral, yaw, p);
-        vx = result.vx;
-        vy = result.vy;
-        wz = result.wz;
+        float next_vx = std::clamp(forward.clamp(cvx_row[j]), vx_min, vx_max);
+        const float target_lateral_limit = lat_env.eval(next_vx);
+        const float target_yaw_limit = yaw_env.eval(next_vx);
+        float lateral_limit = target_lateral_limit;
+        float yaw_limit = target_yaw_limit;
 
-        state.cvx(i, j) = vx;
-        state.cvy(i, j) = vy;
-        state.cwz(i, j) = wz;
+        if (speed_coupled) {
+          const float abs_lat_zero = std::abs(lateral.clamp(0.0f));
+          const float abs_yaw_zero = std::abs(yaw.clamp(0.0f));
+          if (abs_lat_zero > lateral_limit || abs_yaw_zero > yaw_limit) {
+            const VelocityRange feasible_forward{
+              std::max(forward.min, vx_min),
+              std::min(forward.max, vx_max)};
+            if (feasible_forward.min <= feasible_forward.max) {
+              if (abs_lat_zero > lateral_limit) {
+                next_vx = findForwardSpeedForEnvelopeFast(
+                  feasible_forward, vx, abs_lat_zero, lat_env);
+              }
+              next_vx = feasible_forward.clamp(next_vx);
+              yaw_limit = yaw_env.eval(next_vx);
+              if (abs_yaw_zero > yaw_limit) {
+                next_vx = findForwardSpeedForEnvelopeFast(
+                  feasible_forward, vx, abs_yaw_zero, yaw_env);
+                yaw_limit = yaw_env.eval(next_vx);
+              }
+              lateral_limit = lat_env.eval(next_vx);
+            }
+          }
+        }
+
+        const float next_vy = clampMagnitude(
+          lateral.clamp(clampMagnitude(cvy_row[j], target_lateral_limit)), lateral_limit);
+        const float next_wz = clampMagnitude(
+          yaw.clamp(clampMagnitude(cwz_row[j], target_yaw_limit)), yaw_limit);
+
+        vx = next_vx;
+        vy = next_vy;
+        wz = next_wz;
+        cvx_row[j] = vx;
+        cvy_row[j] = vy;
+        cwz_row[j] = wz;
         if (j + 1 < steps) {
-          state.vx(i, j + 1) = vx;
-          state.vy(i, j + 1) = vy;
-          state.wz(i, j + 1) = wz;
+          vx_row[j + 1] = vx;
+          vy_row[j + 1] = vy;
+          wz_row[j + 1] = wz;
         }
       }
     }
@@ -290,6 +349,108 @@ private:
 
     float clamp(float value) const {return std::clamp(value, min, max);}
   };
+
+  struct FloatEnvelope
+  {
+    static constexpr std::size_t kStackCap = 16;
+    std::size_t size{0};
+    std::array<float, kStackCap> x_stack{};
+    std::array<float, kStackCap> y_stack{};
+    std::array<float, kStackCap> slope_stack{};
+    std::vector<float> x_heap;
+    std::vector<float> y_heap;
+    std::vector<float> slope_heap;
+    const float * x{nullptr};
+    const float * y{nullptr};
+    const float * slope{nullptr};
+    float limit_cap{0.0f};
+    bool has_cap{false};
+
+    void init(
+      const std::vector<double> & xs, const std::vector<double> & ys,
+      float cap, bool cap_enabled)
+    {
+      size = xs.size();
+      limit_cap = cap;
+      has_cap = cap_enabled;
+      float * xd = x_stack.data();
+      float * yd = y_stack.data();
+      float * sd = slope_stack.data();
+      if (size > kStackCap) {
+        x_heap.resize(size);
+        y_heap.resize(size);
+        slope_heap.resize(size > 1 ? size - 1 : 0);
+        xd = x_heap.data();
+        yd = y_heap.data();
+        sd = slope_heap.data();
+      }
+      for (std::size_t i = 0; i < size; ++i) {
+        xd[i] = static_cast<float>(xs[i]);
+        yd[i] = static_cast<float>(ys[i]);
+      }
+      for (std::size_t i = 0; i + 1 < size; ++i) {
+        const double span = xs[i + 1] - xs[i];
+        sd[i] = span > 0.0 ? static_cast<float>((ys[i + 1] - ys[i]) / span) : 0.0f;
+      }
+      x = xd;
+      y = yd;
+      slope = sd;
+    }
+
+    float eval(float speed) const noexcept
+    {
+      const float s = std::abs(speed);
+      float val;
+      if (size <= 1 || s <= x[0]) {
+        val = y[0];
+      } else if (s >= x[size - 1]) {
+        val = y[size - 1];
+      } else {
+        std::size_t i = 0;
+        while (i + 2 < size && s > x[i + 1]) {
+          ++i;
+        }
+        val = y[i] + (s - x[i]) * slope[i];
+      }
+      return has_cap ? std::min(val, limit_cap) : val;
+    }
+  };
+
+  static float findForwardSpeedForEnvelopeFast(
+    VelocityRange forward, float previous, float required_limit,
+    const FloatEnvelope & env) noexcept
+  {
+    float best_speed = forward.clamp(previous);
+    float best_limit = env.eval(best_speed);
+    if (best_limit >= required_limit) {
+      return best_speed;
+    }
+
+    const auto consider = [&](float speed) {
+        const float limit = env.eval(speed);
+        if (limit > best_limit) {
+          best_speed = speed;
+          best_limit = limit;
+        }
+      };
+
+    consider(forward.min);
+    consider(forward.max);
+    consider(forward.clamp(0.0f));
+    for (std::size_t k = 0; k < env.size; ++k) {
+      if (best_limit >= required_limit) {
+        break;
+      }
+      const float speed = env.x[k];
+      if (speed > forward.min && speed < forward.max) {
+        consider(speed);
+      }
+      if (-speed > forward.min && -speed < forward.max) {
+        consider(-speed);
+      }
+    }
+    return best_speed;
+  }
 
   static VelocityRange accelerationRange(float previous, float min_delta, float max_delta)
   {

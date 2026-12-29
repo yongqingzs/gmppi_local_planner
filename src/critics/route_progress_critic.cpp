@@ -587,73 +587,17 @@ Point guideSide(
   return lateral > 0.0f ? normal : -normal;
 }
 
-struct Segment
-{
-  float x, y, dx, dy, inverse_length_sq;
-  float arc_start, length, heading;
-};
-
 using Batch = xsimd::batch<float>;
 using IndexBatch = xsimd::batch<int, Batch::arch_type>;
 
-class ReferencePath
-{
-public:
-  explicit ReferencePath(size_t size) {segments.reserve(size);}
-
-  void append(const Point & start, const Point & end, bool merge_collinear = false)
-  {
-    Point origin = start;
-    Point delta = end - origin;
-    if (delta.squaredNorm() <= 1e-8f) {
-      return;
-    }
-    if (merge_collinear && !segments.empty()) {
-      const auto & previous = segments.back();
-      const float cross = previous.dx * delta.y() - previous.dy * delta.x();
-      const float dot = previous.dx * delta.x() + previous.dy * delta.y();
-      if (dot > 0.0f && std::abs(cross) <= 1e-5f * previous.length) {
-        origin = Point(previous.x, previous.y);
-        delta = end - origin;
-        length = previous.arc_start;
-        segments.pop_back();
-      }
-    }
-    const float length_sq = delta.squaredNorm();
-    const float segment_length = std::sqrt(length_sq);
-    segments.push_back({origin.x(), origin.y(), delta.x(), delta.y(), 1.0f / length_sq,
-        length, segment_length, std::atan2(delta.y(), delta.x())});
-    length += segment_length;
-  }
-
-  std::vector<Segment>::const_iterator segmentAtArc(float arc) const
-  {
-    return std::lower_bound(
-      segments.begin(), segments.end(), arc, [](const Segment & segment, float value) {
-        return segment.arc_start + segment.length < value;
-      });
-  }
-
-  Point pointAtArc(float arc) const
-  {
-    const auto it = segmentAtArc(arc);
-    const auto & segment = it == segments.end() ? segments.back() : *it;
-    const float fraction = std::clamp((arc - segment.arc_start) / segment.length, 0.0f, 1.0f);
-    return Point(segment.x + fraction * segment.dx, segment.y + fraction * segment.dy);
-  }
-
-  std::vector<Segment> segments;
-  float length{0.0f};
-};
-
-template<typename T>
+template<typename T, typename Segment>
 struct Projection
 {
   T fraction, distance_sq;
 };
 
-template<typename T>
-Projection<T> project(
+template<typename T, typename Segment>
+Projection<T, Segment> project(
   const T & x, const T & y, const Segment & segment, float lower = 0.0f, float upper = 1.0f)
 {
   const T dx = x - T(segment.x);
@@ -670,17 +614,25 @@ Projection<T> project(
   return {fraction, ex * ex + ey * ey};
 }
 
-xt::xtensor<float, 1> scoreReference(
-  const CriticData & data, const ReferencePath & reference, const Point & target,
+template<typename ReferencePath>
+void scoreReference(
+  const CriticData & data, size_t active_count, float * out,
+  const ReferencePath & reference, const Point & target,
   float progress_scale, int trajectory_point_step, float backward_penalty,
   float vx_max, float path_align_weight)
 {
   const auto & traj = data.trajectories;
-  const size_t last_step = traj.x.shape(1) - 1;
+  const size_t steps = traj.x.shape(1);
+  if (active_count == 0 || steps == 0) {
+    return;
+  }
+  const size_t last_step = steps - 1;
   const size_t step = std::max(trajectory_point_step, 1);
   const size_t sample_count = last_step / step + 1;
-  xt::xtensor<float, 1> cost = xt::mean(xt::maximum(-data.state.vx, 0.0f), {1});
-  cost *= backward_penalty / std::max(vx_max, 0.5f);
+  const float inv_sample_count = 1.0f / static_cast<float>(sample_count);
+  const float inv_steps = 1.0f / static_cast<float>(steps);
+  const float backward_scale = backward_penalty / std::max(vx_max, 0.5f) * inv_steps;
+  const float * __restrict__ vx_data = data.state.vx.data();
 
   std::vector<IndexBatch> sample_offsets;
   sample_offsets.reserve((sample_count + Batch::size - 1) / Batch::size);
@@ -692,7 +644,12 @@ xt::xtensor<float, 1> scoreReference(
     sample_offsets.push_back(IndexBatch::load_unaligned(offsets.data()));
   }
 
-  for (size_t i = 0; i < traj.x.shape(0); ++i) {
+  for (size_t i = 0; i < active_count; ++i) {
+    const float * __restrict__ vx_row = vx_data + i * steps;
+    float backward_sum = 0.0f;
+    for (size_t j = 0; j < steps; ++j) {
+      backward_sum += std::max(-vx_row[j], 0.0f);
+    }
     float remaining = 0.0f, alignment = 0.0f;
     for (size_t batch = 0; batch < sample_offsets.size(); ++batch) {
       const Batch x = Batch::gather(&traj.x(i, 0), sample_offsets[batch]);
@@ -719,10 +676,11 @@ xt::xtensor<float, 1> scoreReference(
         remaining += reference.length - arcs[lane];
       }
     }
-    remaining /= sample_count;
-    cost(i) += remaining / progress_scale + path_align_weight * alignment / sample_count;
+    remaining *= inv_sample_count;
+    out[i] = backward_sum * backward_scale +
+      remaining / progress_scale +
+      path_align_weight * alignment * inv_sample_count;
   }
-  return cost;
 }
 
 }  // namespace
@@ -760,6 +718,9 @@ void RouteProgressCritic::initialize()
     throw std::invalid_argument("Invalid RouteProgressCritic blockage distance");
   }
   guide_input_ = nullptr;
+  cached_route_input_ = nullptr;
+  cached_route_sequence_ = 0;
+  cached_route_progress_scale_ = 0.0f;
   guide_.clear();
   const float horizon_distance = vx_max_ * time_steps * model_dt;
   lookahead_distance_ = lookahead_distance <= 0.0f ? horizon_distance : lookahead_distance;
@@ -773,24 +734,23 @@ void RouteProgressCritic::initialize()
 
 namespace
 {
-xt::xtensor<float, 1> terminalStopCost(
-  const CriticData & data, float weight, float vmax, float braking, float lag, float model_dt)
+void addTerminalStopCost(
+  const CriticData & data, size_t active_count, float * out,
+  float weight, float vmax, float braking, float lag, float model_dt)
 {
-  const auto count = data.trajectories.x.shape(0);
   const auto steps = data.trajectories.x.shape(1);
   const auto path_size = data.path.x.shape(0);
-  xt::xtensor<float, 1> penalty = xt::zeros<float>({count});
-  if (weight <= 0.0f || steps < 2 || path_size < 2 || model_dt <= 0.0f || braking <= 0.0f ||
-    vmax <= 0.0f)
+  if (active_count == 0 || weight <= 0.0f || steps < 2 || path_size < 2 ||
+    model_dt <= 0.0f || braking <= 0.0f || vmax <= 0.0f)
   {
-    return penalty;
+    return;
   }
 
   // data.path is pruned to a sliding window; only brake when its end is the real goal.
   const float end_dx = data.path.x(path_size - 1) - static_cast<float>(data.goal.position.x);
   const float end_dy = data.path.y(path_size - 1) - static_cast<float>(data.goal.position.y);
   if (std::hypot(end_dx, end_dy) > 0.25f) {
-    return penalty;
+    return;
   }
 
   std::vector<float> cumulative(path_size, 0.0f);
@@ -802,7 +762,7 @@ xt::xtensor<float, 1> terminalStopCost(
   const float horizon = static_cast<float>(steps - 1) * model_dt;
   const float stop_dist = vmax * lag + (vmax * vmax) / (2.0f * braking);
   if (total_len > stop_dist + vmax * horizon) {
-    return penalty;
+    return;
   }
 
   const float b_lag = braking * lag;
@@ -810,21 +770,27 @@ xt::xtensor<float, 1> terminalStopCost(
   const float inv_dt = 1.0f / model_dt;
   const float norm = weight / (static_cast<float>(steps - 1) * std::max(vmax * vmax, 1e-6f));
   const size_t max_seg = path_size - 1;
+  const float * __restrict__ path_x = data.path.x.data();
+  const float * __restrict__ path_y = data.path.y.data();
+  const float * __restrict__ traj_x = data.trajectories.x.data();
+  const float * __restrict__ traj_y = data.trajectories.y.data();
 
-  for (size_t rollout = 0; rollout < count; ++rollout) {
+  for (size_t rollout = 0; rollout < active_count; ++rollout) {
+    const float * __restrict__ x_row = traj_x + rollout * steps;
+    const float * __restrict__ y_row = traj_y + rollout * steps;
     float total = 0.0f;
     size_t seg = 0;
     for (size_t step = 1; step < steps; ++step) {
-      const float x = data.trajectories.x(rollout, step);
-      const float y = data.trajectories.y(rollout, step);
+      const float x = x_row[step];
+      const float y = y_row[step];
       const size_t win_end = std::min(max_seg, seg + 8);
       float best_sq = std::numeric_limits<float>::max();
       size_t best_seg = seg;
       float best_frac = 0.0f;
       float best_len = 0.0f;
       for (size_t s = seg; s < win_end; ++s) {
-        const float ax = data.path.x(s), ay = data.path.y(s);
-        const float dx = data.path.x(s + 1) - ax, dy = data.path.y(s + 1) - ay;
+        const float ax = path_x[s], ay = path_y[s];
+        const float dx = path_x[s + 1] - ax, dy = path_y[s + 1] - ay;
         const float len_sq = dx * dx + dy * dy;
         if (len_sq <= 1e-12f) {
           continue;
@@ -842,15 +808,12 @@ xt::xtensor<float, 1> terminalStopCost(
       seg = best_seg;
       const float remaining = std::max(0.0f, total_len - (cumulative[seg] + best_frac * best_len));
       const float cap = std::max(0.0f, -b_lag + std::sqrt(b_lag_sq + 2.0f * braking * remaining));
-      const float speed = std::hypot(
-        x - data.trajectories.x(rollout, step - 1),
-        y - data.trajectories.y(rollout, step - 1)) * inv_dt;
+      const float speed = std::hypot(x - x_row[step - 1], y - y_row[step - 1]) * inv_dt;
       const float excess = std::max(0.0f, speed - cap);
       total += excess * excess;
     }
-    penalty(rollout) = total * norm;
+    out[rollout] += total * norm;
   }
-  return penalty;
 }
 }  // namespace
 
@@ -860,6 +823,15 @@ void RouteProgressCritic::score(CriticData & data)
     return;
   }
 
+  const size_t total_count = data.trajectories.x.shape(0);
+  const size_t steps = data.trajectories.x.shape(1);
+  if (total_count == 0 || steps == 0) {
+    return;
+  }
+  const size_t active_count =
+    (data.active_batch_size > 0 && data.active_batch_size < total_count) ?
+    data.active_batch_size : total_count;
+
   const auto path_size = data.path.x.shape(0);
   const auto & pose = data.state.pose.pose;
   const bool near_goal = utils::withinPositionGoalTolerance(
@@ -868,13 +840,27 @@ void RouteProgressCritic::score(CriticData & data)
     return;
   }
 
-  auto cost = (path_size >= 2 && updateGuide(data)) ? scoreGuide(data) :
-    (near_goal ? scoreGoal(data) : scoreRoute(data));
-  cost *= weight_;
-  if (power_ > 1u) {
-    data.costs += xt::pow(cost, power_);
+  cost_buffer_.resize(active_count);
+  float * __restrict__ out = cost_buffer_.data();
+  if (path_size >= 2 && updateGuide(data)) {
+    scoreGuide(data, active_count, out);
+  } else if (near_goal) {
+    scoreGoal(data, active_count, out);
   } else {
-    data.costs += cost;
+    updateCachedRoute(data, std::max(lookahead_distance_, 0.5f));
+    scoreRoute(data, active_count, out);
+  }
+
+  float * __restrict__ dst = data.costs.data();
+  if (power_ > 1u) {
+    const float power = static_cast<float>(power_);
+    for (size_t i = 0; i < active_count; ++i) {
+      dst[i] += std::pow(out[i] * weight_, power);
+    }
+  } else {
+    for (size_t i = 0; i < active_count; ++i) {
+      dst[i] += out[i] * weight_;
+    }
   }
 }
 
@@ -947,21 +933,40 @@ bool RouteProgressCritic::updateGuide(CriticData & data)
   return true;
 }
 
-xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
+void RouteProgressCritic::updateCachedRoute(const CriticData & data, float progress_scale)
+{
+  if (data.iteration > 0 &&
+    cached_route_input_ == &data &&
+    cached_route_sequence_ == data.solve_sequence &&
+    cached_route_progress_scale_ == progress_scale)
+  {
+    return;
+  }
+
+  const auto & path = data.path;
+  const size_t last_idx = path.x.size() - 1;
+  cached_route_start_ = Point(path.x(0), path.y(0));
+  cached_route_.reset(last_idx);
+  for (size_t i = 0; i < last_idx && cached_route_.length < 2.0f * progress_scale; ++i) {
+    cached_route_.append(
+      Point(path.x(i), path.y(i)), Point(path.x(i + 1), path.y(i + 1)), true);
+  }
+  cached_route_.buildChordHeadings();
+  cached_route_input_ = &data;
+  cached_route_sequence_ = data.solve_sequence;
+  cached_route_progress_scale_ = progress_scale;
+}
+
+void RouteProgressCritic::scoreRoute(CriticData & data, size_t active_count, float * out) const
 {
   if (!data.furthest_reached_path_point) {
     data.furthest_reached_path_point = 0;
   }
   utils::setPathCostsIfNotSet(data, costmap_ros_);
 
-  const auto & path = data.path;
   const float progress_scale = std::max(lookahead_distance_, 0.5f);
-  const size_t last_idx = path.x.size() - 1;
-  const Point start(path.x(0), path.y(0));
-  ReferencePath reference(last_idx);
-  for (size_t i = 0; i < last_idx && reference.length < 2.0f * progress_scale; ++i) {
-    reference.append(Point(path.x(i), path.y(i)), Point(path.x(i + 1), path.y(i + 1)), true);
-  }
+  const auto & reference = cached_route_;
+  const Point start = cached_route_start_;
 
   struct RouteProjection
   {
@@ -996,26 +1001,41 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
     };
 
   const auto & traj = data.trajectories;
-  const size_t last_step = traj.x.shape(1) - 1;
+  const size_t steps = traj.x.shape(1);
+  const size_t last_step = steps - 1;
   const size_t step = std::max(trajectory_point_step_, 1);
   const size_t sample_count = last_step / step + 1;
+  const float inv_sample_count = 1.0f / static_cast<float>(sample_count);
+  const float inv_steps = 1.0f / static_cast<float>(steps);
+  const float backward_scale = backward_penalty_ / std::max(vx_max_, 0.5f) * inv_steps;
   const float deadband = std::clamp(route_heading_deadband_, 0.0f, M_PIF - 0.1f);
+  const float heading_norm = route_heading_weight_ / (M_PIF - deadband);
   const bool score_heading = route_heading_weight_ > 0.0f && !reference.segments.empty();
-  xt::xtensor<float, 1> cost = xt::mean(xt::maximum(-data.state.vx, 0.0f), {1});
-  cost *= backward_penalty_ / std::max(vx_max_, 0.5f);
-  for (size_t i = 0; i < traj.x.shape(0); ++i) {
+  const float * __restrict__ traj_x = traj.x.data();
+  const float * __restrict__ traj_y = traj.y.data();
+  const float * __restrict__ traj_yaw = traj.yaws.data();
+  const float * __restrict__ vx_data = data.state.vx.data();
+
+  for (size_t i = 0; i < active_count; ++i) {
+    const float * __restrict__ x_row = traj_x + i * steps;
+    const float * __restrict__ y_row = traj_y + i * steps;
+    const float * __restrict__ yaw_row = traj_yaw + i * steps;
+    const float * __restrict__ vx_row = vx_data + i * steps;
+
+    float backward_sum = 0.0f;
+    for (size_t j = 0; j < steps; ++j) {
+      backward_sum += std::max(-vx_row[j], 0.0f);
+    }
+
     float alignment = 0.0f, sum_arc = 0.0f, base_arc = 0.0f, heading_sum = 0.0f;
-    float prev_x = traj.x(i, 0), prev_y = traj.y(i, 0);
+    float prev_x = x_row[0], prev_y = y_row[0];
     size_t heading_count = 0;
     const auto heading_error = [&](float yaw, float arc, float fallback_heading) {
-        const Point chord = reference.pointAtArc(std::min(reference.length, arc + 0.8f)) -
-          reference.pointAtArc(arc);
-        const float heading = chord.squaredNorm() > 1e-4f ?
-          std::atan2(chord.y(), chord.x()) : fallback_heading;
+        const float heading = reference.chordHeadingAtArc(arc, fallback_heading);
         return std::abs(angles::shortest_angular_distance(yaw, heading));
       };
     for (size_t j = 0; j <= last_step; j += step) {
-      const float x = traj.x(i, j), y = traj.y(i, j);
+      const float x = x_row[j], y = y_row[j];
       const float lower = j == 0 ? 0.0f : std::max(0.0f, base_arc - 0.35f);
       const float upper = j == 0 ? 1.0f : base_arc + std::hypot(x - prev_x, y - prev_y) + 0.50f;
       const auto projection = project_in_window(x, y, lower, upper);
@@ -1023,78 +1043,98 @@ xt::xtensor<float, 1> RouteProgressCritic::scoreRoute(CriticData & data) const
       sum_arc += projection.arc;
       base_arc = projection.arc;
       if (score_heading) {
-        heading_sum += heading_error(traj.yaws(i, j), projection.arc, projection.heading);
+        heading_sum += heading_error(yaw_row[j], projection.arc, projection.heading);
         ++heading_count;
       }
       prev_x = x;
       prev_y = y;
     }
 
-    const float tx = traj.x(i, last_step), ty = traj.y(i, last_step);
+    const float tx = x_row[last_step], ty = y_row[last_step];
     const float last_moved = std::hypot(tx - prev_x, ty - prev_y);
     const auto terminal = project_in_window(
       tx, ty, std::max(0.0f, base_arc - 0.35f), base_arc + last_moved + 0.50f);
-    if (last_step % step != 0) {
-      if (score_heading) {
-        heading_sum += heading_error(traj.yaws(i, last_step), terminal.arc, terminal.heading);
-        ++heading_count;
-      }
+    if (last_step % step != 0 && score_heading) {
+      heading_sum += heading_error(yaw_row[last_step], terminal.arc, terminal.heading);
+      ++heading_count;
     }
-    const float mean_remaining = reference.length - sum_arc / sample_count;
+    const float mean_remaining = reference.length - sum_arc * inv_sample_count;
     const float remaining = reference.length - terminal.arc +
       route_mean_progress_weight_ * mean_remaining;
-    cost(i) += remaining / progress_scale + path_align_weight_ * alignment / sample_count;
+    float row_cost = backward_sum * backward_scale +
+      remaining / progress_scale +
+      path_align_weight_ * alignment * inv_sample_count;
 
     if (score_heading) {
       const float terminal_error = heading_error(
-        traj.yaws(i, last_step), terminal.arc, terminal.heading);
+        yaw_row[last_step], terminal.arc, terminal.heading);
       const float error = 0.5f * (heading_sum / heading_count + terminal_error);
-      cost(i) += route_heading_weight_ * std::max(error - deadband, 0.0f) / (M_PIF - deadband);
+      row_cost += heading_norm * std::max(error - deadband, 0.0f);
     }
+    out[i] = row_cost;
   }
-  return cost + terminalStopCost(
-    data, terminal_stop_weight_, vx_max_, terminal_stop_braking_, terminal_stop_lag_, model_dt_);
+  addTerminalStopCost(
+    data, active_count, out,
+    terminal_stop_weight_, vx_max_, terminal_stop_braking_, terminal_stop_lag_, model_dt_);
 }
 
-xt::xtensor<float, 1> RouteProgressCritic::scoreGuide(const CriticData & data) const
+void RouteProgressCritic::scoreGuide(
+  const CriticData & data, size_t active_count,
+  float * out) const
 {
   ReferencePath reference(guide_.size() - 1);
   for (size_t i = 1; i < guide_.size(); ++i) {
     reference.append(guide_[i - 1], guide_[i]);
   }
-  return scoreReference(
-    data, reference, guide_.back(), std::clamp(reference.length, 0.5f, 1.5f),
+  scoreReference(
+    data, active_count, out, reference, guide_.back(), std::clamp(reference.length, 0.5f, 1.5f),
     trajectory_point_step_, backward_penalty_, vx_max_, path_align_weight_);
 }
 
-xt::xtensor<float, 1> RouteProgressCritic::scoreGoal(const CriticData & data) const
+void RouteProgressCritic::scoreGoal(const CriticData & data, size_t active_count, float * out) const
 {
   const auto & traj = data.trajectories;
+  const size_t steps = traj.x.shape(1);
+  const float inv_steps = 1.0f / static_cast<float>(steps);
+  const float inv_approach = 1.0f / std::max(goal_approach_distance_, 0.5f);
   const float goal_x = data.goal.position.x;
   const float goal_y = data.goal.position.y;
-  xt::xtensor<float, 1> cost = xt::mean(xt::hypot(traj.x - goal_x, traj.y - goal_y), {1});
-  cost /= std::max(goal_approach_distance_, 0.5f);
-
-  const auto stop_cost = terminalStopCost(
-    data, terminal_stop_weight_, vx_max_, terminal_stop_braking_, terminal_stop_lag_, model_dt_);
+  const float * __restrict__ traj_x = traj.x.data();
+  const float * __restrict__ traj_y = traj.y.data();
 
   // The position-only arrival checker advertises a full half-turn yaw tolerance.
   geometry_msgs::msg::Pose pose_tolerance;
   geometry_msgs::msg::Twist velocity_tolerance;
-  if (data.goal_checker && data.goal_checker->getTolerances(pose_tolerance, velocity_tolerance) &&
-    std::abs(tf2::getYaw(pose_tolerance.orientation)) >= M_PI)
-  {
-    return cost + stop_cost;
-  }
+  const bool skip_yaw = data.goal_checker &&
+    data.goal_checker->getTolerances(pose_tolerance, velocity_tolerance) &&
+    std::abs(tf2::getYaw(pose_tolerance.orientation)) >= M_PI;
+  const float goal_yaw = skip_yaw ? 0.0f : static_cast<float>(tf2::getYaw(data.goal.orientation));
+  const float angle_scale = 0.5f * (goal_angle_weight_ / static_cast<float>(M_PI));
+  const float * __restrict__ traj_yaw = skip_yaw ? nullptr : traj.yaws.data();
 
-  const float goal_yaw = tf2::getYaw(data.goal.orientation);
-  const xt::xtensor<float, 2> yaw_error =
-    xt::abs(utils::shortest_angular_distance(traj.yaws, goal_yaw));
-  const auto mean_yaw_error = xt::mean(yaw_error, {1});
-  const auto terminal_yaw_error = xt::view(yaw_error, xt::all(), -1);
-  cost += 0.5f * (mean_yaw_error + terminal_yaw_error) *
-    (goal_angle_weight_ / static_cast<float>(M_PI));
-  return cost + stop_cost;
+  for (size_t i = 0; i < active_count; ++i) {
+    const float * __restrict__ x_row = traj_x + i * steps;
+    const float * __restrict__ y_row = traj_y + i * steps;
+    float dist_sum = 0.0f;
+    for (size_t j = 0; j < steps; ++j) {
+      dist_sum += std::hypot(x_row[j] - goal_x, y_row[j] - goal_y);
+    }
+    float row_cost = (dist_sum * inv_steps) * inv_approach;
+    if (!skip_yaw) {
+      const float * __restrict__ yaw_row = traj_yaw + i * steps;
+      float yaw_sum = 0.0f;
+      for (size_t j = 0; j < steps; ++j) {
+        yaw_sum += std::abs(angles::shortest_angular_distance(yaw_row[j], goal_yaw));
+      }
+      const float terminal_yaw =
+        std::abs(angles::shortest_angular_distance(yaw_row[steps - 1], goal_yaw));
+      row_cost += (yaw_sum * inv_steps + terminal_yaw) * angle_scale;
+    }
+    out[i] = row_cost;
+  }
+  addTerminalStopCost(
+    data, active_count, out,
+    terminal_stop_weight_, vx_max_, terminal_stop_braking_, terminal_stop_lag_, model_dt_);
 }
 
 }  // namespace gmppi_local_planner::critics

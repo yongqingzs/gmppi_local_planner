@@ -416,6 +416,9 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
   costs_ = xt::zeros<float>({settings_.batch_size});
   softmax_weights_.assign(settings_.batch_size, 0.0f);
   generated_trajectories_.reset(settings_.batch_size, settings_.time_steps);
+  noisy_row_count_ = 0;
+  cached_deterministic_costs_.clear();
+  has_cached_deterministic_ = false;
 
   noise_generator_.reset(settings_, isHolonomic());
   motion_model_->initialize(settings_.constraints, settings_.model_dt);
@@ -499,13 +502,37 @@ void Optimizer::optimize()
 {
   for (size_t i = 0; i < settings_.iteration_count; ++i) {
     critics_data_.iteration = i;
+    if (i == 0) {
+      has_cached_deterministic_ = false;
+    }
     generateNoisedTrajectories();
+    const bool use_cache = (i > 0) && has_cached_deterministic_ &&
+      noisy_row_count_ < settings_.batch_size &&
+      cached_deterministic_costs_.size() == (settings_.batch_size - noisy_row_count_);
+    if (use_cache) {
+      critics_data_.active_batch_size = noisy_row_count_;
+    } else {
+      critics_data_.active_batch_size = settings_.batch_size;
+      critics_data_.deterministic_start_row = noisy_row_count_;
+      critics_data_.deterministic_feasible_count = 0;
+    }
     // Each batch needs fresh costs and collision status for its own trajectories.
     costs_.fill(0.0f);
     critics_data_.fail_flag = false;
     critic_manager_.evalTrajectoriesScores(critics_data_);
     if (critics_data_.fail_flag) {
       continue;
+    }
+    if (use_cache) {
+      std::copy(
+        cached_deterministic_costs_.begin(),
+        cached_deterministic_costs_.end(),
+        costs_.data() + noisy_row_count_);
+    } else if (noisy_row_count_ < settings_.batch_size) {
+      cached_deterministic_costs_.assign(
+        costs_.data() + noisy_row_count_,
+        costs_.data() + settings_.batch_size);
+      has_cached_deterministic_ = true;
     }
     updateControlSequence();
   }
@@ -559,6 +586,10 @@ void Optimizer::prepare(
   critics_data_.motion_profile = active_profile_;
   critics_data_.furthest_reached_path_point.reset();
   critics_data_.path_pts_valid.reset();
+  critics_data_.active_batch_size = settings_.batch_size;
+  critics_data_.deterministic_start_row = 0;
+  critics_data_.deterministic_feasible_count = 0;
+  has_cached_deterministic_ = false;
 }
 
 void Optimizer::shiftControlSequence()
@@ -948,6 +979,7 @@ void Optimizer::generateNoisedTrajectories()
   frenet_first_row_ = first_tail - 2 * turn_pairs - frenet_row_count_;
   const std::size_t noisy_row_count =
     s.batch_size - tail_count - 2 * turn_pairs - frenet_row_count_;
+  noisy_row_count_ = noisy_row_count;
   const bool reuse_deterministic =
     (critics_data_.iteration > 0) && (noisy_row_count < s.batch_size);
 
@@ -1268,12 +1300,14 @@ void Optimizer::integrateStateVelocities(
         float y = 0.0f;
         float yaw_delta = 0.0f;
         float yaw = initial_yaw;
+        const size_t row_offset = i * steps;
         for (size_t j = 0; j < steps; ++j) {
           const float cosine = j == 0 ? initial_cosine : std::cos(yaw);
           const float sine = j == 0 ? initial_sine : std::sin(yaw);
-          float vx = state.vx(i, j);
-          float vy = holonomic ? state.vy(i, j) : 0.0f;
-          float wz = state.wz(i, j);
+          const size_t idx = row_offset + j;
+          float vx = src_vx[idx];
+          float vy = holonomic ? src_vy[idx] : 0.0f;
+          float wz = src_wz[idx];
           if constexpr (decltype(apply_deadzone)::value) {
             models::applyEffectiveSpeedDeadzone(vx, vy, wz, settings_.effective_speed);
           }
@@ -1287,9 +1321,9 @@ void Optimizer::integrateStateVelocities(
           y += dy * model_dt;
           yaw_delta += wz * model_dt;
           yaw = yaw_delta + initial_yaw;
-          trajectories.x(i, j) = initial_x + x;
-          trajectories.y(i, j) = initial_y + y;
-          trajectories.yaws(i, j) = yaw;
+          dst_x[idx] = initial_x + x;
+          dst_y[idx] = initial_y + y;
+          dst_yaw[idx] = yaw;
         }
       }
     };

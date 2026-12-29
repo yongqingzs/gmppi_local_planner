@@ -660,3 +660,83 @@ TEST_F(OmniEnvelopeTest, MaxPlanarSpeedEvaluatesInteriorEnvelopeKnots)
   // At vx = 0.8, vy = 0.5 -> hypot(0.8, 0.5) = 0.9434 > hypot(0.9, 0.25) = 0.9341.
   EXPECT_NEAR(profile.maxPlanarSpeed(), std::hypot(0.8, 0.5), 1e-6);
 }
+
+TEST_F(OmniEnvelopeTest, PredictRowsMatchesProjectCommandPointwise)
+{
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.lateral_forward_speed_samples", std::vector<double>{0.0, 0.6, 1.2});
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.lateral_speed_samples", std::vector<double>{0.5, 0.35, 0.0});
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.yaw_forward_speed_samples", std::vector<double>{0.0, 0.8, 1.5});
+  node_->declare_parameter(
+    "mppic.OmniEnvelope.yaw_rate_samples", std::vector<double>{1.5, 1.0, 0.4});
+
+  OmniEnvelopeMotionModel model(&parameters_, "mppic");
+  models::ControlConstraints limits{1.5f, -0.5f, 0.5f, 1.5f, 2.0f, -2.0f, 1.5f, -1.5f, 3.0f};
+  const float dt = 0.05f;
+  model.initialize(limits, dt);
+
+  auto profile = std::make_shared<models::MotionProfile>(*model.getDefaultProfile());
+  profile->constraints = limits;
+  model.setProfile(profile);
+
+  constexpr std::size_t kRows = 16;
+  constexpr std::size_t kSteps = 20;
+  models::State state_batch;
+  models::State state_ref;
+  state_batch.reset(kRows, kSteps);
+  state_ref.reset(kRows, kSteps);
+
+  for (std::size_t i = 0; i < kRows; ++i) {
+    const float vx0 = -0.3f + 0.1f * static_cast<float>(i);
+    const float vy0 = -0.4f + 0.05f * static_cast<float>(i);
+    const float wz0 = -1.0f + 0.12f * static_cast<float>(i);
+    state_batch.vx(i, 0) = vx0;
+    state_batch.vy(i, 0) = vy0;
+    state_batch.wz(i, 0) = wz0;
+    state_ref.vx(i, 0) = vx0;
+    state_ref.vy(i, 0) = vy0;
+    state_ref.wz(i, 0) = wz0;
+    for (std::size_t j = 0; j < kSteps; ++j) {
+      const float cvx = std::sin(0.3f * i + 0.25f * j) * 1.8f;
+      const float cvy = std::cos(0.4f * i - 0.3f * j) * 0.7f;
+      const float cwz = std::sin(0.5f * i - 0.2f * j) * 1.8f;
+      state_batch.cvx(i, j) = cvx;
+      state_batch.cvy(i, j) = cvy;
+      state_batch.cwz(i, j) = cwz;
+      state_ref.cvx(i, j) = cvx;
+      state_ref.cvy(i, j) = cvy;
+      state_ref.cwz(i, j) = cwz;
+    }
+  }
+
+  model.predictRows(state_batch, 12);
+
+  for (std::size_t i = 0; i < 12; ++i) {
+    models::Control prev{state_ref.vx(i, 0), state_ref.vy(i, 0), state_ref.wz(i, 0)};
+    for (std::size_t j = 0; j < kSteps; ++j) {
+      const models::Control target{
+        state_ref.cvx(i, j), state_ref.cvy(i, j), state_ref.cwz(i, j)};
+      const auto projected = model.projectCommand(target, prev, limits, dt, *profile);
+      EXPECT_NEAR(state_batch.cvx(i, j), projected.vx, 1e-5f);
+      EXPECT_NEAR(state_batch.cvy(i, j), projected.vy, 1e-5f);
+      EXPECT_NEAR(state_batch.cwz(i, j), projected.wz, 1e-5f);
+      if (j + 1 < kSteps) {
+        EXPECT_NEAR(state_batch.vx(i, j + 1), projected.vx, 1e-5f);
+        EXPECT_NEAR(state_batch.vy(i, j + 1), projected.vy, 1e-5f);
+        EXPECT_NEAR(state_batch.wz(i, j + 1), projected.wz, 1e-5f);
+      }
+      prev = projected;
+    }
+  }
+
+  // Rows >= row_count must remain untouched.
+  for (std::size_t i = 12; i < kRows; ++i) {
+    for (std::size_t j = 0; j < kSteps; ++j) {
+      EXPECT_FLOAT_EQ(state_batch.cvx(i, j), state_ref.cvx(i, j));
+      EXPECT_FLOAT_EQ(state_batch.cvy(i, j), state_ref.cvy(i, j));
+      EXPECT_FLOAT_EQ(state_batch.cwz(i, j), state_ref.cwz(i, j));
+    }
+  }
+}

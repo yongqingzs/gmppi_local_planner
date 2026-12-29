@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
+
 #include "gmppi_local_planner/critics/twirling_critic.hpp"
 
 namespace gmppi_local_planner::critics
@@ -30,17 +32,33 @@ void TwirlingCritic::initialize()
 
 void TwirlingCritic::score(CriticData & data)
 {
-  using xt::evaluation_strategy::immediate;
   if (!enabled_ ||
     utils::withinPositionGoalTolerance(data.goal_checker, data.state.pose.pose, data.goal))
   {
     return;
   }
 
-  if (power_ > 1u) {
-    data.costs += xt::pow(xt::mean(xt::fabs(data.state.wz), {1}, immediate) * weight_, power_);
-  } else {
-    data.costs += xt::mean(xt::fabs(data.state.wz), {1}, immediate) * weight_;
+  const size_t total_count = data.state.wz.shape(0);
+  const size_t steps = data.state.wz.shape(1);
+  if (total_count == 0 || steps == 0) {
+    return;
+  }
+
+  const size_t active_count =
+    (data.active_batch_size > 0 && data.active_batch_size < total_count) ?
+    data.active_batch_size : total_count;
+  const float inv_steps = 1.0f / static_cast<float>(steps);
+  const float * __restrict__ wz = data.state.wz.data();
+  float * __restrict__ costs = data.costs.data();
+
+  for (size_t i = 0; i < active_count; ++i) {
+    const float * row = wz + i * steps;
+    float sum = 0.0f;
+    for (size_t j = 0; j < steps; ++j) {
+      sum += std::fabs(row[j]);
+    }
+    const float val = sum * inv_steps * weight_;
+    costs[i] += power_ > 1u ? std::pow(val, static_cast<float>(power_)) : val;
   }
 }
 

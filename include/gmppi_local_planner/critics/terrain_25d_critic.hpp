@@ -54,6 +54,7 @@ private:
     const CriticData & data, float clearance_weight, float margin, float footprint_reach,
     float clearance_reach);
 
+  void updateBroadFootprint(const std::vector<geometry_msgs::msg::Point> & footprint);
   void updateFootprint(
     const std::vector<geometry_msgs::msg::Point> & footprint, double resolution);
   void packObstacles(const nav2_costmap_2d::Costmap2D & costmap, bool track_unknown);
@@ -61,6 +62,14 @@ private:
     const nav2_costmap_2d::Costmap2D & costmap, float limit, bool track_unknown);
 
   std::array<FootprintMask, yaw_bins_> footprint_masks_;
+  std::vector<geometry_msgs::msg::Point> broad_cached_footprint_;
+  std::vector<std::array<float, 2>> broad_offsets_;
+  std::array<std::array<float, 2>, 3> broad_circles_{};
+  float broad_circle_radius_{0.0f};
+  float broad_footprint_radius_{0.0f};
+  float broad_circumradius_{0.0f};
+  bool broad_cached_consider_footprint_{false};
+  bool broad_initialized_{false};
   std::vector<geometry_msgs::msg::Point> cached_footprint_;
   std::vector<geometry_msgs::msg::Point> inner_footprint_;
   std::vector<std::array<float, 2>> inner_offsets_;
@@ -74,6 +83,7 @@ private:
   bool obstacles_packed_{false};
   bool used_exact_fallback_{false};
   std::vector<float> batch_costs_;
+  std::vector<uint8_t> feasible_flags_;
   std::vector<size_t> collided_rollouts_;
   std::vector<float> lethal_distances_;
   size_t cached_solve_sequence_{0};

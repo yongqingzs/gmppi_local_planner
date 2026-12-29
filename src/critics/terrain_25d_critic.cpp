@@ -149,6 +149,87 @@ void Terrain25DCritic::initialize()
       ParameterType::DynamicShared);
 }
 
+void Terrain25DCritic::updateBroadFootprint(
+  const std::vector<geometry_msgs::msg::Point> & footprint)
+{
+  if (broad_initialized_ &&
+    consider_footprint_ == broad_cached_consider_footprint_ &&
+    std::equal(footprint.begin(), footprint.end(), broad_cached_footprint_.begin(),
+    broad_cached_footprint_.end(), [](const auto & a, const auto & b) {
+      return a.x == b.x && a.y == b.y;
+    }))
+  {
+    return;
+  }
+
+  broad_initialized_ = true;
+  broad_cached_consider_footprint_ = consider_footprint_;
+  broad_cached_footprint_ = footprint;
+  broad_offsets_.clear();
+  broad_circles_ = {};
+  broad_circle_radius_ = 0.0f;
+  broad_footprint_radius_ = 0.0f;
+  broad_circumradius_ = 0.0f;
+
+  if (consider_footprint_) {
+    broad_offsets_.reserve(2 * footprint.size());
+    for (size_t i = 0; i < footprint.size(); ++i) {
+      const auto & corner = footprint[i];
+      const auto & next = footprint[(i + 1) % footprint.size()];
+      broad_offsets_.push_back({static_cast<float>(corner.x), static_cast<float>(corner.y)});
+      broad_offsets_.push_back({
+          static_cast<float>((corner.x + next.x) * 0.5),
+          static_cast<float>((corner.y + next.y) * 0.5)});
+    }
+    for (const auto & corner : footprint) {
+      broad_footprint_radius_ = std::max(broad_footprint_radius_,
+          static_cast<float>(std::hypot(corner.x, corner.y)));
+    }
+  }
+  if (!broad_offsets_.empty()) {
+    // Find an oriented bounding box along the principal axis of the vertices.
+    double mean_x = 0.0, mean_y = 0.0;
+    for (const auto & corner : footprint) {
+      mean_x += corner.x;
+      mean_y += corner.y;
+    }
+    mean_x /= footprint.size();
+    mean_y /= footprint.size();
+    double xx = 0.0, yy = 0.0, xy = 0.0;
+    for (const auto & corner : footprint) {
+      const double x = corner.x - mean_x;
+      const double y = corner.y - mean_y;
+      xx += x * x;
+      yy += y * y;
+      xy += x * y;
+    }
+    const double axis = 0.5 * std::atan2(2.0 * xy, xx - yy);
+    const double c = std::cos(axis), s = std::sin(axis);
+    double left = c * footprint.front().x + s * footprint.front().y;
+    double bottom = -s * footprint.front().x + c * footprint.front().y;
+    double right = left, top = bottom;
+    for (const auto & corner : footprint) {
+      const double along = c * corner.x + s * corner.y;
+      const double across = -s * corner.x + c * corner.y;
+      left = std::min(left, along);
+      right = std::max(right, along);
+      bottom = std::min(bottom, across);
+      top = std::max(top, across);
+    }
+    // Each circle encloses one third of the box, including its corners.
+    const double half_slice = (right - left) / (2.0 * broad_circles_.size());
+    const double across = (top + bottom) * 0.5;
+    broad_circle_radius_ = std::hypot(half_slice, (top - bottom) * 0.5);
+    for (size_t i = 0; i < broad_circles_.size(); ++i) {
+      const double along = left + (2 * i + 1) * half_slice;
+      broad_circles_[i] = {static_cast<float>(c * along - s * across),
+        static_cast<float>(s * along + c * across)};
+      broad_circumradius_ = std::max(
+        broad_circumradius_, static_cast<float>(std::hypot(along, across)) + broad_circle_radius_);
+    }
+  }
+}
+
 void Terrain25DCritic::updateFootprint(
   const std::vector<geometry_msgs::msg::Point> & footprint, double resolution)
 {
@@ -296,11 +377,16 @@ size_t Terrain25DCritic::scoreBatch(
   bool check_exact)
 {
   static_assert(decltype(data.trajectories.x)::static_layout == xt::layout_type::row_major);
-  const size_t count = Exact ? collided_rollouts_.size() : data.trajectories.x.shape(0);
+  const size_t total_count = data.trajectories.x.shape(0);
+  const size_t active_count =
+    (data.active_batch_size > 0 && data.active_batch_size < total_count) ?
+    data.active_batch_size : total_count;
+  const size_t count = Exact ? collided_rollouts_.size() : active_count;
   const size_t steps = data.trajectories.x.shape(1);
   const auto & current = data.state.pose.pose;
   const bool recovering = evaluate_pose(
-      current.position.x, current.position.y, tf2::getYaw(current.orientation), false).collided;
+      current.position.x, current.position.y,
+      static_cast<float>(tf2::getYaw(current.orientation)), false).collided;
   // Give a footprint already in collision time to clear a cell at low speed.
   constexpr float escape_window = 0.60f;
   const size_t point_step = recovering ? 1 : std::max(1, trajectory_point_step_);
@@ -357,6 +443,7 @@ size_t Terrain25DCritic::scoreBatch(
         cost = collision_cost_;
       }
     } else {
+      feasible_flags_[i] = 1;
       ++feasible_count;
     }
     const float weighted_cost = weight_ * cost;
@@ -368,11 +455,14 @@ size_t Terrain25DCritic::scoreBatch(
 
 void Terrain25DCritic::score(CriticData & data)
 {
-  const size_t count = data.trajectories.x.shape(0);
+  const size_t total_count = data.trajectories.x.shape(0);
   const size_t steps = data.trajectories.x.shape(1);
-  if (!enabled_ || data.fail_flag || count == 0 || steps == 0) {
+  if (!enabled_ || data.fail_flag || total_count == 0 || steps == 0) {
     return;
   }
+  const size_t active_count =
+    (data.active_batch_size > 0 && data.active_batch_size < total_count) ?
+    data.active_batch_size : total_count;
 
   const auto & costmap = *costmap_ros_->getCostmap();
   const auto & footprint = costmap_ros_->getRobotFootprint();
@@ -391,68 +481,13 @@ void Terrain25DCritic::score(CriticData & data)
     static_cast<float>(data.state.speed.linear.x), static_cast<float>(data.state.speed.linear.y));
   const float clearance_scale = 0.20f + 0.80f * std::clamp(speed / 1.0f, 0.0f, 1.0f);
   const float clearance_weight = score_clearance ? clearance_weight_ * clearance_scale : 0.0f;
-  std::vector<std::array<float, 2>> offsets;
-  std::array<std::array<float, 2>, 3> circles{};
-  float circle_radius = 0.0f;
-  float footprint_radius = 0.0f;
-  float circumradius = 0.0f;
-  if (consider_footprint_) {
-    offsets.reserve(2 * footprint.size());
-    for (size_t i = 0; i < footprint.size(); ++i) {
-      const auto & corner = footprint[i];
-      const auto & next = footprint[(i + 1) % footprint.size()];
-      offsets.push_back({static_cast<float>(corner.x), static_cast<float>(corner.y)});
-      offsets.push_back({
-          static_cast<float>((corner.x + next.x) * 0.5),
-          static_cast<float>((corner.y + next.y) * 0.5)});
-    }
-    for (const auto & corner : footprint) {
-      footprint_radius = std::max(footprint_radius,
-          static_cast<float>(std::hypot(corner.x, corner.y)));
-    }
-  }
-  if (!offsets.empty()) {
-    // Find an oriented bounding box along the principal axis of the vertices.
-    double mean_x = 0.0, mean_y = 0.0;
-    for (const auto & corner : footprint) {
-      mean_x += corner.x;
-      mean_y += corner.y;
-    }
-    mean_x /= footprint.size();
-    mean_y /= footprint.size();
-    double xx = 0.0, yy = 0.0, xy = 0.0;
-    for (const auto & corner : footprint) {
-      const double x = corner.x - mean_x;
-      const double y = corner.y - mean_y;
-      xx += x * x;
-      yy += y * y;
-      xy += x * y;
-    }
-    const double axis = 0.5 * std::atan2(2.0 * xy, xx - yy);
-    const double c = std::cos(axis), s = std::sin(axis);
-    double left = c * footprint.front().x + s * footprint.front().y;
-    double bottom = -s * footprint.front().x + c * footprint.front().y;
-    double right = left, top = bottom;
-    for (const auto & corner : footprint) {
-      const double along = c * corner.x + s * corner.y;
-      const double across = -s * corner.x + c * corner.y;
-      left = std::min(left, along);
-      right = std::max(right, along);
-      bottom = std::min(bottom, across);
-      top = std::max(top, across);
-    }
-    // Each circle encloses one third of the box, including its corners.
-    const double half_slice = (right - left) / (2.0 * circles.size());
-    const double across = (top + bottom) * 0.5;
-    circle_radius = std::hypot(half_slice, (top - bottom) * 0.5);
-    for (size_t i = 0; i < circles.size(); ++i) {
-      const double along = left + (2 * i + 1) * half_slice;
-      circles[i] = {static_cast<float>(c * along - s * across),
-        static_cast<float>(s * along + c * across)};
-      circumradius = std::max(
-        circumradius, static_cast<float>(std::hypot(along, across)) + circle_radius);
-    }
-  }
+
+  updateBroadFootprint(footprint);
+  const auto & offsets = broad_offsets_;
+  const auto & circles = broad_circles_;
+  const float circle_radius = broad_circle_radius_;
+  const float footprint_radius = broad_footprint_radius_;
+  const float circumradius = broad_circumradius_;
 
   const size_t width = costmap.getSizeInCellsX();
   const size_t height = costmap.getSizeInCellsY();
@@ -574,21 +609,36 @@ void Terrain25DCritic::score(CriticData & data)
     return pose;
   };
 
-  batch_costs_.resize(count);
+  batch_costs_.resize(total_count);
+  feasible_flags_.assign(active_count, 0);
   collided_rollouts_.clear();
-  collided_rollouts_.reserve(count);
+  collided_rollouts_.reserve(active_count);
   // Keep the legacy parameter as an enable switch. A negative value disables exact checking.
   const bool check_exact = consider_footprint_ && footprint.size() >= 3 &&
     lazy_exact_fallback_ratio_ >= 0.0f;
   size_t feasible_count = scoreBatch<false>(data, evaluate, clearance_weight, margin, check_exact);
-  used_exact_fallback_ = check_exact && feasible_count < count;
+  used_exact_fallback_ = check_exact && feasible_count < active_count;
   if (used_exact_fallback_) {
     feasible_count += scoreExact(data, clearance_weight, margin, footprint_reach, clearance_reach);
   }
-  for (size_t i = 0; i < count; ++i) {
-    data.costs(i) += batch_costs_[i];
+  float * __restrict__ costs_ptr = data.costs.data();
+  for (size_t i = 0; i < active_count; ++i) {
+    costs_ptr[i] += batch_costs_[i];
   }
-  data.fail_flag = feasible_count == 0;
+  if (active_count == total_count) {
+    if (data.deterministic_start_row > 0 && data.deterministic_start_row < total_count) {
+      size_t det_feasible = 0;
+      for (size_t i = data.deterministic_start_row; i < total_count; ++i) {
+        det_feasible += feasible_flags_[i];
+      }
+      data.deterministic_feasible_count = det_feasible;
+    } else {
+      data.deterministic_feasible_count = 0;
+    }
+    data.fail_flag = feasible_count == 0;
+  } else {
+    data.fail_flag = (feasible_count + data.deterministic_feasible_count) == 0;
+  }
 }
 
 size_t Terrain25DCritic::scoreExact(
@@ -685,12 +735,27 @@ size_t Terrain25DCritic::scoreExact(
         }
       }
       if (has_hard_obstacles_ && center_distance <= footprint_reach) {
-        constexpr double bins_per_radian = yaw_bins_ / full_turn;
-        const double wrapped_yaw = std::abs(yaw) <= full_turn ? yaw :
-          std::remainder(static_cast<double>(yaw), full_turn);
-        const int nearest =
-          std::lround(wrapped_yaw * bins_per_radian) % static_cast<int>(yaw_bins_);
-        const auto & mask = footprint_masks_[nearest < 0 ? nearest + yaw_bins_ : nearest];
+        constexpr int num_bins = static_cast<int>(yaw_bins_);
+        constexpr float two_pi = static_cast<float>(full_turn);
+        constexpr float bins_per_radian_f = static_cast<float>(yaw_bins_ / full_turn);
+        int nearest;
+        if (std::abs(yaw) <= two_pi) {
+          const float scaled = yaw * bins_per_radian_f;
+          nearest = static_cast<int>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+          if (nearest >= num_bins) {
+            nearest -= num_bins;
+          } else if (nearest < 0) {
+            nearest += num_bins;
+          }
+        } else {
+          constexpr double bins_per_radian = yaw_bins_ / full_turn;
+          const double wrapped_yaw = std::remainder(static_cast<double>(yaw), full_turn);
+          nearest = std::lround(wrapped_yaw * bins_per_radian) % num_bins;
+          if (nearest < 0) {
+            nearest += num_bins;
+          }
+        }
+        const auto & mask = footprint_masks_[nearest];
         const auto col = static_cast<std::ptrdiff_t>(mx) + mask.x;
         const auto row = static_cast<std::ptrdiff_t>(my) + mask.y;
         // Clip whole words horizontally and rows vertically. Every remaining

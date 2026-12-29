@@ -1551,3 +1551,117 @@ TEST(OptimizerTests, FallbackRecoversNarrowBlockedCorridorWithReverse)
   }
   optimizer.shutdown();
 }
+
+TEST(OptimizerTests, DeterministicRowCacheMatchesUncachedAndPreventsFalseFailFlag)
+{
+  struct CacheTester : public Optimizer
+  {
+    void runIter0And1()
+    {
+      state_.pose.pose.position.x = 0.0;
+      state_.pose.pose.position.y = 0.0;
+      state_.pose.pose.orientation.w = 1.0;
+      goal_.position.x = 2.0;
+      goal_.position.y = 0.0;
+      goal_.orientation.w = 1.0;
+
+      path_.reset(2);
+      path_.x(0) = 0.0f;
+      path_.y(0) = 0.0f;
+      path_.x(1) = 2.0f;
+      path_.y(1) = 0.0f;
+
+      const size_t total = settings_.batch_size;
+      const size_t det_start = total - 4;
+      noisy_row_count_ = det_start;
+
+      // Setup: noisy rows all collide, deterministic rows are free.
+      generated_trajectories_.reset(total, settings_.time_steps);
+      for (size_t i = 0; i < total; ++i) {
+        const float x_val = i < det_start ? 1.0f : 0.1f;
+        const float y_val = i < det_start ? 0.5f : 0.0f;
+        for (size_t j = 0; j < settings_.time_steps; ++j) {
+          generated_trajectories_.x(i, j) = x_val;
+          generated_trajectories_.y(i, j) = y_val;
+          generated_trajectories_.yaws(i, j) = 0.0f;
+        }
+      }
+
+      // Full pass (iter 0): populates deterministic_feasible_count and cached costs.
+      critics_data_.iteration = 0;
+      critics_data_.solve_sequence = 1;
+      critics_data_.active_batch_size = total;
+      critics_data_.deterministic_start_row = det_start;
+      critics_data_.deterministic_feasible_count = 0;
+      critics_data_.fail_flag = false;
+      costs_.fill(0.0f);
+      critic_manager_.evalTrajectoriesScores(critics_data_);
+      EXPECT_FALSE(critics_data_.fail_flag);
+      EXPECT_EQ(critics_data_.deterministic_feasible_count, 4u);
+      const xt::xtensor<float, 1> uncached_costs = costs_;
+
+      // Cached pass (iter 1): evaluates only noisy rows [0, det_start) which all collide.
+      // Because deterministic_feasible_count == 4 > 0, fail_flag MUST remain false!
+      cached_deterministic_costs_.assign(
+        uncached_costs.data() + det_start, uncached_costs.data() + total);
+      has_cached_deterministic_ = true;
+      critics_data_.iteration = 1;
+      critics_data_.active_batch_size = det_start;
+      critics_data_.fail_flag = false;
+      costs_.fill(0.0f);
+      critic_manager_.evalTrajectoriesScores(critics_data_);
+      EXPECT_FALSE(critics_data_.fail_flag);
+      std::copy(
+        cached_deterministic_costs_.begin(),
+        cached_deterministic_costs_.end(),
+        costs_.data() + det_start);
+      for (size_t i = 0; i < total; ++i) {
+        EXPECT_NEAR(costs_(i), uncached_costs(i), 1e-4f);
+      }
+
+      // When deterministic_feasible_count == 0 and all noisy rows collide, fail_flag MUST be true.
+      critics_data_.deterministic_feasible_count = 0;
+      critics_data_.fail_flag = false;
+      costs_.fill(0.0f);
+      critic_manager_.evalTrajectoriesScores(critics_data_);
+      EXPECT_TRUE(critics_data_.fail_flag);
+    }
+  };
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("det_cache_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("Omni"));
+  node->declare_parameter("mppic.batch_size", 16);
+  node->declare_parameter("mppic.time_steps", 10);
+  node->declare_parameter("mppic.model_dt", 0.05);
+  node->declare_parameter("mppic.iteration_count", 2);
+  node->declare_parameter(
+    "mppic.critics", std::vector<std::string>{"Terrain25DCritic", "TwirlingCritic"});
+  node->declare_parameter("mppic.Terrain25DCritic.consider_footprint", false);
+  node->declare_parameter("mppic.Terrain25DCritic.cost_weight", 3.0);
+  node->declare_parameter("mppic.TwirlingCritic.cost_weight", 5.0);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "det_cache_costmap", "", "det_cache_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(40, 40, 0.1, -1.0, -1.0);
+  // Place lethal obstacle around (1.0, 0.5) where noisy rows go; keep (0.1, 0.0) free.
+  for (unsigned int x = 0; x < costmap->getSizeInCellsX(); ++x) {
+    for (unsigned int y = 0; y < costmap->getSizeInCellsY(); ++y) {
+      double wx = 0.0, wy = 0.0;
+      costmap->mapToWorld(x, y, wx, wy);
+      if (std::hypot(wx - 1.0, wy - 0.5) < 0.25) {
+        costmap->setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+      }
+    }
+  }
+
+  CacheTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+  optimizer.runIter0And1();
+  optimizer.shutdown();
+}
