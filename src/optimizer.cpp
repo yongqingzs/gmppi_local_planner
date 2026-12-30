@@ -1365,10 +1365,11 @@ void Optimizer::updateControlSequence()
       }
       auto per_row = xt::sum(xt::view(nominal, xt::newaxis(), xt::all()) *
           (controls - nominal), 1, immediate);
-      if (frenet_row_count_ > 0) {
-        // Frenet perturbations persist across the rollout. Normalize their coherent
-        // cross term over time instead of counting it as independent noise at each step.
-        xt::view(per_row, xt::range(frenet_first_row_, frenet_first_row_ + frenet_row_count_)) /=
+      if (noisy_row_count_ < s.batch_size && s.time_steps > 0) {
+        // Coherent deterministic candidates (Frenet, turn, straight, escape) persist across
+        // the rollout. Normalize their cross term over time instead of counting it as
+        // independent per-step Gaussian noise.
+        xt::view(per_row, xt::range(noisy_row_count_, s.batch_size)) /=
           static_cast<float>(s.time_steps);
       }
       xt::noalias(costs_) += s.gamma / powf(stddev, 2) * per_row;

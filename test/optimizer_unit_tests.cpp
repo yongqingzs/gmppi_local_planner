@@ -1665,3 +1665,75 @@ TEST(OptimizerTests, DeterministicRowCacheMatchesUncachedAndPreventsFalseFailFla
   optimizer.runIter0And1();
   optimizer.shutdown();
 }
+
+TEST(OptimizerTests, DeterministicStraightCrossTermNormalizedPreventsSpeedLock)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("straight_cross_term_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.batch_size", 900);
+  node->declare_parameter("mppic.time_steps", 50);
+  node->declare_parameter("mppic.model_dt", 0.05);
+  node->declare_parameter("mppic.frenet_samples", 64);
+  node->declare_parameter("mppic.deterministic_straight_samples", 24);
+  node->declare_parameter("mppic.vx_max", 2.2);
+  node->declare_parameter("mppic.gamma", 0.08);
+  node->declare_parameter("mppic.vx_std", 0.45);
+  node->declare_parameter("mppic.vy_std", 0.2);
+  node->declare_parameter("mppic.wz_std", 0.7);
+  node->declare_parameter("mppic.ess_target", 15.0);
+  node->declare_parameter("mppic.ess_temp_min", 0.03);
+  node->declare_parameter("mppic.ess_temp_max", 0.25);
+  node->declare_parameter("mppic.temperature", 0.25);
+  node->declare_parameter(
+    "mppic.critics", std::vector<std::string>{"RouteProgressCritic", "TwirlingCritic"});
+  node->declare_parameter("mppic.RouteProgressCritic.cost_weight", 50.0);
+  node->declare_parameter("mppic.RouteProgressCritic.lookahead_distance", -1.0);
+  node->declare_parameter("mppic.TwirlingCritic.cost_weight", 3.0);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "straight_cross_term_costmap", "", "straight_cross_term_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  OptimizerTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  speed.linear.x = 1.6;
+
+  constexpr double path_yaw = 15.0 * M_PI / 180.0;
+  const double cos_yaw = std::cos(path_yaw);
+  const double sin_yaw = std::sin(path_yaw);
+  nav_msgs::msg::Path path;
+  for (int i = 0; i <= 200; ++i) {
+    const double s = i * 0.1;
+    geometry_msgs::msg::PoseStamped p;
+    p.pose.position.x = s * cos_yaw;
+    p.pose.position.y = s * sin_yaw;
+    p.pose.orientation.z = std::sin(path_yaw / 2.0);
+    p.pose.orientation.w = std::cos(path_yaw / 2.0);
+    path.poses.push_back(p);
+  }
+  const auto & goal = path.poses.back().pose;
+
+  geometry_msgs::msg::Twist cmd = speed;
+  constexpr double dt = 0.05;
+  double yaw = 0.0;
+  for (int frame = 0; frame < 3; ++frame) {
+    cmd = optimizer.evalControl(pose, cmd, path, goal, nullptr).twist;
+    pose.pose.position.x += dt * (cmd.linear.x * std::cos(yaw) - cmd.linear.y * std::sin(yaw));
+    pose.pose.position.y += dt * (cmd.linear.x * std::sin(yaw) + cmd.linear.y * std::cos(yaw));
+    yaw += dt * cmd.angular.z;
+    pose.pose.orientation.z = std::sin(yaw / 2.0);
+    pose.pose.orientation.w = std::cos(yaw / 2.0);
+  }
+
+  EXPECT_GT(cmd.linear.x, 1.3);
+  EXPECT_GT(cmd.angular.z, 0.05);
+  optimizer.shutdown();
+}
