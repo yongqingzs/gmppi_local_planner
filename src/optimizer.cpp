@@ -788,7 +788,7 @@ void Optimizer::sampleFrenet(unsigned int first_row, unsigned int count)
 
       const auto preview = std::min(last, index + 2u);
       const auto & point = ref[preview];
-      const float lookahead = lookaheads[profile] + 0.22f * std::max(0.0f, velocity.vx);
+      const float lookahead = lookaheads[profile] + 0.55f * std::max(0.0f, velocity.vx);
       const auto advance = static_cast<unsigned int>(lookahead / frenet_spacing_ + 0.5f);
       const auto aim_index = std::min(last, index + advance);
       const auto & aim = ref[aim_index];
@@ -1360,19 +1360,13 @@ void Optimizer::updateControlSequence()
     critic_costs_ = costs_;
   }
   const auto add_control_cost = [&](const auto & controls, const auto & nominal, float stddev) {
-      if (stddev <= 0.0f) {
+      if (stddev <= 0.0f || s.time_steps == 0) {
         return;
       }
       auto per_row = xt::sum(xt::view(nominal, xt::newaxis(), xt::all()) *
           (controls - nominal), 1, immediate);
-      if (noisy_row_count_ < s.batch_size && s.time_steps > 0) {
-        // Coherent deterministic candidates (Frenet, turn, straight, escape) persist across
-        // the rollout. Normalize their cross term over time instead of counting it as
-        // independent per-step Gaussian noise.
-        xt::view(per_row, xt::range(noisy_row_count_, s.batch_size)) /=
-          static_cast<float>(s.time_steps);
-      }
-      xt::noalias(costs_) += s.gamma / powf(stddev, 2) * per_row;
+      xt::noalias(costs_) +=
+        (s.gamma / (powf(stddev, 2) * static_cast<float>(s.time_steps))) * per_row;
     };
   add_control_cost(state_.cvx, control_sequence_.vx, s.sampling_std.vx);
   add_control_cost(state_.cwz, control_sequence_.wz, s.sampling_std.wz);

@@ -199,6 +199,16 @@ public:
     return state_;
   }
 
+  unsigned int getFrenetFirstRow() const
+  {
+    return frenet_first_row_;
+  }
+
+  unsigned int getFrenetRowCount() const
+  {
+    return frenet_row_count_;
+  }
+
   void testupdateStateVels()
   {
     // updateInitialStateVelocities
@@ -1735,5 +1745,137 @@ TEST(OptimizerTests, DeterministicStraightCrossTermNormalizedPreventsSpeedLock)
 
   EXPECT_GT(cmd.linear.x, 1.3);
   EXPECT_GT(cmd.angular.z, 0.05);
+  optimizer.shutdown();
+}
+
+TEST(OptimizerTests, UniformControlCostNormalizationPreventsSpeedLockPureNoise)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("pure_noise_speed_lock_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.batch_size", 900);
+  node->declare_parameter("mppic.time_steps", 50);
+  node->declare_parameter("mppic.model_dt", 0.05);
+  node->declare_parameter("mppic.frenet_samples", 0);
+  node->declare_parameter("mppic.deterministic_straight_samples", 0);
+  node->declare_parameter("mppic.deterministic_turn_samples", 0);
+  node->declare_parameter("mppic.vx_max", 2.2);
+  node->declare_parameter("mppic.gamma", 0.08);
+  node->declare_parameter("mppic.vx_std", 0.45);
+  node->declare_parameter("mppic.vy_std", 0.2);
+  node->declare_parameter("mppic.wz_std", 0.7);
+  node->declare_parameter("mppic.ess_target", 15.0);
+  node->declare_parameter("mppic.ess_temp_min", 0.03);
+  node->declare_parameter("mppic.ess_temp_max", 0.25);
+  node->declare_parameter("mppic.temperature", 0.25);
+  node->declare_parameter(
+    "mppic.critics", std::vector<std::string>{"RouteProgressCritic", "TwirlingCritic"});
+  node->declare_parameter("mppic.RouteProgressCritic.cost_weight", 50.0);
+  node->declare_parameter("mppic.RouteProgressCritic.lookahead_distance", -1.0);
+  node->declare_parameter("mppic.TwirlingCritic.cost_weight", 3.0);
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "pure_noise_speed_lock_costmap", "", "pure_noise_speed_lock_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  OptimizerTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  speed.linear.x = 1.5;
+
+  nav_msgs::msg::Path path;
+  for (int i = 0; i <= 300; ++i) {
+    geometry_msgs::msg::PoseStamped p;
+    p.pose.position.x = i * 0.1;
+    p.pose.orientation.w = 1.0;
+    path.poses.push_back(p);
+  }
+  const auto & goal = path.poses.back().pose;
+
+  geometry_msgs::msg::Twist cmd = speed;
+  constexpr double dt = 0.05;
+  double yaw = 0.0;
+  for (int frame = 0; frame < 15; ++frame) {
+    cmd = optimizer.evalControl(pose, cmd, path, goal, nullptr).twist;
+    pose.pose.position.x += dt * (cmd.linear.x * std::cos(yaw) - cmd.linear.y * std::sin(yaw));
+    pose.pose.position.y += dt * (cmd.linear.x * std::sin(yaw) + cmd.linear.y * std::cos(yaw));
+    yaw += dt * cmd.angular.z;
+    pose.pose.orientation.z = std::sin(yaw / 2.0);
+    pose.pose.orientation.w = std::cos(yaw / 2.0);
+  }
+
+  // Without uniform time_steps normalization, pure noisy rows lock around 1.2-1.4 m/s.
+  EXPECT_GT(cmd.linear.x, 1.7);
+  optimizer.shutdown();
+}
+
+TEST(OptimizerTests, HighSpeedFrenetLookaheadPreventsSteeringOvershoot)
+{
+  constexpr int batch_size = 128;
+  constexpr int frenet_samples = 64;
+  constexpr int time_steps = 50;
+
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("frenet_lookahead_test");
+  node->declare_parameter("controller_frequency", 20.0);
+  node->declare_parameter("mppic.motion_model", std::string("OmniEnvelope"));
+  node->declare_parameter("mppic.batch_size", batch_size);
+  node->declare_parameter("mppic.time_steps", time_steps);
+  node->declare_parameter("mppic.model_dt", 0.05);
+  node->declare_parameter("mppic.frenet_samples", frenet_samples);
+  node->declare_parameter("mppic.deterministic_straight_samples", 0);
+  node->declare_parameter("mppic.deterministic_turn_samples", 0);
+  node->declare_parameter("mppic.vx_max", 2.2);
+  node->declare_parameter("mppic.wz_max", 1.5);
+  node->declare_parameter("mppic.az_max", 2.5);
+  node->declare_parameter(
+    "mppic.critics", std::vector<std::string>{"RouteProgressCritic", "TwirlingCritic"});
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "frenet_lookahead_costmap", "", "frenet_lookahead_costmap", true);
+  ParametersHandler param_handler(node);
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS);
+
+  OptimizerTester optimizer;
+  optimizer.initialize(node, "mppic", costmap_ros, &param_handler);
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.position.y = 0.15;
+  pose.pose.orientation.w = 1.0;
+  geometry_msgs::msg::Twist speed;
+  speed.linear.x = 2.0;
+
+  nav_msgs::msg::Path path;
+  for (int i = 0; i <= 200; ++i) {
+    geometry_msgs::msg::PoseStamped p;
+    p.pose.position.x = i * 0.1;
+    p.pose.orientation.w = 1.0;
+    path.poses.push_back(p);
+  }
+  const auto & goal = path.poses.back().pose;
+  optimizer.evalControl(pose, speed, path, goal, nullptr);
+
+  // Inspect the centerline (offset_fraction == 0.0) max-speed (speed_index == 7) Frenet rows:
+  // offset_index == (offset_group + profile % 2) % 8 == 0 for profile 0 and 2 in group 0.
+  ASSERT_EQ(optimizer.getFrenetRowCount(), static_cast<unsigned int>(frenet_samples));
+  const unsigned int first_frenet = optimizer.getFrenetFirstRow();
+  const auto & state = optimizer.getState();
+  float max_abs_wz = 0.0f;
+  for (int profile : {0, 2}) {
+    const unsigned int row = first_frenet + profile * 8 + 7;
+    for (int step = 0; step < 15; ++step) {
+      max_abs_wz = std::max(max_abs_wz, std::abs(state.cwz(row, step)));
+    }
+  }
+  // With 0.22s velocity lookahead, a 0.15m offset at vx=2.0 m/s induces |wz| > 0.7 rad/s;
+  // with 0.55s lookahead, corrective yaw rate stays gentle and well-damped.
+  EXPECT_LT(max_abs_wz, 0.45f);
   optimizer.shutdown();
 }
