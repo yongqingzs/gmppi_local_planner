@@ -56,6 +56,9 @@ private:
   double max_range_{4.0};
   double observation_timeout_{0.5};
   double transform_tolerance_{0.2};
+  double isolated_lethal_neighbor_radius_{0.16};
+  int isolated_lethal_min_neighbors_{1};
+  int isolated_lethal_downgrade_cost_{230};
   nav2_costmap_2d::CombinationMethod combination_method_{
     nav2_costmap_2d::CombinationMethod::Max};
 

@@ -700,14 +700,18 @@ class TestMppiAdapter(unittest.TestCase):
 
     def test_navigation_services_and_stop(self):
         """Exercise the services and independent motion stop paths."""
+        # Keep the single synthetic obstacle point lethal for stop-policy testing.
+        overrides = {'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0}
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            with run_adapter(Path(directory), odom_frame='world') as adapter:
+            with run_adapter(Path(directory), odom_frame='world', overrides=overrides) as adapter:
                 check_navigation_services_and_stop(adapter)
 
     def test_clear_preview_requires_clear_terrain(self):
         """Keep publishing rollouts while withholding clear previews for an off-route obstacle."""
+        # Keep the single synthetic side-obstacle point lethal for clear-preview testing.
+        overrides = {'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0}
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
-            with run_adapter(Path(directory), output_mode='path') as adapter:
+            with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
                 costmap_has_obstacle = False
 
                 def observe_costmap(message):
@@ -968,6 +972,8 @@ class TestMppiAdapter(unittest.TestCase):
             **self.short_rollout, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
             'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
             'FollowPath.Terrain25DCritic.enabled': 'false',
+            # Keep the single synthetic obstacle cell lethal for turn-guide testing.
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1027,6 +1033,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.time_steps': 10, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
             'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
             'FollowPath.Terrain25DCritic.enabled': 'false',
+            # Keep the single synthetic obstacle cell lethal for turn-guide testing.
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1058,6 +1066,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.time_steps': 10, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
             'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
             'FollowPath.Terrain25DCritic.enabled': 'false',
+            # Keep isolated synthetic obstacle cells lethal for turn-guide testing.
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1188,6 +1198,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.time_steps': 20, 'FollowPath.ax_min': 0.0, 'FollowPath.ax_max': 0.0,
             'FollowPath.vy_max': 0.0, 'FollowPath.wz_max': 0.0,
             'FollowPath.Terrain25DCritic.enabled': 'false',
+            # Keep the single synthetic obstacle cell lethal for turn-guide testing.
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1365,6 +1377,8 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.ax_max': 0.0,
             'FollowPath.vy_max': 0.0,
             'FollowPath.wz_max': 0.0,
+            # Keep the single-cell synthetic obstacle lethal for braking-corridor testing.
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1536,6 +1550,7 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.retry_attempt_limit': 0, 'local_costmap.footprint_padding': 0.02,
             # Keep the grazing cell a hard contact to exercise optimizer failure.
             'FollowPath.Terrain25DCritic.soft_footprint_padding': 0.0,
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1637,6 +1652,7 @@ class TestMppiAdapter(unittest.TestCase):
             'FollowPath.retry_attempt_limit': 0, 'local_costmap.footprint_padding': 0.02,
             # Keep the grazing cell a hard contact to exercise optimizer failure.
             'FollowPath.Terrain25DCritic.soft_footprint_padding': 0.0,
+            'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0,
         }
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(Path(directory), output_mode='path', overrides=overrides) as adapter:
@@ -1678,10 +1694,12 @@ class TestMppiAdapter(unittest.TestCase):
 
     def test_path_output_contract(self):
         """Check the body-frame rollout, matched preview and stop paths."""
+        # Keep the single synthetic obstacle point lethal for stop-policy testing.
+        overrides = {'local_costmap.terrain_layer.isolated_lethal_neighbor_radius': 0.0}
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             with run_adapter(
                     Path(directory), output_mode='path',
-                    odom_frame='world') as adapter:
+                    odom_frame='world', overrides=overrides) as adapter:
                 def has_preview():
                     return (adapter.path and len(adapter.path.poses) >= 2
                             and adapter.preview == adapter.path.poses[0].header)

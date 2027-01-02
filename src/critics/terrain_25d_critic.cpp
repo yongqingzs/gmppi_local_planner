@@ -41,6 +41,22 @@ constexpr double full_turn = 6.2831853071795864769;
 constexpr float octile_ratio = 1.082393f;
 using Polygon = std::vector<std::array<double, 2>>;
 
+float computeFootprintLength(const std::vector<geometry_msgs::msg::Point> & footprint)
+{
+  if (footprint.empty()) {
+    return 1.0f;
+  }
+  double min_x = footprint.front().x;
+  double max_x = min_x;
+  for (const auto & corner : footprint) {
+    min_x = std::min(min_x, corner.x);
+    max_x = std::max(max_x, corner.x);
+  }
+  const double length = max_x - min_x;
+  return (models::detail::isFiniteDouble(length) && length > 0.0) ?
+         static_cast<float>(length) : 1.0f;
+}
+
 bool overlapsBox(const Polygon & polygon, double x, double y, double half_size)
 {
   bool inside = false;
@@ -170,6 +186,7 @@ void Terrain25DCritic::updateBroadFootprint(
   broad_circle_radius_ = 0.0f;
   broad_footprint_radius_ = 0.0f;
   broad_circumradius_ = 0.0f;
+  footprint_length_ = computeFootprintLength(footprint);
 
   if (consider_footprint_) {
     broad_offsets_.reserve(2 * footprint.size());
@@ -374,7 +391,7 @@ void Terrain25DCritic::computeClearance(
 template<bool Exact, typename Evaluate>
 size_t Terrain25DCritic::scoreBatch(
   const CriticData & data, const Evaluate & evaluate_pose, float clearance_weight, float margin,
-  bool check_exact)
+  float escape_window, bool check_exact)
 {
   static_assert(decltype(data.trajectories.x)::static_layout == xt::layout_type::row_major);
   const size_t total_count = data.trajectories.x.shape(0);
@@ -387,8 +404,6 @@ size_t Terrain25DCritic::scoreBatch(
   const bool recovering = evaluate_pose(
       current.position.x, current.position.y,
       static_cast<float>(tf2::getYaw(current.orientation)), false).collided;
-  // Give a footprint already in collision time to clear a cell at low speed.
-  constexpr float escape_window = 0.60f;
   const size_t point_step = recovering ? 1 : std::max(1, trajectory_point_step_);
   const float inverse_steps = 1.0f / static_cast<float>(steps);
   size_t feasible_count = 0;
@@ -616,10 +631,17 @@ void Terrain25DCritic::score(CriticData & data)
   // Keep the legacy parameter as an enable switch. A negative value disables exact checking.
   const bool check_exact = consider_footprint_ && footprint.size() >= 3 &&
     lazy_exact_fallback_ratio_ >= 0.0f;
-  size_t feasible_count = scoreBatch<false>(data, evaluate, clearance_weight, margin, check_exact);
+  // Scale recovery time with footprint length over the active speed cap.
+  const float raw_v_cap = data.motion_profile ? data.motion_profile->constraints.vx_max : 1.0f;
+  const float v_cap = models::detail::isFiniteFloat(raw_v_cap) ? raw_v_cap : 1.0f;
+  const float escape_window = std::clamp(
+    footprint_length_ / std::max(v_cap, 0.5f), 0.60f, 1.40f);
+  size_t feasible_count = scoreBatch<false>(
+    data, evaluate, clearance_weight, margin, escape_window, check_exact);
   used_exact_fallback_ = check_exact && feasible_count < active_count;
   if (used_exact_fallback_) {
-    feasible_count += scoreExact(data, clearance_weight, margin, footprint_reach, clearance_reach);
+    feasible_count += scoreExact(
+      data, clearance_weight, margin, footprint_reach, clearance_reach, escape_window);
   }
   float * __restrict__ costs_ptr = data.costs.data();
   for (size_t i = 0; i < active_count; ++i) {
@@ -643,7 +665,7 @@ void Terrain25DCritic::score(CriticData & data)
 
 size_t Terrain25DCritic::scoreExact(
   const CriticData & data, float clearance_weight, float margin, float footprint_reach,
-  float clearance_reach)
+  float clearance_reach, float escape_window)
 {
   const auto & costmap = *costmap_ros_->getCostmap();
   const auto & footprint = costmap_ros_->getRobotFootprint();
@@ -832,7 +854,7 @@ size_t Terrain25DCritic::scoreExact(
       }
       return pose;
     };
-  return scoreBatch<true>(data, evaluate_exact, clearance_weight, margin);
+  return scoreBatch<true>(data, evaluate_exact, clearance_weight, margin, escape_window);
 }
 
 }  // namespace gmppi_local_planner::critics

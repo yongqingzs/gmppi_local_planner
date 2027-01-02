@@ -693,6 +693,15 @@ protected:
 
   bool collides(float x = 0.0f, float y = 0.0f, float yaw = 0.0f)
   {
+    // Match current state pose to the probed pose so unrelated SetUp() coordinates
+    // do not accidentally trigger recovery-window logic.
+    const auto saved_pose = state.pose;
+    state.pose.pose.position.x = x;
+    state.pose.pose.position.y = y;
+    state.pose.pose.orientation.x = 0.0;
+    state.pose.pose.orientation.y = 0.0;
+    state.pose.pose.orientation.z = std::sin(yaw * 0.5f);
+    state.pose.pose.orientation.w = std::cos(yaw * 0.5f);
     // Include out-of-bounds rollouts to trigger the narrow phase while probing one pose.
     trajectories.reset(21, 16);
     trajectories.x.fill(100.0f);
@@ -703,6 +712,7 @@ protected:
     costs.fill(0.0f);
     data.fail_flag = false;
     critic.score(data);
+    state.pose = saved_pose;
     EXPECT_TRUE(Terrain25DTestAccess::usedFallback(critic));
     EXPECT_EQ(data.fail_flag, costs(0) == 3000000.0f);
     return data.fail_flag;
@@ -1052,6 +1062,78 @@ TEST_F(Terrain25DCriticTest, AllowsRecoveryUntilEscapeWindowExpires)
   critic.score(data);
   EXPECT_TRUE(data.fail_flag);
   EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+}
+
+TEST_F(Terrain25DCriticTest, AdaptsEscapeWindowToFootprintAndProfileSpeed)
+{
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.soft_footprint_padding", 0.0))
+    .successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("critic.clearance_weight", 0.0)).successful);
+  setPaddedRectangle();  // length = 1.10 m ([-0.55, 0.55])
+  setCost(-1.55, 0.15, nav2_costmap_2d::LETHAL_OBSTACLE);
+  trajectories.reset(2, 40);
+  trajectories.x.fill(-1.0f);
+  trajectories.y.fill(0.0f);
+  trajectories.yaws.fill(0.0f);
+  costs.resize({2});
+
+  // Normal profile (vx_max = 2.2 m/s): clamp(1.10 / 2.2, 0.60, 1.40) = 0.60 s.
+  auto normal_profile = std::make_shared<models::MotionProfile>();
+  normal_profile->name = "normal";
+  normal_profile->constraints.vx_max = 2.2f;
+  data.motion_profile = normal_profile;
+  xt::view(trajectories.x, 0, xt::range(11, 40)) = -0.9f;  // clears at 0.55 s
+  xt::view(trajectories.x, 1, xt::range(14, 40)) = -0.9f;  // clears at 0.70 s
+  costs.fill(0.0f);
+  data.fail_flag = false;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3.0f * 250.0f * 11.0f / 40.0f);
+  EXPECT_FLOAT_EQ(costs(1), 3000000.0f);
+
+  // Stair / low-speed profile (vx_max = 1.0 m/s): clamp(1.10 / 1.0, 0.60, 1.40) = 1.10 s.
+  auto stair_profile = std::make_shared<models::MotionProfile>();
+  stair_profile->name = "stair";
+  stair_profile->constraints.vx_max = 1.0f;
+  data.motion_profile = stair_profile;
+  trajectories.x.fill(-1.0f);
+  xt::view(trajectories.x, 0, xt::range(17, 40)) = -0.9f;  // clears at 0.85 s
+  xt::view(trajectories.x, 1, xt::range(23, 40)) = -0.9f;  // clears at 1.15 s
+  costs.fill(0.0f);
+  data.fail_flag = false;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3.0f * 250.0f * 17.0f / 40.0f);
+  EXPECT_FLOAT_EQ(costs(1), 3000000.0f);
+
+  // Very low speed profile (vx_max = 0.3 m/s): clamped at upper bound 1.40 s.
+  auto slow_profile = std::make_shared<models::MotionProfile>();
+  slow_profile->name = "slow";
+  slow_profile->constraints.vx_max = 0.3f;
+  data.motion_profile = slow_profile;
+  trajectories.x.fill(-1.0f);
+  xt::view(trajectories.x, 0, xt::range(27, 40)) = -0.9f;  // clears at 1.35 s
+  xt::view(trajectories.x, 1, xt::range(29, 40)) = -0.9f;  // clears at 1.45 s
+  costs.fill(0.0f);
+  data.fail_flag = false;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3.0f * 250.0f * 27.0f / 40.0f);
+  EXPECT_FLOAT_EQ(costs(1), 3000000.0f);
+
+  // Non-recovering pose is unaffected even under low-speed profile.
+  setCost(-1.55, 0.15, nav2_costmap_2d::FREE_SPACE);
+  setCost(0.0, 0.0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  data.motion_profile = stair_profile;
+  trajectories.x.fill(-1.0f);
+  xt::view(trajectories.x, 0, xt::range(10, 40)) = 0.0f;  // hits at 0.50 s
+  xt::view(trajectories.x, 1, xt::all()) = -1.0f;
+  costs.fill(0.0f);
+  data.fail_flag = false;
+  critic.score(data);
+  EXPECT_FALSE(data.fail_flag);
+  EXPECT_FLOAT_EQ(costs(0), 3000000.0f);
+  EXPECT_FLOAT_EQ(costs(1), 0.0f);
 }
 
 TEST_F(Terrain25DCriticTest, NormalizesSoftTerrainOverSampledHorizon)

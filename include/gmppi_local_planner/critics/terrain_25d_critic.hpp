@@ -49,10 +49,10 @@ private:
   template<bool Exact, typename Evaluate>
   size_t scoreBatch(
     const CriticData & data, const Evaluate & evaluate_pose, float clearance_weight, float margin,
-    bool check_exact = false);
+    float escape_window, bool check_exact = false);
   size_t scoreExact(
     const CriticData & data, float clearance_weight, float margin, float footprint_reach,
-    float clearance_reach);
+    float clearance_reach, float escape_window);
 
   void updateBroadFootprint(const std::vector<geometry_msgs::msg::Point> & footprint);
   void updateFootprint(
@@ -68,6 +68,7 @@ private:
   float broad_circle_radius_{0.0f};
   float broad_footprint_radius_{0.0f};
   float broad_circumradius_{0.0f};
+  float footprint_length_{1.0f};
   bool broad_cached_consider_footprint_{false};
   bool broad_initialized_{false};
   std::vector<geometry_msgs::msg::Point> cached_footprint_;

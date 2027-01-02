@@ -117,6 +117,7 @@ protected:
 
     costmap_ = std::make_unique<nav2_costmap_2d::LayeredCostmap>("map", GetParam(), false);
     costmap_->resizeMap(24, 24, 0.5, -6.0, -6.0);
+    node_->declare_parameter("terrain.isolated_lethal_neighbor_radius", 0.0);
     layer_ = std::make_shared<TestTerrainLayer>();
     auto group = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     layer_->initialize(costmap_.get(), "terrain", tf_.get(), node_, group);
@@ -366,6 +367,119 @@ TEST_P(TerrainLocalCostmapLayerTest, DropsExpiredCloud)
 }
 
 INSTANTIATE_TEST_SUITE_P(WindowModes, TerrainLocalCostmapLayerTest, testing::Bool());
+
+class IsolatedLethalFilterTest : public testing::Test
+{
+protected:
+  static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
+  static void TearDownTestSuite() {rclcpp::shutdown();}
+
+  void SetUp() override
+  {
+    node_ = std::make_shared<nav2_util::LifecycleNode>("isolated_lethal_test");
+    tf_ = std::make_unique<tf2_ros::Buffer>(node_->get_clock());
+    tf_->setUsingDedicatedThread(true);
+    geometry_msgs::msg::TransformStamped transform;
+    transform.header.frame_id = "map";
+    transform.child_frame_id = "base_link";
+    transform.transform.rotation.w = 1.0;
+    ASSERT_TRUE(tf_->setTransform(transform, "isolated_lethal_test", true));
+  }
+
+  std::shared_ptr<TestTerrainLayer> createLayer(
+    std::unique_ptr<nav2_costmap_2d::LayeredCostmap> & costmap,
+    double radius, int min_neighbors, int downgrade_cost)
+  {
+    costmap = std::make_unique<nav2_costmap_2d::LayeredCostmap>("map", true, false);
+    costmap->resizeMap(80, 80, 0.05, -2.0, -2.0);
+    static int counter = 0;
+    const std::string ns = "terrain_" + std::to_string(++counter);
+    node_->declare_parameter(ns + ".isolated_lethal_neighbor_radius", radius);
+    node_->declare_parameter(ns + ".isolated_lethal_min_neighbors", min_neighbors);
+    node_->declare_parameter(ns + ".isolated_lethal_downgrade_cost", downgrade_cost);
+    auto layer = std::make_shared<TestTerrainLayer>();
+    auto group = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    layer->initialize(costmap.get(), ns, tf_.get(), node_, group);
+    costmap->addPlugin(layer);
+    return layer;
+  }
+
+  static unsigned char masterCost(nav2_costmap_2d::LayeredCostmap & costmap, double x, double y)
+  {
+    auto & grid = *costmap.getCostmap();
+    unsigned int mx, my;
+    if (!grid.worldToMap(x, y, mx, my)) {
+      ADD_FAILURE() << "Test point is outside the costmap";
+      return NO_INFORMATION;
+    }
+    return grid.getCost(mx, my);
+  }
+
+  nav2_util::LifecycleNode::SharedPtr node_;
+  std::unique_ptr<tf2_ros::Buffer> tf_;
+};
+
+TEST_F(IsolatedLethalFilterTest, DowngradesIsolatedSingleCellAndPreservesClearFlag)
+{
+  std::unique_ptr<nav2_costmap_2d::LayeredCostmap> costmap;
+  auto layer = createLayer(costmap, 0.16, 1, 230);
+
+  layer->receiveCloud(makeCloud(
+    "map", {
+        {0.5f, 0.5f, 0.0f, 0.0f},
+        {1.0f, 0.5f, 0.0f, 1.0f},
+    }));
+  costmap->updateMap(0.0, 0.0, 0.0);
+  EXPECT_EQ(masterCost(*costmap, 0.5, 0.5), 230);
+  EXPECT_EQ(masterCost(*costmap, 1.0, 0.5), FREE_SPACE);
+  EXPECT_FALSE(layer->isObservationClear());
+}
+
+TEST_F(IsolatedLethalFilterTest, PreservesNeighborsWithinRadiusAndDowngradesDistantPair)
+{
+  std::unique_ptr<nav2_costmap_2d::LayeredCostmap> costmap;
+  auto layer = createLayer(costmap, 0.16, 1, 230);
+
+  layer->receiveCloud(makeCloud(
+    "map", {
+        // 0.10 m apart (2 cells): both remain lethal.
+        {0.025f, 0.025f, 0.0f, 0.0f},
+        {0.125f, 0.025f, 0.0f, 0.0f},
+        // 0.141 m diagonal apart (2, 2 cells): both remain lethal.
+        {-0.525f, 0.025f, 0.0f, 0.0f},
+        {-0.425f, 0.125f, 0.0f, 0.0f},
+        // 0.20 m apart (4 cells > 0.16 m): both downgrade to 230.
+        {0.025f, -0.525f, 0.0f, 0.0f},
+        {0.225f, -0.525f, 0.0f, 0.0f},
+        // Isolated duplicate hits in the same cell still count as one cell.
+        {1.025f, 1.025f, 0.0f, 0.0f},
+        {1.025f, 1.025f, 0.0f, 0.0f},
+    }));
+  costmap->updateMap(0.0, 0.0, 0.0);
+
+  EXPECT_EQ(masterCost(*costmap, 0.025, 0.025), LETHAL_OBSTACLE);
+  EXPECT_EQ(masterCost(*costmap, 0.125, 0.025), LETHAL_OBSTACLE);
+  EXPECT_EQ(masterCost(*costmap, -0.525, 0.025), LETHAL_OBSTACLE);
+  EXPECT_EQ(masterCost(*costmap, -0.425, 0.125), LETHAL_OBSTACLE);
+  EXPECT_EQ(masterCost(*costmap, 0.025, -0.525), 230);
+  EXPECT_EQ(masterCost(*costmap, 0.225, -0.525), 230);
+  EXPECT_EQ(masterCost(*costmap, 1.025, 1.025), 230);
+}
+
+TEST_F(IsolatedLethalFilterTest, DisabledWhenRadiusOrMinNeighborsNonPositive)
+{
+  std::unique_ptr<nav2_costmap_2d::LayeredCostmap> costmap_r0;
+  auto layer_r0 = createLayer(costmap_r0, 0.0, 1, 230);
+  layer_r0->receiveCloud(makeCloud("map", {{0.525f, 0.525f, 0.0f, 0.0f}}));
+  costmap_r0->updateMap(0.0, 0.0, 0.0);
+  EXPECT_EQ(masterCost(*costmap_r0, 0.525, 0.525), LETHAL_OBSTACLE);
+
+  std::unique_ptr<nav2_costmap_2d::LayeredCostmap> costmap_n0;
+  auto layer_n0 = createLayer(costmap_n0, 0.16, 0, 230);
+  layer_n0->receiveCloud(makeCloud("map", {{0.525f, 0.525f, 0.0f, 0.0f}}));
+  costmap_n0->updateMap(0.0, 0.0, 0.0);
+  EXPECT_EQ(masterCost(*costmap_n0, 0.525, 0.525), LETHAL_OBSTACLE);
+}
 
 }  // namespace
 }  // namespace gmppi_local_planner

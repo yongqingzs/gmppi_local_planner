@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
@@ -83,6 +84,9 @@ void TerrainLocalCostmapLayer::onInitialize()
   max_range_ = parameter("max_range", 4.0);
   observation_timeout_ = parameter("observation_timeout", 0.5);
   transform_tolerance_ = parameter("transform_tolerance", 0.2);
+  isolated_lethal_neighbor_radius_ = parameter("isolated_lethal_neighbor_radius", 0.16);
+  isolated_lethal_min_neighbors_ = parameter("isolated_lethal_min_neighbors", 1);
+  isolated_lethal_downgrade_cost_ = parameter("isolated_lethal_downgrade_cost", 230);
   const auto combination = parameter("combination_method", 1);
   if (combination != 0 && combination != 1) {
     throw std::invalid_argument("TerrainLocalCostmapLayer combination_method must be 0 or 1");
@@ -95,7 +99,10 @@ void TerrainLocalCostmapLayer::onInitialize()
     std::isfinite(max_rel_z_) && min_rel_z_ <= max_rel_z_ &&
     std::isfinite(max_range_) && max_range_ >= 0.0 &&
     std::isfinite(observation_timeout_) && observation_timeout_ >= 0.0 &&
-    std::isfinite(transform_tolerance_) && transform_tolerance_ >= 0.0))
+    std::isfinite(transform_tolerance_) && transform_tolerance_ >= 0.0 &&
+    std::isfinite(isolated_lethal_neighbor_radius_) &&
+    isolated_lethal_downgrade_cost_ >= 0 &&
+    isolated_lethal_downgrade_cost_ <= nav2_costmap_2d::MAX_NON_OBSTACLE))
   {
     throw std::invalid_argument("Invalid TerrainLocalCostmapLayer thresholds or limits");
   }
@@ -331,6 +338,10 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
   }
 
   const auto range_squared = max_range_ * max_range_;
+  const bool filter_isolated_lethal =
+    isolated_lethal_neighbor_radius_ > 0.0 && isolated_lethal_min_neighbors_ > 0 &&
+    resolution_ > 0.0;
+  std::vector<std::pair<unsigned int, unsigned int>> lethal_cells;
   bool all_clear = true;
   bool evaluated_point = false;
   for (std::size_t row = 0; row < cloud.height; ++row) {
@@ -376,9 +387,59 @@ bool TerrainLocalCostmapLayer::projectCloud(const Cloud & cloud, double robot_x,
       unsigned int mx, my;
       if (worldToMap(world.x(), world.y(), mx, my)) {
         const auto previous = getCost(mx, my);
-        setCost(mx, my, previous == nav2_costmap_2d::NO_INFORMATION ? cost :
-          std::max(previous, cost));
+        const auto updated = previous == nav2_costmap_2d::NO_INFORMATION ? cost :
+          std::max(previous, cost);
+        setCost(mx, my, updated);
+        if (filter_isolated_lethal && updated == nav2_costmap_2d::LETHAL_OBSTACLE &&
+          previous != nav2_costmap_2d::LETHAL_OBSTACLE)
+        {
+          lethal_cells.emplace_back(mx, my);
+        }
       }
+    }
+  }
+  if (filter_isolated_lethal && !lethal_cells.empty()) {
+    const double radius_cells = isolated_lethal_neighbor_radius_ / resolution_;
+    const double radius_cells_sq = radius_cells * radius_cells + 1e-9;
+    const int cell_radius = std::max(1, static_cast<int>(std::ceil(radius_cells)));
+    const int width = static_cast<int>(size_x_);
+    const int height = static_cast<int>(size_y_);
+    const auto downgrade_cost = static_cast<unsigned char>(isolated_lethal_downgrade_cost_);
+    std::vector<std::pair<unsigned int, unsigned int>> to_downgrade;
+    to_downgrade.reserve(lethal_cells.size());
+
+    for (const auto & [mx, my] : lethal_cells) {
+      const int cx = static_cast<int>(mx);
+      const int cy = static_cast<int>(my);
+      const int x0 = std::max(0, cx - cell_radius);
+      const int x1 = std::min(width - 1, cx + cell_radius);
+      const int y0 = std::max(0, cy - cell_radius);
+      const int y1 = std::min(height - 1, cy + cell_radius);
+      int neighbors = 0;
+      for (int ny = y0; ny <= y1 && neighbors < isolated_lethal_min_neighbors_; ++ny) {
+        const int dy = ny - cy;
+        for (int nx = x0; nx <= x1 && neighbors < isolated_lethal_min_neighbors_; ++nx) {
+          const int dx = nx - cx;
+          if (dx == 0 && dy == 0) {
+            continue;
+          }
+          if (static_cast<double>(dx * dx + dy * dy) > radius_cells_sq) {
+            continue;
+          }
+          if (getCost(static_cast<unsigned int>(nx), static_cast<unsigned int>(ny)) ==
+            nav2_costmap_2d::LETHAL_OBSTACLE)
+          {
+            ++neighbors;
+          }
+        }
+      }
+      if (neighbors < isolated_lethal_min_neighbors_) {
+        to_downgrade.emplace_back(mx, my);
+      }
+    }
+
+    for (const auto & [mx, my] : to_downgrade) {
+      setCost(mx, my, downgrade_cost);
     }
   }
   clear_observation_ = all_clear && evaluated_point;
